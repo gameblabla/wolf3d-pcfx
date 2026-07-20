@@ -1,0 +1,18 @@
+# Build outputs
+build/
+*.o
+*.d
+*.elf
+*.map
+
+# Emitted program / CD image binaries
+out.bin
+wolf_pcfx.bin
+wolf_pcfx_t01.bin
+*.cue
+
+# Large generated blobs (regenerated from assets/WAD by the Makefile)
+src/generated/*.bin
+
+# Session/conversation logs
+*local-command-caveat*.txt

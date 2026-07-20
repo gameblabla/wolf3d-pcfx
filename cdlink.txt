@@ -1,0 +1,15 @@
+binary ./out.bin
+lbaheader src/generated/lbas.h
+# Leading CD-DA warning/lead track ahead of the MODE1 data track (data
+# becomes track 02), matching every retail/PC-FXGA disc surveyed (see
+# doom-pcfx's cdlink.txt, same convention/asset) -- the standard PC-FX BIOS
+# boot path expects this and otherwise hangs at the software menu.
+track1audio TRACK1.wav
+name WOLFENSTEIN 3D
+maker Claude
+makerid ANTH
+date 20260720
+country JP
+version 01
+append src/generated/wolf_bootpack.bin
+append src/generated/wolf_mappacks.bin

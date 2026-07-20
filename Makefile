@@ -1,0 +1,128 @@
+# Makefile — Wolfenstein 3D for the NEC PC-FX (V810 + KING/HuC6272).
+#
+# Engine: Wolf4SDL-derived core (src/) compiled little-endian for the V810.
+# Platform backend: platform/ (KING video, VCE palette, FX-Pad, CD hooks) —
+# vendored/adapted from ../../doom-pcfx/platform, same triple-buffer KRAM
+# model, VDC-tile HUD and VDC hardware-sprite weapon.
+#
+# Toolchain: /opt/v810-gcc (GCC 4.9.4 v810) + libpcfx + pcfx-cdlink.
+
+V810      ?= /opt/v810-gcc
+CC        := $(V810)/bin/v810-gcc
+LD        := $(V810)/bin/v810-ld
+OBJCOPY   := $(V810)/bin/v810-objcopy
+CDLINK    ?= ./tools/pcfxtools/pcfx-cdlink
+
+TARGET    := wolf_pcfx
+OBJDIR    := build
+
+LIBPCFX   ?= ../../libpcfx
+INCLUDES  := -Iinclude -Iplatform -Isrc -Isrc/generated \
+             -I$(LIBPCFX)/include \
+             -I$(V810)/include -I$(V810)/v810/include
+
+CFLAGS    := -O2 -fomit-frame-pointer -fno-builtin -ffunction-sections \
+             -fdata-sections -std=gnu99 -mv810 -mno-prolog-function -msda=0 -w \
+             -MMD -MP $(INCLUDES) \
+             $(if $(wildcard src/generated/lbas.h),-DHAVE_GENERATED_LBAS,) \
+             $(EXTRA)
+
+LDFLAGS   := -L$(LIBPCFX) \
+             -L$(V810)/lib -L$(V810)/v810/lib -L$(V810)/lib/gcc/v810/4.9.4 \
+             -T platform/pcfx_hot.ld \
+             $(V810)/v810/lib/crt0.o --gc-sections
+LIBS      := -lpcfx -lm -lc -lsim -lgcc -lm -lgcc
+
+# Generated VDC weapon-sprite tables and VDC BG font tiles (built by tools/,
+# same pattern as doom-pcfx's gen_pcfx_weapons.py / gen_pcfx_font.py).
+WEP_C     := src/generated/pcfx_weapons.c
+FONT_C    := src/generated/pcfx_font.c
+PALETTE_C := src/generated/wolf_palette.c
+CSRC      := $(sort $(wildcard src/*.c)) $(sort $(wildcard platform/*.c)) $(WEP_C) $(FONT_C) $(PALETTE_C)
+ASRC      := $(sort $(wildcard platform/*.S))
+OBJ       := $(patsubst %.c,$(OBJDIR)/%.o,$(CSRC)) $(patsubst %.S,$(OBJDIR)/%.o,$(ASRC))
+
+ELF       := $(OBJDIR)/$(TARGET).elf
+BIN       := $(TARGET).bin
+MAP       := $(OBJDIR)/$(TARGET).map
+
+.PHONY: all cd clean
+all: cd
+
+$(OBJDIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJDIR)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# --- WL6 asset pipeline -------------------------------------------------------
+# Original Wolf3D shareware data (../*.WL6) baked into a boot pack (resident
+# UI: font, menu pics, status bar) plus one contiguous map-pack blob per level
+# (geometry + used wall textures + used sprites), mirroring doom-pcfx's
+# tools/gen_pcfx_packs.py PSX-Doom-style layout. See tools/wolf_assets.py.
+WL6_DIR      ?= ..
+BOOTPACK_BIN     := src/generated/wolf_bootpack.bin
+MAPPACKS_BIN     := src/generated/wolf_mappacks.bin
+PALETTE_H        := src/generated/wolf_palette.h
+VSWAP_LAYOUT_H   := src/generated/wolf_vswap_layout.h
+
+$(BOOTPACK_BIN) $(MAPPACKS_BIN) $(PALETTE_H) $(VSWAP_LAYOUT_H): tools/wolf_assets.py
+	@mkdir -p src/generated generated
+	python3 tools/wolf_assets.py --wl6dir $(WL6_DIR) \
+	  --bootpack $(BOOTPACK_BIN) --mappacks $(MAPPACKS_BIN) --palette $(PALETTE_H)
+
+$(OBJDIR)/platform/pcfx_mappack.o: $(PALETTE_H)
+$(OBJDIR)/src/id_ca.o: $(VSWAP_LAYOUT_H)
+$(OBJDIR)/src/id_pm.o: $(VSWAP_LAYOUT_H)
+
+# VDC weapon sprite tables (from VSWAP sprite chunks) and VDC BG font tiles
+# (from VGAGRAPH font chunks) — same combined-nibble format as doom-pcfx.
+WEP_H := src/generated/pcfx_weapons.h
+$(WEP_C) $(WEP_H): tools/gen_wolf_weapons.py
+	@mkdir -p src/generated
+	python3 tools/gen_wolf_weapons.py --wl6dir $(WL6_DIR) --out src/generated
+
+FONT_H := src/generated/pcfx_font.h
+$(FONT_C) $(FONT_H): tools/gen_wolf_font.py
+	@mkdir -p src/generated
+	python3 tools/gen_wolf_font.py --wl6dir $(WL6_DIR) --out src/generated
+
+$(OBJDIR)/platform/pcfx_weapon.o: $(WEP_H)
+$(OBJDIR)/platform/pcfx_text.o: $(FONT_H)
+$(OBJDIR)/src/generated/pcfx_weapons.o: $(WEP_H)
+
+$(CDLINK): tools/pcfxtools/pcfx-cdlink.c tools/pcfxtools/boot.h
+	$(MAKE) -C tools/pcfxtools
+
+$(ELF): $(OBJ) platform/pcfx_hot.ld
+	$(LD) $(LDFLAGS) $(OBJ) $(LIBS) -o $@ -Map $(MAP)
+
+$(BIN): $(ELF)
+	$(OBJCOPY) -O binary $< $@
+
+out.bin: $(BIN)
+	cp $(BIN) out.bin
+
+# Two-pass CD link: pcfx_mappack.c's LBA reads (BINARY_LBA_SRC_..._BIN) only
+# get the real values when compiled with -DHAVE_GENERATED_LBAS, which the
+# CFLAGS rule above gates on src/generated/lbas.h already existing on disk.
+# On a clean build lbas.h doesn't exist yet, so pass 1 compiles it with the
+# placeholder LBAs (1400/1500), links, and cdlink emits the REAL lbas.h --
+# too late for that already-built object. Force a pass-2 rebuild of just the
+# LBA-dependent object (and the binary/link steps downstream of it) so the
+# final disc image actually reads the map packs from the right sector
+# (mirrors doom-pcfx's Makefile `cd` target, see its two-pass comment).
+cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN)
+	$(CDLINK) cdlink.txt $(TARGET)
+	rm -f $(OBJDIR)/platform/pcfx_mappack.o out.bin $(BIN)
+	$(MAKE) out.bin
+	$(CDLINK) cdlink.txt $(TARGET)
+	@echo "built $(TARGET).cue / $(TARGET).bin  (program $$(stat -c%s $(BIN)) bytes)"
+
+clean:
+	rm -rf $(OBJDIR) out.bin $(BIN) $(TARGET).cue $(TARGET).bin src/generated
+	$(MAKE) -C tools/pcfxtools clean
+
+-include $(OBJ:.o=.d)
