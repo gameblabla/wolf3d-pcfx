@@ -275,7 +275,8 @@ void StatusDrawPic (unsigned x, unsigned y, unsigned picnum)
     (void)x; (void)y; (void)picnum;
 }
 
-/* ---- minimal in-game HUD (bottom-left: BJ face | ammo icon | ammo count) ----
+/* ---- minimal in-game HUD (bottom-left: BJ face + health | bottom-right: ammo
+ * icon + count) ----
  * NOT drawn into the KING framebuffer: writing pics there (VL_MemToScreen has
  * no transparency and stomps every pixel, and each of the 3 flip buffers would
  * need its own copy) left an opaque black box around the art. Instead the HUD
@@ -283,12 +284,21 @@ void StatusDrawPic (unsigned x, unsigned y, unsigned picnum)
  * BG-tile layer (platform/pcfx_text.c pcfx_hud_submit), which the two HuC6270s
  * overlay transparently on the scene -- index 0 = transparent, and the Jaguar
  * art (tools/wolf_jag_hud.py) is quantised so every opaque pixel has both VDC
- * nibbles set. The strip is the bottom 32 display lines (rows 208..239). */
-#define HUD_STRIP_W   128     /* = PCFX_TEXT HUD_COLS*8 (bottom-left tile block)  */
-#define HUD_STRIP_H   64      /* = PCFX_TEXT_HUD_ROWS*8 (ammo row over face row)  */
-#define HUD_FACE_X     8      /* face left inset within the strip                */
-#define HUD_AMMO_H    32      /* top band: ammo icon + count                     */
-#define HUD_ICON_GAP   4      /* space between ammo icon and the count           */
+ * nibbles set. The strip is the bottom 32 display lines (rows 208..239), the
+ * FULL screen width (platform/pcfx_text.c HUD_COLS=32) -- a single band, not
+ * the earlier two-band left-only block, so a mirrored bottom-right ammo group
+ * fits in the same 128-tile CG budget alongside the bottom-left face+health
+ * group. Both groups sit HUD_OVERSCAN px in from their respective screen
+ * edge. All of it -- face, health digits, ammo icon, ammo digits -- is this
+ * same VDC-BG-tile pipeline (no VDC sprites, no framebuffer writes for any of
+ * it); DrawHUD only recomposites the strip when face/health/ammo actually
+ * change (see the cache check below) rather than every single frame, since
+ * platform/pcfx_text.c's tile-CG upload already skips unchanged tiles but the
+ * C-side compositing that builds the strip in the first place does not. */
+#define HUD_STRIP_W   256     /* = PCFX_TEXT HUD_COLS*8 (full screen width)      */
+#define HUD_STRIP_H    32     /* = PCFX_TEXT_HUD_ROWS*8 (single band)            */
+#define HUD_OVERSCAN   8      /* inset from the strip's left/right edge          */
+#define HUD_ICON_GAP   4      /* space between an icon and its adjoining number  */
 
 /* Word-aligned so mem_zero_words_fast() (platform/wolf_memclear.S) can clear
  * it with ST.W instead of a byte loop -- see DrawHUD() below. */
@@ -348,35 +358,94 @@ static int hud_strip_blit (int chunknum, int dx, int dy)
  * that call site in wl_draw.c), so worth the same treatment. */
 extern void mem_zero_words_fast (void *dst, int nwords);
 
-void DrawHUD (void)
+/* Width a digit-string group of pic chunks (STARTPICS-relative "N_0PIC + digit")
+ * would take, for right-aligning the ammo group before blitting a single pixel.
+ * Falls back to 16px/digit (DIGIT_W, see tools/wolf_jag_hud.py) if a chunk
+ * wasn't baked (pictable width 0), same fallback hud_strip_blit's caller used
+ * before this. */
+static int digit_string_width (const char *str, int len)
 {
-    int face = HUD_FacePic();
-    int fh, iw, ih, dh, x, dy;
-    char str[8];
-    int  len, i;
-
-    mem_zero_words_fast (s_hud_strip, sizeof(s_hud_strip) / sizeof(int32_t));   /* all transparent */
-
-    /* Top band: ammo bullet icon + count, left-aligned above the face. */
-    ih = pictable[GUNPIC - STARTPICS].height;
-    iw = hud_strip_blit (GUNPIC, HUD_FACE_X, (HUD_AMMO_H - ih) / 2);
-    x  = HUD_FACE_X + (iw ? iw : 11) + HUD_ICON_GAP;
-
-    dh = pictable[N_0PIC - STARTPICS].height;
-    dy = (HUD_AMMO_H - dh) / 2;
-    ltoa (gamestate.ammo, str, 10);
-    len = (int) strlen (str);
-    for (i = 0; i < len; i++)
+    int w = 0;
+    for (int i = 0; i < len; i++)
     {
         int chunk = str[i] - '0' + N_0PIC;
         int dw = pictable[chunk - STARTPICS].width;
-        hud_strip_blit (chunk, x, dy);
-        x += (dw ? dw : 16);
+        w += dw ? dw : 16;
+    }
+    return w;
+}
+
+static int blit_digit_string (const char *str, int len, int x, int cy)
+{
+    for (int i = 0; i < len; i++)
+    {
+        int chunk = str[i] - '0' + N_0PIC;
+        int dh = pictable[chunk - STARTPICS].height;
+        int dw = pictable[chunk - STARTPICS].width;
+        hud_strip_blit (chunk, x, cy - dh / 2);
+        x += dw ? dw : 16;
+    }
+    return x;
+}
+
+void DrawHUD (void)
+{
+    /* Recompositing the strip (memclear + per-pixel blits) is real CPU work;
+     * face/health/ammo only actually change on a hit, a pickup, firing a shot,
+     * or a face blink tic -- not every single frame. Skip straight to
+     * resubmitting the still-valid strip (cheap: platform/pcfx_text.c's own
+     * tile-CG upload already no-ops on unchanged tiles) whenever none of the
+     * three changed since the last frame that did change. */
+    static int s_last_face = -1, s_last_health = -1, s_last_ammo = -1;
+    int face = HUD_FacePic();
+
+    if (face == s_last_face && gamestate.health == s_last_health &&
+        gamestate.ammo == s_last_ammo)
+    {
+        pcfx_hud_submit (s_hud_strip);
+        return;
+    }
+    s_last_face = face;
+    s_last_health = gamestate.health;
+    s_last_ammo = gamestate.ammo;
+
+    mem_zero_words_fast (s_hud_strip, sizeof(s_hud_strip) / sizeof(int32_t));   /* all transparent */
+
+    /* Bottom-left: BJ face, then its health number to the right. */
+    {
+        int fw = pictable[face - STARTPICS].width;
+        int fh = pictable[face - STARTPICS].height;
+        char str[8];
+        int len, x;
+
+        hud_strip_blit (face, HUD_OVERSCAN, (HUD_STRIP_H - fh) / 2);
+        x = HUD_OVERSCAN + (fw ? fw : 24) + HUD_ICON_GAP;
+
+        ltoa (gamestate.health, str, 10);
+        len = (int) strlen (str);
+        blit_digit_string (str, len, x, HUD_STRIP_H / 2);
     }
 
-    /* Bottom band: BJ face, bottom-aligned at the strip's left. */
-    fh = pictable[face - STARTPICS].height;
-    hud_strip_blit (face, HUD_FACE_X, HUD_STRIP_H - fh);
+    /* Bottom-right: ammo icon, then its count -- mirrors the left group's
+     * reading order (icon, then number), right-aligned so the whole group's
+     * far edge sits HUD_OVERSCAN in from the strip's right edge. Total width
+     * is measured first (icon + gap + every digit) since it's placed by its
+     * right edge, not its left. */
+    {
+        int iw = pictable[GUNPIC - STARTPICS].width;
+        int ih = pictable[GUNPIC - STARTPICS].height;
+        char str[8];
+        int len, group_w, x;
+
+        ltoa (gamestate.ammo, str, 10);
+        len = (int) strlen (str);
+        group_w = (iw ? iw : 11) + HUD_ICON_GAP + digit_string_width (str, len);
+
+        x = HUD_STRIP_W - HUD_OVERSCAN - group_w;
+        hud_strip_blit (GUNPIC, x, (HUD_STRIP_H - ih) / 2);
+        x += (iw ? iw : 11) + HUD_ICON_GAP;
+        blit_digit_string (str, len, x, HUD_STRIP_H / 2);
+    }
 
     pcfx_hud_submit (s_hud_strip);
 }

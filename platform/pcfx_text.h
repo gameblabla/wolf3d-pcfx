@@ -26,7 +26,10 @@
 #define PCFX_TEXT_COLS 32
 #define PCFX_TEXT_ROWS 30
 
-#define PCFX_TEXT_HUD_ROWS 8                   /* bottom 8 cell rows = a 64px HUD region (ammo stacked above the face) */
+#define PCFX_TEXT_HUD_ROWS 4                   /* bottom 4 cell rows = a 32px HUD band, FULL screen width (face+health
+                                                 * bottom-left, ammo icon+count bottom-right -- see src/wl_agent.c
+                                                 * DrawHUD) -- same 128-tile CG budget as the old 16-col x 8-row
+                                                 * left-only block, reshaped to 32-col x 4-row full-width */
 
 void pcfx_text_init(void);                     /* upload font CG, enable the BG layer  */
 void pcfx_text_begin(void);                    /* clear all cells (blank tile)         */

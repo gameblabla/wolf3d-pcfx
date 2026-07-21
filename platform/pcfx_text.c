@@ -40,12 +40,17 @@
  * HUD CG is re-uploaded when a widget changes (pcfx_text_hud_update). */
 #define HUD_TILE_BASE    0x80
 #define HUD_ROW0         (PCFX_TEXT_ROWS - PCFX_TEXT_HUD_ROWS)   /* first HUD cell row */
-/* The in-game HUD occupies a bottom-LEFT block, HUD_COLS wide x PCFX_TEXT_HUD_ROWS
- * tall, not the full 32-col screen width -- so the taller (8-row) region needed to
- * stack the ammo above the face still fits in <=128 HUD tiles (8*16=128), whose CG
- * ends exactly at the weapon banks (VRAM 0x1000). */
-#define HUD_COLS         16
-#define HUD_STRIP_W      (HUD_COLS * 8)         /* 128px composited strip width */
+/* The in-game HUD occupies the FULL 32-col screen width, HUD_COLS wide x
+ * PCFX_TEXT_HUD_ROWS (4) tall -- face+health bottom-left, ammo icon+count
+ * bottom-right, both fitting a single 32px-tall band (src/wl_agent.c
+ * DrawHUD), same <=128 HUD tiles (4*32=128) whose CG ends exactly at the
+ * weapon banks (VRAM 0x1000). (An earlier version of this port narrowed
+ * this to a 16-col left-only block to stack the ammo count above the face
+ * in two bands; reverted to the full-width single band this system was
+ * originally shaped for, to fit a mirrored bottom-right ammo group in the
+ * same tile budget.) */
+#define HUD_COLS         32
+#define HUD_STRIP_W      (HUD_COLS * 8)         /* 256px composited strip width */
 
 /* Persistent shadow tilemap (tile numbers); only changed intervals are flushed. */
 static u16 s_bat[BAT_CELLS];
