@@ -565,3 +565,149 @@ independently reconfirmed against a clean rebuild of this file's HEAD
 during this investigation. The OUT_H hardware floor conclusion from the
 prior pass stands: still no verified path to 20 fps without a
 resolution/overdraw cut.
+
+## 2026-07-21 pass, later: transposing KRAM column writes via the BG0 affine unit (landed, but did NOT deliver the hoped-for win)
+
+The project owner's hypothesis (independent of the shadow-buffer investigation
+above, tested separately): `FB_col()` (platform/pcfx_kram.h) sets the KRAM
+auto-increment cursor with `inc=KFB_ROW_WORDS` (256) for every column write in
+`WallRefresh`/`ScalePost` (src/wl_draw.c) and `Scale3DShape`/`ScaleLine`
+(src/wl_scale.c) -- a stride-256 word jump on every single pixel write, which
+this file's own "2 KiB DRAM page penalties" profile section has always shown a
+large "after-DATA=... (ping-pong, unfixable)" cost against. Since KING's BG0
+already runs an affine/rotation microprogram (`king_bg0_affine_apply()`,
+`platform/wolf_video.c`) that's only ever been configured for a pure 2:1
+horizontal scale (A=2.0, D=1.0, B=C=0), the idea was: lay the KRAM buffer out
+TRANSPOSED (store column x of the display at KRAM row x, so a column write
+becomes a contiguous stride +-1 run) and repurpose the SAME affine unit to
+swap the axes back for display, eliminating the stride-256 pattern at its
+source instead of working around it.
+
+**Research (before writing any code).** Read `pcfxemu/mednafen/pcfx/king.c`'s
+exact affine-sampling formula (the `ROTCODE_PRE`/`ROTCODE_LOOP_PRE`/
+`ROTCODE_LOOP_POST` macros, ~line 2715, exercised whenever BG0's rotate-enable
+bit is set -- which this port's `A=2.0,D=1.0,B=C=0` setup already does, so
+this is the SAME code path already proven correct by the existing pure-scale
+config, not new/unproven emulator behavior):
+
+    src_x = (A*dst_x + B*dst_y) / 256   (8.8 fixed point; 2 samples/KRAM word)
+    src_y = (C*dst_x + D*dst_y) / 256
+
+B and C are genuinely implemented (real multiply-accumulate code, not
+stubbed) -- confirmed by reading the arithmetic directly, not inferred from
+register names. No rotation-specific hardware caveat beyond the
+already-known, already-handled one (affine coefficients must be reasserted
+every displayed frame on real hardware, `king_bg0_affine_apply()`'s existing
+comment/call site, confirmed against real PC-FXGA silicon by the tank3d
+project) was found anywhere in `pcfxemu/docs/*.md` or the HuC6272 hardware
+doc. `/home/anonymous/Documents/DEV/DoomPCFX/libpcfx` (the canonical SDK) has
+**no** helper API for the A/B/C/D/center registers at all -- raw
+`king_reg16(0x38..0x3d)` (already this file's existing approach) is the only
+way to drive them on real hardware too, so there was nothing to cross-check
+the derived coefficients against beyond the emulator's own formula.
+
+**The non-obvious part: byte/word granularity, not a signed rotation
+matrix.** BGMODE_256 (8bpp direct) addresses the horizontal (`new_x`) axis at
+BYTE granularity (2 samples per 16-bit KRAM word) and the vertical (`new_y`)
+axis at WORD-ROW granularity (`king.c` ~line 2812:
+`cg_offset + bat_x*4 + (new_y&wmask)*wmul/2`, `cgptr[(new_x>>1)&3]`-style byte
+select). Because `write_kram`/`FB_puti` only ever stores a full 16-bit word
+(both bytes forced equal -- see this file's comment on `FB_puti`), whichever
+axis a CPU word-write spans must be the one a 2:1 coefficient causes the
+display to SKIP every other raw sample of (exactly what the OLD A=2.0 did for
+the old fast axis), or two adjacent display pixels get forced identical,
+silently halving detail on that axis. Working through the derivation twice
+(once to reproduce today's KNOWN-correct A=2.0/D=1.0 config as a sanity check
+on the method, once for the transposed case) gives: **A=0, B=0x0200 (2.0),
+C=0x0100 (1.0), D=0** -- NOT a symmetric 1:1 axis swap (B=C=0x0100), which
+looks like the obvious "just transpose" answer but is wrong for exactly the
+reason above (it would force every pair of adjacent display ROWS identical).
+BG0's width(512)/height(256) size registers (`king_set_bg_size` in
+`king_video_init()`) turn out to need **no change at all** -- the same
+512x256 geometry already in use covers the transposed addressing too, since
+the byte/word-granularity roles just swap which coefficient carries the "2.0"
+factor, not the total addressable range.
+
+**Scope check (id_vl.c/id_vh.c).** `FB_col`/`FB_span` (pcfx_kram.h) are used
+far beyond the raycaster -- `src/id_vl.c`/`src/id_vh.c`'s whole VGA-compat
+layer (menus, "NOW LOADING", the Paused overlay drawn directly onto the
+live gameplay buffer via `VWB_DrawPic`) all go through the same two macros.
+Initially this looked like it would force a per-buffer NORMAL-vs-ROTATED
+orientation-tracking scheme (tag each of the 3 KRAM buffers, reprogram the
+affine coefficients per flip to match whichever mode last wrote that
+buffer). That turned out to be unnecessary: `FB_col`/`FB_span`'s PUBLIC
+(x,y) contract doesn't change, only their internal address formula and which
+one is the cheap vs. expensive direction -- every caller that only goes
+through those two macros (which is all of id_vl.c/id_vh.c, and
+wl_scale.c's sprite writer) is automatically correct under a single, ALWAYS
+applied, uniform transposed layout + matching affine coefficients, with zero
+caller-side changes. Only 4 call sites that bypass `FB_col`/`FB_span` with
+hand-rolled `FB_YOFFSET(row)+postx`-style address math needed a direct fix:
+`ScalePost`/`ScaleSkyPost`/`KingClear` (src/wl_draw.c) and `VL_GetPixel`
+(src/id_vl.c) -- `FB_YOFFSET(y)` renamed `FB_XOFFSET(x)` (it's x, not y, that
+now carries the stride multiply). `KingClear` additionally needed to clear
+the WHOLE KRAM page (not just the old `WV_VIEW_HEIGHT*KFB_ROW_WORDS` prefix)
+since the 208 valid rows-per-column are no longer a contiguous prefix of the
+buffer under the transposed layout (every column has its own unused tail);
+this is a one-time per-buffer cost, not per-frame, so the extra ~12K words
+is negligible.
+
+**Verification.** Built (`make BENCH=1 cd`), then `--screenshot` at fields
+1400/2000/3000/3500 against a clean pre-change rebuild: **byte-identical**
+(3D view, rows 0-207) at all four; the only diff anywhere was 223px at field
+3500, rows 217-239 (HUD strip), the same benign blink-cycle-phase artifact
+every prior pass in this file has already documented -- not a regression.
+Zero diffs at all at 1400/2000/3000, including the HUD strip.
+
+**Measured result: the target metric barely moved.**
+
+| metric | before (HEAD `6059eb3`) | after (this change) |
+|---|---|---|
+| 2 KiB DRAM page penalty, cyc/field | 24619 (6.88%) | 24784 (6.92%) |
+| ...of which "data" sub-component | 13583 | 13654 |
+| instructions/field (static, 3000 fields) | 123648 | 123500 |
+| icache miss-rate | 6.436% | 6.448% |
+| `g_bench_present_count`, static 0-3000 | 529 | 529 |
+| `g_bench_present_count`, movement 1300-4350 | 478 (9.40 fps) | 486 (9.55 fps) |
+
+The DRAM-page-penalty metric this whole change targeted did not improve --
+if anything it's a hair worse, within noise. Instructions/field and present
+count are flat too (the movement-run present-count delta is within this
+signal's own documented noise band, same as every other small change in this
+file). **Likely reason** (inferred from the profiler's own model, not
+independently confirmed against real silicon -- flagged per this pass's own
+instructions as a case where the emulator's cost model, not hardware
+behavior, is the open question): the "2 KiB DRAM page" penalty this profiler
+tracks is a V810 CPU-BUS phenomenon -- it's about the CPU's own main-RAM
+access pattern (code fetch vs. regular data loads/stores to CPU RAM: stack,
+globals, texture-byte reads) opening/closing DRAM row buffers, not about
+KRAM. `out.h`/`write_kram` targets a single FIXED I/O port address
+(`0x604`); the auto-incrementing cursor that actually walks KRAM lives
+entirely inside the KING chip, invisible to the V810 bus's own page-open
+state. Changing the KRAM-side cursor stride was never going to touch a
+penalty that's modeled against the CPU's own RAM bus addresses, which this
+change doesn't touch at all -- the original `bench/opt_final_static_profile.txt`
+line that named this "ping-pong, unfixable" most likely already meant
+exactly that (code/data fetch interleaving inherent to the tight loop shape,
+independent of the pixel-store's target address), not the KRAM cursor stride
+specifically; this pass's measurement is consistent with that reading, not
+with the alternate hypothesis this pass set out to test.
+
+**Kept anyway, not reverted:** unlike the shadow-buffer investigation above,
+this change is not a throwaway probe -- it's a real, `--screenshot`-verified,
+pixel-exact simplification (every column write is now a straight-line
+sequential run, which is easier to reason about and is also now the
+established precondition, per this file's own shadow-buffer section, for a
+future delta-write scheme to even be worth reconsidering) with no measured
+regression on any metric. It just isn't the fps win it was expected to be.
+**A shadow-buffer/delta-write scheme on top of this transpose was NOT
+attempted** -- the earlier investigation's verdict (real match-rate ~32-33%,
+below break-even against OUT_H's ~8.6 cyc/write) doesn't change just because
+writes are now sequential; sequential writes were only ever the
+*precondition* for reseeks being cheap enough to consider, not a fix for the
+match-rate itself being below break-even, so revisiting that scheme still
+has no basis to expect a different verdict.
+
+**Still no verified path to 20 fps without a resolution/overdraw cut.** The
+OUT_H hardware floor conclusion from every prior pass in this file stands
+unchanged.
