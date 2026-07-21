@@ -1483,13 +1483,14 @@ void GP2X_ButtonUp (int button);
 #endif
 #define DEMOCOND_SDL                   (!DEMOCOND_ORIG)
 
-/* PC-FX: vsync-locked presentation, no real-time clock. PCFX_TicsCounter is
- * bumped by a fixed amount once per WV_PresentFrame() call (see wl_main.c /
- * platform present hook); GetTicks() just returns it. This is not real
- * wall-clock time, but the engine only ever uses GetTicks() deltas for
- * frame pacing, which is naturally vsync-paced here anyway. */
-extern uint32_t PCFX_TicsCounter;
-#define GetTicks() (PCFX_TicsCounter)
+/* PC-FX: GetTicks() reads a 70 Hz Wolf-tic clock derived from a free-running
+ * hardware interval-timer IRQ (platform/pcfx_time.c), not a frame-present
+ * counter. Real wall-clock time regardless of render frame rate -- if a
+ * frame takes longer than a field to draw, tics (and CalcTics()'s resulting
+ * `tics` delta) advance further to match, instead of the game slipping into
+ * slow motion the way a per-present counter would. */
+#include "pcfx_time.h"
+#define GetTicks() (pcfx_get_tics())
 
 /* A handful of leftover SDL_* calls are sprinkled through wl_menu.c's menu
  * polling loops (SDL_Delay(5) between ReadAnyControl() polls) and the mouse-
@@ -1498,7 +1499,7 @@ extern uint32_t PCFX_TicsCounter;
  * every WV_PollPad() call, no wallclock to wait on), "mouse state" always
  * reads as centered/no-buttons. */
 #define SDL_Delay(ms)                     ((void)0)
-#define SDL_GetTicks()                    (PCFX_TicsCounter)
+#define SDL_GetTicks()                    (pcfx_get_tics())
 #define SDL_GetRelativeMouseState(px,py)  (*(px)=0,*(py)=0,0)
 #define SDL_BUTTON(x)                     0
 #define SDL_BUTTON_MIDDLE                 0

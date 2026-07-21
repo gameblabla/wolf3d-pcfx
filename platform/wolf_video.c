@@ -29,6 +29,7 @@
 #include "pcfx_text.h"
 #include "wolf_video.h"
 #include "wolf_rainbow_floor.h"
+#include "pcfx_time.h"
 
 /* Placeholder LBA before the first CD-link pass (see platform/pcfx_mappack.c's
  * comment for why: `cd`'s two-pass build recompiles with -DHAVE_GENERATED_LBAS
@@ -507,6 +508,12 @@ static void king_video_init(void)
 
 void WV_Init(void)
 {
+    /* Frame-rate-independent Wolf tic clock (GetTicks(), see wl_def.h):
+     * free-running hardware timer IRQ, not tied to presentation. Started
+     * first so nothing (menu polling, IN_UserInput waits) can read a tic
+     * count before the clock exists. */
+    pcfx_time_init();
+
     contrlr_pad_init(0);
     contrlr_pad_init(1);   /* port 2: PC-FX mouse, when a combo pack is plugged in */
 

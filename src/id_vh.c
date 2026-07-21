@@ -97,11 +97,13 @@ void VW_MeasurePropString (const char *string, word *width, word *height)
 
 /* PC-FX: pixels are already live in KRAM (every VL_ and VWB_ primitive
  * writes straight through FB_col/FB_put), so "updating the screen" is just
- * handing the finished frame to the presenter for the vsync page flip. */
+ * handing the finished frame to the presenter for the vsync page flip.
+ * GetTicks() no longer advances here -- it reads a free-running hardware
+ * clock (platform/pcfx_time.c) so game time stays real even when a frame
+ * takes longer than a field to render. */
 void VH_UpdateScreen (void)
 {
     WV_PresentFrame();
-    PCFX_TicsCounter++;
 }
 
 void VWB_DrawTile8 (int x, int y, int tile)

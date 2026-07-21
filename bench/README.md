@@ -16,19 +16,27 @@ Baseline profiling run (before either optimization in this pass):
 
 See baseline_profile.txt for the full report.
 
-## Important caveat for A/B comparisons
+## Historical caveat for A/B comparisons (fixed -- see below)
 
-Player movement speed is `tics`-based (`CalcTics()`/`GetTimeCount()`, tied to
-`PCFX_TicsCounter`, bumped once per *presented* frame -- see wl_main.c). A
-genuinely faster renderer completes more presented frames within the same
-fixed `--frames N` field count, so a faster build reaches a measurably
+Player movement speed is `tics`-based (`CalcTics()`/`GetTimeCount()`). Prior
+to the frame-rate-independence fix, `GetTicks()` read `PCFX_TicsCounter`,
+which was bumped once per *presented* frame (see wl_main.c) rather than by
+real elapsed time. That tied game speed directly to render speed: a
+genuinely faster renderer completed more presented frames within the same
+fixed `--frames N` field count, so a faster build reached a measurably
 *different* (further-along) gameplay state by the same field number than a
-slower build given the identical input script. This is expected and correct
-(the same reason two real Wolf3D sessions at different framerates end up in
-different spots for the same button-press timeline) -- it is NOT a rendering
-bug, but it does mean comparing `--commands`-driven screenshots between
-before/after builds at a fixed frame count is comparing two different scenes,
-not a valid regression check.
+slower build given the identical input script. Comparing `--commands`-driven
+screenshots between before/after builds at a fixed frame count was therefore
+comparing two different scenes, not a valid regression check.
+
+`GetTicks()` now reads a free-running hardware interval-timer clock
+(`platform/pcfx_time.c`, `pcfx_get_tics()`) that advances by real elapsed
+time regardless of render speed -- the same fix doom-pcfx already had. A
+fixed `--frames N` field count now corresponds to the same fixed amount of
+game time on every build, so `--commands`-driven runs are now directly
+comparable across builds; the static-run caveat below is no longer the only
+valid regression check, though it's still useful for a pixel-exact geometry
+diff since it removes tic-count drift entirely.
 
 The valid regression check is a **static** run (no `--commands`, or a run
 that never presses a button): both builds render the exact same fixed
@@ -37,8 +45,9 @@ That's what was actually used to verify each optimization below (confirmed
 identical at fields 1400/2000/3000/3500 for the 3D view; the only observed
 difference anywhere was the player-face HUD portrait's blink-cycle position
 at later fields, again a consequence of more presented frames/tics
-happening in the same field count, not a rendering defect -- see the git
-log for this pass for the actual before/after screenshots checked).
+happening in the same field count under the old counter, not a rendering
+defect -- see the git log for this pass for the actual before/after
+screenshots checked).
 
 Also note: `Cycles attributed` in the V810 profile is ~357840/field
 (~99.97% of a field) in *every* run regardless of code changes. The engine

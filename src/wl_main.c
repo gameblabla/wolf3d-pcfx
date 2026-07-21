@@ -51,11 +51,6 @@
 =============================================================================
 */
 
-/* PC-FX: vsync-locked frame clock -- see wl_def.h GetTicks(). Bumped once
- * per WV_PresentFrame() call (id_vh.c VH_UpdateScreen), not by wall-clock
- * time; CalcTics()/GetTimeCount() derive their tic deltas from this. */
-uint32_t PCFX_TicsCounter = 0;
-
 char    str[80];
 int     dirangle[9] = {0,ANGLES/8,2*ANGLES/8,3*ANGLES/8,4*ANGLES/8,
                        5*ANGLES/8,6*ANGLES/8,7*ANGLES/8,ANGLES};
