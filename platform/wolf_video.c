@@ -90,14 +90,29 @@ static void king_bg0_affine_apply(void)
     king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
                           KING_BGPRIO_HIDE, 1);
 
-    /* A=2.0 (0x0200) steps 2 source texels per display dot -> horizontal 2:1
-     * downscale sampling only even source columns; D=1.0 (0x0100) keeps
-     * scanlines 1:1; B/C shear and the center offsets are zero (pure
-     * axis-aligned scale, no rotation). */
-    king_reg16(0x38, 0x0200);   /* A */
-    king_reg16(0x39, 0x0000);   /* B */
-    king_reg16(0x3a, 0x0000);   /* C */
-    king_reg16(0x3b, 0x0100);   /* D */
+    /* 2026-07-21: axis-swap coefficients for the transposed KRAM layout (see
+     * pcfx_kram.h's top comment for the full derivation) -- REPLACES the old
+     * pure horizontal-2:1-scale setup (A=0x0200,D=0x0100,B=C=0). BG0's
+     * width(512)/height(256) size registers (king_set_bg_size below) are
+     * UNCHANGED; only these four coefficients moved.
+     *
+     * Confirmed against the emulator's exact per-pixel sampling formula
+     * (pcfxemu/mednafen/pcfx/king.c, ROTCODE_PRE/ROTCODE_LOOP_* macros,
+     * ~line 2715): src_x=(A*dst_x+B*dst_y)/256, src_y=(C*dst_x+D*dst_y)/256,
+     * 8.8 fixed point. B=0x0200 (2.0) mirrors the OLD A=2.0 trick, just
+     * moved to the axis that now varies fastest per KRAM word on the CPU
+     * write side (dst_y): stepping the byte-granularity source address by 2
+     * per unit lands on a fixed byte-parity of each fat-pixel-doubled word
+     * (see FB_puti), regardless of which byte that parity happens to be.
+     * C=0x0100 (1.0) mirrors the old D=1.0: dst_x (now the KRAM-row-select
+     * axis) advances the row index 1:1. A=D=0 (the axes no longer feed back
+     * into each other -- this is a coordinate swap, not a signed rotation
+     * matrix, chosen to exactly match the transposed write order the
+     * renderer now uses, not because a true SO(2) rotation was required). */
+    king_reg16(0x38, 0x0000);   /* A */
+    king_reg16(0x39, 0x0200);   /* B */
+    king_reg16(0x3a, 0x0100);   /* C */
+    king_reg16(0x3b, 0x0000);   /* D */
     king_reg16(0x3c, 0x0000);   /* center X */
     king_reg16(0x3d, 0x0000);   /* center Y */
 }

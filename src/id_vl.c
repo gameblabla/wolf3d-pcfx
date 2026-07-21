@@ -397,7 +397,7 @@ byte VL_GetPixel (int x, int y)
             && y >= 0 && y < screenHeight
             && "VL_GetPixel: Pixel out of bounds!");
 
-    king_kram_set_read (g_pcfx_fb_base + FB_YOFFSET(y) + x, 1);
+    king_kram_set_read (g_pcfx_fb_base + FB_XOFFSET(x) + y, 1);
     w = read_kram ();
 
     return (byte)(w & 0xff);

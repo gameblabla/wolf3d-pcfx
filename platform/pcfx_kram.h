@@ -4,19 +4,48 @@
  * backbuffer, the renderer writes fat-pixel words straight into hidden KING
  * KRAM through the KING data port; presenting is just a hardware page flip).
  *
- * Geometry: Wolf3D's internal render target is a 512px-wide (256 KRAM-word) x
- * 256-row KING BG0 source that the KING affine unit horizontally scales 2:1
- * down to the 256px display (A=2.0 samples the even source column only — see
- * king_video_init() in wolf_video.c and the maka_apple affine reference). The
- * net effect is ONE logical/display pixel per KRAM word: logical column x lives
- * in word x (its even byte is what the display samples), so a full 256-wide,
- * 1:1-pixel render surface with no fat-pixel doubling — which fixes the aspect
- * squish the old 128-wide fat-pixel plane produced. The 3D view uses the top
- * WV_VIEW_HEIGHT rows; the animated-face/ammo overlay is drawn as VDC sprites,
- * not into this plane. KFB_X_WORDS/KFB_Y_ROWS are 0 (no centering margin).
+ * 2026-07-21: TRANSPOSED layout (see bench/README.md's "KRAM write-stride
+ * transpose" section for the full derivation/measurement). The raycaster
+ * writes one vertical screen COLUMN at a time; under the old layout that
+ * meant every pixel write jumped KFB_ROW_WORDS (256) words in KRAM -- a
+ * stride guaranteed to ping-pong across 2 KiB DRAM pages (bench/
+ * opt_final_static_profile.txt's "after-DATA=19004417 (ping-pong,
+ * unfixable)" line). Storing logical column x at KRAM ROW x instead (i.e.
+ * physically transposing the buffer: word address = x*KFB_ROW_WORDS + y)
+ * makes a column write walk CONSECUTIVE addresses (stride +-1), eliminating
+ * that penalty -- and the KING BG0 affine unit (already in use for the old
+ * horizontal 2:1 scale-only setup) is repurposed to swap the axes back for
+ * display: A=0, D=0, B=0x0200, C=0x0100 (regs 0x38-0x3b, see
+ * king_bg0_affine_apply() in wolf_video.c) instead of the old A=0x0200,
+ * D=0x0100, B=C=0. Confirmed against the emulator's exact sampling formula
+ * (pcfxemu/mednafen/pcfx/king.c ROTCODE_PRE/ROTCODE_LOOP_*, ~line 2715):
+ *   src_x = (A*dst_x + B*dst_y)/256   (8.8 fixed; this is the BYTE-granularity
+ *                                       axis -- 2 samples/KRAM word)
+ *   src_y = (C*dst_x + D*dst_y)/256   (this is the WORD-ROW-granularity axis)
+ * B=0x0200 (2.0) mirrors the OLD A=0x0200 trick: dst_y (now the axis that
+ * varies fastest per KRAM word CPU-side) must step the byte-granularity
+ * source address by 2 per unit so it always lands on a fixed byte parity of
+ * a fat-pixel-doubled word (see FB_puti below) -- same reasoning as the old
+ * A=2.0, just moved to the other coefficient. C=0x0100 (1.0) mirrors the old
+ * D=1.0: dst_x (now the "row select" axis) advances the row index 1:1. Net
+ * result: BG0's width(512)/height(256) size registers (king_set_bg_size in
+ * wolf_video.c) are UNCHANGED -- only the four coefficient values move
+ * between registers, not the geometry itself.
  *
- * Writes stay word-aligned (no read-modify-write): FB_puti still stores
- * idx | idx<<8 so the sampled even byte carries the palette index regardless.
+ * Every caller that only goes through FB_col/FB_span/FB_puti (the whole
+ * renderer except the 3 raw-address sites in src/wl_draw.c and one in
+ * src/id_vl.c, all updated alongside this file) is unaffected: those macros'
+ * public (x,y) contract is unchanged, only the internal address formula and
+ * which of FB_col/FB_span is now the cheap (stride +-1) vs. expensive
+ * (stride +-KFB_ROW_WORDS) direction swapped. KFB_ROW_WORDS/KFB_PAGE_WORDS
+ * keep their old numeric values (256 / 0x10000 words) -- only their role
+ * (column stride instead of row stride) changed, so no buffer-size or
+ * BG-size-register change was needed.
+ *
+ * KFB_X_WORDS/KFB_Y_ROWS are 0 (no centering margin). Writes stay
+ * word-aligned (no read-modify-write): FB_puti still stores idx | idx<<8 so
+ * the sampled byte carries the palette index regardless of which byte of
+ * the word the hardware's byte-granularity axis picks.
  */
 #ifndef PCFX_KRAM_H
 #define PCFX_KRAM_H
@@ -64,21 +93,34 @@ static inline uint32_t pcfx_fb_page_base(int page)
  * (wolf_video.c) tracks it explicitly. */
 uint32_t pcfx_fb_display_base(void);
 
-/* Row offset (in KRAM words) for logical row y. */
-#define FB_YOFFSET(y)   ((unsigned)(y) * KFB_ROW_WORDS)
+/* KRAM word offset of logical pixel (x,y) in the TRANSPOSED layout: column x
+ * is KRAM row x (see this file's top comment). Named FB_XOFFSET now (was
+ * FB_YOFFSET pre-transpose) since it's x, not y, that's multiplied by the
+ * stride -- src/wl_draw.c's and src/id_vl.c's raw-address call sites use
+ * this directly instead of FB_col/FB_span when they need to seek with a
+ * custom (non +-1/+-KFB_ROW_WORDS) increment. */
+#define FB_XOFFSET(x)   ((unsigned)(x) * KFB_ROW_WORDS)
 
-/* Begin a vertical run (column) at logical (x,y): cursor advances one row/write.
- * always_inline: GCC 4.9.4 otherwise emits an out-of-line _FB_col and calls it
- * once per drawn column (hot). */
+/* Begin a vertical run (column) at logical (x,y): cursor advances one
+ * word/write (+1) -- this is now the CHEAP, contiguous direction (was
+ * +KFB_ROW_WORDS pre-transpose): logical column x is physical KRAM row x, so
+ * walking down a column walks consecutive KRAM addresses. always_inline:
+ * GCC 4.9.4 otherwise emits an out-of-line _FB_col and calls it once per
+ * drawn column (hot). */
 static inline __attribute__((always_inline)) void FB_col(unsigned x, unsigned y)
 {
-    king_kram_set_cursor(g_pcfx_fb_base + FB_YOFFSET(y) + x, (int)KFB_ROW_WORDS);
+    king_kram_set_cursor(g_pcfx_fb_base + FB_XOFFSET(x) + y, 1);
 }
 
-/* Begin a horizontal run (span) at logical (x,y): cursor advances one word/write. */
+/* Begin a horizontal run (span) at logical (x,y): cursor advances one
+ * KFB_ROW_WORDS/write -- this is now the EXPENSIVE, strided direction (was
+ * +1 pre-transpose): walking across a display row means jumping to a
+ * different physical KRAM row (x+1) each step. Not used by any per-frame
+ * hot path (see this file's top comment); only menus/text/status-widget
+ * code (src/id_vl.c, src/id_vh.c), which run far below field-rate cost. */
 static inline __attribute__((always_inline)) void FB_span(unsigned x, unsigned y)
 {
-    king_kram_set_cursor(g_pcfx_fb_base + FB_YOFFSET(y) + x, 1);
+    king_kram_set_cursor(g_pcfx_fb_base + FB_XOFFSET(x) + y, (int)KFB_ROW_WORDS);
 }
 
 /* Begin an arbitrary run at KRAM word `addr` with signed increment `inc`. */

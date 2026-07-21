@@ -348,8 +348,8 @@ void ScalePost (void)
 
     col = curshades[postsource[yw]];
     row = botrow;
-    addr = g_pcfx_fb_base + FB_YOFFSET(row) + postx;
-    FB_at(addr, -(int)KFB_ROW_WORDS);
+    addr = g_pcfx_fb_base + FB_XOFFSET(postx) + row;
+    FB_at(addr, -1);
     while(row >= toprow)
     {
         FB_puti(col);
@@ -375,8 +375,8 @@ void ScalePost (void)
      * ceiling color). Same shape as the old flat-color fill this replaces --
      * see this function's block comment. */
     row = viewheight - 1;
-    addr = g_pcfx_fb_base + FB_YOFFSET(row) + postx;
-    FB_at(addr, -(int)KFB_ROW_WORDS);
+    addr = g_pcfx_fb_base + FB_XOFFSET(postx) + row;
+    FB_at(addr, -1);
 
     /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S) -- one
      * leaf call covers the whole column (bottom zero-fill, wall-texel
@@ -417,8 +417,8 @@ void ScaleSkyPost (void)
     texoffs = TEXTUREMASK - ((xtex & (TEXTURESIZE - 1)) << TEXTURESHIFT);
 
     y = botrow;
-    addr = g_pcfx_fb_base + FB_YOFFSET(y) + postx;
-    FB_at(addr, -(int)KFB_ROW_WORDS);
+    addr = g_pcfx_fb_base + FB_XOFFSET(postx) + y;
+    FB_at(addr, -1);
     while(y >= midy)
     {
         FB_puti(postsourcesky[texoffs + (y * TEXTURESIZE) / skyheight]);
@@ -663,8 +663,17 @@ void CeilFloorPrepareFrame (void)
  * nothing but the seek's own two instructions (king_kram_set_cursor,
  * always_inline) followed by a straight run of `out.h` -- stays in
  * registers/icache instead of looping FB_puti's index-pack shift/or per
- * word. WV_VIEW_HEIGHT*KFB_ROW_WORDS (208*256 = 53248) is exactly divisible
- * by the unroll factor.
+ * word.
+ *
+ * 2026-07-21: clears the WHOLE page (KFB_PAGE_WORDS, 65536 words) now, not
+ * just WV_VIEW_HEIGHT*KFB_ROW_WORDS -- under the transposed layout (see
+ * pcfx_kram.h) the 208 valid rows per column are no longer a contiguous
+ * prefix of the buffer (every one of the 256 columns has its own 48-word
+ * unused tail at KRAM row x, offsets 208..255), so a prefix-only clear would
+ * miss most columns' padding and clear the wrong columns entirely. This is
+ * still a one-time (per fresh buffer) cost, not per-frame -- see below --
+ * so clearing the extra ~12K words is a negligible, non-per-frame cost.
+ * KFB_PAGE_WORDS/8 is exactly divisible by the unroll factor.
  *
  * NOT called per-frame: ScalePost's own seek (see above) already writes
  * every row of every column exactly once each frame -- a full-view clear on
@@ -677,7 +686,7 @@ void CeilFloorPrepareFrame (void)
  * SetupGameLevel() in wl_game.c. */
 void KingClear (void)
 {
-    unsigned n = (WV_VIEW_HEIGHT * KFB_ROW_WORDS) / 8u;
+    unsigned n = KFB_PAGE_WORDS / 8u;
 
     FB_at(g_pcfx_fb_base, 1);
     while (n--)
