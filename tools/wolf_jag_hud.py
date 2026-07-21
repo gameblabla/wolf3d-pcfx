@@ -57,8 +57,13 @@ FACE_ROWS = [(77, 108), (110, 141), (143, 174), (176, 207),
 FACE_COLS = [(1, 25), (30, 60), (65, 94), (99, 124), (134, 157)]
 FACE_W, FACE_H = 24, 32     # display size (per-frame consistent canvas)
 
-DIGIT_ROW_A = (341, 360)    # 0..4
-DIGIT_ROW_B = (360, 376)    # 5..9
+# The two digit rows nearly touch: row-A (0-4) glyphs span y342..357, a blank
+# line sits at y358, row-B (5-9) glyphs span y359..374. The old (341,360)/
+# (360,376) split let row A's bbox reach into y359 -- catching the top sliver of
+# the digit below (the stray underline seen beneath the "3") -- and clipped
+# row B's top pixel row. Cut cleanly at the y358 gap instead.
+DIGIT_ROW_A = (341, 358)    # 0..4
+DIGIT_ROW_B = (358, 376)    # 5..9
 DIGIT_COLS_A = [(30, 46), (48, 62), (64, 79), (80, 95), (98, 114)]
 DIGIT_COLS_B = [(29, 45), (47, 63), (64, 79), (81, 97), (98, 114)]
 DIGIT_W, DIGIT_H = 16, 18   # display size
