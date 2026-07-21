@@ -21,10 +21,15 @@ INCLUDES  := -Iinclude -Iplatform -Isrc -Isrc/generated \
              -I$(LIBPCFX)/include \
              -I$(V810)/include -I$(V810)/v810/include
 
+# BENCH=1: skip title/menu, boot straight into E1M1 gameplay (see
+# WOLF_PCFX_BENCH_MAP1 in src/wl_main.c) -- dev/benchmark-only, off by
+# default so normal builds are unaffected.
+BENCH     ?= 0
 CFLAGS    := -O2 -fomit-frame-pointer -fno-builtin -ffunction-sections \
              -fdata-sections -std=gnu99 -mv810 -mno-prolog-function -msda=0 -w \
              -MMD -MP $(INCLUDES) \
              $(if $(wildcard src/generated/lbas.h),-DHAVE_GENERATED_LBAS,) \
+             $(if $(filter 1,$(BENCH)),-DWOLF_PCFX_BENCH_MAP1,) \
              $(EXTRA)
 
 LDFLAGS   := -L$(LIBPCFX) \

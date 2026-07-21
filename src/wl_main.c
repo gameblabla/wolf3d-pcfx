@@ -94,7 +94,16 @@ int     param_difficulty = 1;           // default is "normal"
  * CAL_SetupGrFile, from the boot pack's per-glyph FONTGLYPH lumps -- see
  * id_vh.c's VWB_DrawPropString), so the full boot -> title -> menu ->
  * difficulty -> gameplay flow is navigable and legible. */
+#ifdef WOLF_PCFX_BENCH_MAP1
+/* Dev/benchmark-only: skip title/menu entirely and boot straight into E1M1
+ * gameplay (see DemoLoop()'s param_tedlevel!=-1 path below), so a headless
+ * run can drive movement input against a reproducible frame 0 = "in
+ * gameplay" instead of needing to script menu navigation first. Off unless
+ * built with EXTRA=-DWOLF_PCFX_BENCH_MAP1 / BENCH=1 (see Makefile). */
+int     param_tedlevel = 0;
+#else
 int     param_tedlevel = -1;
+#endif
 int     param_joystickindex = 0;
 int     param_audiobuffer = DEFAULT_AUDIO_BUFFER_SIZE;
 

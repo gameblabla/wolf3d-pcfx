@@ -1,0 +1,32 @@
+# Wolf3D PC-FX rendering benchmark input script.
+#
+# Drives the player through E1M1 (WOLF_PCFX_BENCH_MAP1 / BENCH=1 build boots
+# straight into gameplay, no menu navigation needed -- see param_tedlevel in
+# src/wl_main.c). Gameplay is on-screen by field ~1300 in this build (BIOS
+# splash -> CD-shell auto-run -> fade-in), so field 1350 is used as a safe,
+# reproducible "definitely in gameplay" start point for the movement pattern
+# below. Total window: fields 1350-4350 (3000 fields), covering forward
+# movement, both strafe directions, and turning -- representative 3D-render
+# gameplay load, not an idle/menu profile.
+#
+# Button names: A B C X Y Z START SELECT UP DOWN LEFT RIGHT
+# (X = strafe left, Y = strafe right, UP/DOWN = forward/back, LEFT/RIGHT =
+#  turn -- see platform/wolf_video.c WV_WolfPad() / src/id_in.c).
+1350 +UP
+1550 -UP
+1550 +X
+1750 -X
+1750 +Y
+1950 -Y
+1950 +UP
+2150 +LEFT
+2350 -LEFT
+2350 +RIGHT
+2550 -RIGHT
+2550 +X
+2750 -X
+2750 +UP
+2950 +Y
+3150 -Y
+3150 +UP
+4350 NONE
