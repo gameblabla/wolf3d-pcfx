@@ -147,9 +147,28 @@ def build_vswap_layout_header(vs, out_dir):
     print('wrote %s' % path)
 
 
+def find_safe_black_twin(pal):
+    """Closest opaque (non-zero-index) palette entry to pure black, by squared
+    RGB distance. Wolf3D's palette has no exact (0,0,0) twin (unlike doom-pcfx's
+    PLAYPAL index 247), so this picks the nearest -- see the index-0 remap
+    comment on WALLTEX/SPRITE below for why an opaque stand-in is needed at
+    all."""
+    best_i, best_d = 1, None
+    for i in range(1, len(pal)):
+        r, g, b = pal[i]
+        d = r * r + g * g + b * b
+        if best_d is None or d < best_d:
+            best_i, best_d = i, d
+    return best_i
+
+
 def build_palette_header(pal, out_path):
     yuv = [rgb_to_yuv(r, g, b) for (r, g, b) in pal]
     # Index 0 is the engine's transparency/sky key -- match doom-pcfx (Y=0).
+    # Any wall/sprite texel that legitimately wants opaque black must NOT use
+    # index 0 any more (see the WALLTEX/SPRITE index-0 remap in
+    # build_mappacks) -- it gets remapped to find_safe_black_twin() instead,
+    # same fix doom-pcfx applies to PLAYPAL art via --fix-index0.
     yuv[0] = 0x0088
 
     hpath = out_path
@@ -345,6 +364,61 @@ def map_slot_name(i):
     return 'E%d%s' % (ep, 'B' if n == 8 else 'S')   # 8=Boss, 9=Secret
 
 
+# --- index-0 remap (WALLTEX/SPRITE) ------------------------------------------
+# The PC-FX renderer punches a see-through hole to the RAINBOW floor/ceiling
+# layer wherever a KING BG0 pixel is left at palette index 0 (ScalePost's
+# transparent seek fill -- see wl_draw.c). Wolf3D's own art, however, uses
+# index 0 as an ordinary opaque colour (pure black in wolfpal.inc), so any
+# wall texture or sprite texel that is genuinely black would otherwise render
+# as a hole with the rainbow floor bleeding through it. Fix belongs in the
+# converter (mirrors doom-pcfx's tools/bake_wad.py --fix-index0): rewrite every
+# opaque index-0 texel to the closest non-zero palette entry
+# (find_safe_black_twin) before baking, so the pixel still looks black but is
+# opaque. Column/post transparency itself (SPRITE's compshape_t gaps) is
+# unaffected -- only opaque pixel bytes inside posts are touched.
+
+def remap_walltex_zero(chunk, safe):
+    """WALLTEX chunks are a flat 64x64 (4096-byte) indexed bitmap, no header --
+    every byte is a pixel, so a straight byte-wise replace is safe."""
+    if 0 not in chunk:
+        return chunk, 0
+    buf = bytearray(chunk)
+    n = buf.count(0)
+    for i in range(len(buf)):
+        if buf[i] == 0:
+            buf[i] = safe
+    return bytes(buf), n
+
+
+def remap_sprite_zero(chunk, safe):
+    """SPRITE chunks are compshape_t (see wolf_formats.decode_compshape):
+    header + per-column post lists + pixel bytes, all interleaved in one
+    blob. Only the actual opaque pixel bytes (chunk[top+y]) may be touched --
+    blindly byte-scanning the whole chunk would corrupt the u16 offsets/
+    counts in the post-list structure. Walks the same layout decode_compshape
+    parses, patching pixel bytes in place instead of building a bitmap."""
+    if len(chunk) < 4 + 64 * 2:
+        return chunk, 0
+    leftpix, rightpix = struct.unpack_from('<hh', chunk, 0)
+    dataofs = struct.unpack_from('<64H', chunk, 4)
+    buf = bytearray(chunk)
+    n = 0
+    for x in range(leftpix, rightpix + 1):
+        p = dataofs[x - leftpix]
+        while True:
+            end = struct.unpack_from('<h', buf, p)[0] >> 1
+            if end == 0:
+                break
+            top = struct.unpack_from('<h', buf, p + 2)[0]
+            start = struct.unpack_from('<h', buf, p + 4)[0] >> 1
+            for y in range(start, end):
+                if buf[top + y] == 0:
+                    buf[top + y] = safe
+                    n += 1
+            p += 6
+    return bytes(buf), n
+
+
 def wall_pages_for_plane0(plane0):
     pages = set()
     has_door = False
@@ -357,10 +431,27 @@ def wall_pages_for_plane0(plane0):
     return pages, has_door
 
 
-def build_mappacks(vs: wf.VSwap, maps, out_path):
+def build_mappacks(vs: wf.VSwap, maps, out_path, safe_black=None):
     entries = []
     summary = []
     doorwall = vs.sprite_start - 8
+    remap_texels = [0]  # mutable counter closed over below
+
+    def wall_chunk(page):
+        c = vs.wall_chunk(page)
+        if safe_black is None:
+            return c
+        c, n = remap_walltex_zero(c, safe_black)
+        remap_texels[0] += n
+        return c
+
+    def sprite_chunk(page):
+        c = vs.sprite_chunk(page)
+        if safe_black is None or not c:
+            return c
+        c, n = remap_sprite_zero(c, safe_black)
+        remap_texels[0] += n
+        return c
 
     for i, hdr, plane0, plane1 in maps:
         lumps = []
@@ -384,7 +475,7 @@ def build_mappacks(vs: wf.VSwap, maps, out_path):
                 wall_pages.add(doorwall + n)
         wall_pages = sorted(p for p in wall_pages if 0 <= p < vs.num_walls)
         for page in wall_pages:
-            lumps.append(Lump(KIND_WALLTEX, vs.wall_chunk(page), vswap_page=page, lz4=False))
+            lumps.append(Lump(KIND_WALLTEX, wall_chunk(page), vswap_page=page, lz4=False))
 
         # Sprite dead-code elimination by exact plane1 object-code needs the
         # full actor/state class table (per-actor multi-frame shapenum lists
@@ -394,7 +485,7 @@ def build_mappacks(vs: wf.VSwap, maps, out_path):
         # wrong subset. This inflates mappacks.bin (see report) but is
         # correct-by-construction.
         for page in range(vs.num_sprites):
-            lumps.append(Lump(KIND_SPRITE, vs.sprite_chunk(page), vswap_page=page, lz4=True))
+            lumps.append(Lump(KIND_SPRITE, sprite_chunk(page), vswap_page=page, lz4=True))
 
         name = map_slot_name(i)
         entries.append((name, lumps))
@@ -406,6 +497,9 @@ def build_mappacks(vs: wf.VSwap, maps, out_path):
     data = build_container(b'WPAK', entries)
     with open(out_path, 'wb') as f:
         f.write(data)
+    if safe_black is not None:
+        print('  index-0 remap: %d opaque black texels -> palette index %d'
+              % (remap_texels[0], safe_black))
     return data, summary
 
 
@@ -434,6 +528,9 @@ def main():
     pal = wf.read_gamepal(wolf4sdl)
     os.makedirs(os.path.dirname(os.path.abspath(args.palette)) or '.', exist_ok=True)
     build_palette_header(pal, args.palette)
+    safe_black = find_safe_black_twin(pal)
+    print('  index-0 (transparent key) opaque-black stand-in: index %d %r'
+          % (safe_black, pal[safe_black]))
 
     print('== VSWAP ==')
     vs = wf.VSwap(os.path.join(wl6dir, 'VSWAP.WL6'))
@@ -459,7 +556,7 @@ def main():
 
     print('== map packs ==')
     os.makedirs(os.path.dirname(os.path.abspath(args.mappacks)) or '.', exist_ok=True)
-    map_data, summary = build_mappacks(vs, maps, args.mappacks)
+    map_data, summary = build_mappacks(vs, maps, args.mappacks, safe_black=safe_black)
     print('  wrote %s (%d bytes)' % (args.mappacks, len(map_data)))
 
     print()
