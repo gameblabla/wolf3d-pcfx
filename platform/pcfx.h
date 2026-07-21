@@ -49,6 +49,31 @@
 #define FXVCE_STATUS        (*(volatile uint16_t*)(PCFX_IO_BASE + 0x0400u))
 #define FXVCE_VBLANK_BIT    0x0020u
 
+/* Inline equivalent of libpcfx's tetsu_get_raster() (src/tetsu.S: in.h
+ * 0x300[r0] / shr 5 / andi 0x1FF -- 3 instructions, mirrored verbatim here).
+ * pcfx_tetsu_raster_stable() below is on the single hottest spin-wait path in
+ * the whole program (present_spin_to / pcfx_present_poll / pcfx_present_flush
+ * busy-poll for vblank every field); profiling showed the plain jal-out to
+ * tetsu_get_raster() cost far more than the 3 instructions it runs -- V810
+ * profile (BENCH=1 headless) mapped ~12300 cyc/field (3.4% of a field) and
+ * ~700 icache misses/field to that one tiny library function's 32-byte code
+ * bucket, i.e. nearly every single call was missing the 1 KB icache because
+ * the spin loop and the callee live in different cache lines and the loop
+ * calls it back-to-back thousands of times while waiting for the raster
+ * window. Inlining removes the jal+jmp[lp] pair AND folds the read directly
+ * into the spinning loop's own cache footprint -- no separate call target to
+ * miss on. */
+static inline __attribute__((always_inline)) unsigned pcfx_tetsu_get_raster_fast(void)
+{
+    unsigned v;
+    __asm__ volatile (
+        "in.h 0x300[r0], %0\n\t"
+        "shr  5, %0\n\t"
+        "andi 0x1FF, %0, %0"
+        : "=r"(v) : : "cc");
+    return v;
+}
+
 /* ---- Stable Tetsu raster read (HuC6261 hardware-bug workaround) ------------
  * The Tetsu raster counter (read from I/O port 0x300 by tetsu_get_raster)
  * has a documented hardware bug: a single read can latch a transitional/bogus
@@ -64,13 +89,13 @@
  * the weapon sprite tears or glitches. */
 static inline unsigned pcfx_tetsu_raster_stable(void)
 {
-    unsigned a = (unsigned)tetsu_get_raster();
+    unsigned a = pcfx_tetsu_get_raster_fast();
     /* Two consecutive reads that agree = a coherent value.  They differ only if
      * one caught a mid-transition read (or the raster genuinely stepped a line
      * between them); either way retry.  Bounded so a pathological emulator can
      * never wedge the frame loop — 8 tries is far more than convergence needs. */
     for (unsigned tries = 0; tries < 8u; tries++) {
-        unsigned b = (unsigned)tetsu_get_raster();
+        unsigned b = pcfx_tetsu_get_raster_fast();
         if (a == b)
             return a;
         a = b;
