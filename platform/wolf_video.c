@@ -349,15 +349,19 @@ static void rainbow_init(void)
 
 /* ------------------------------------------------- deferred presentation --
  * (call contract in platform/pcfx_present.h; ported from doom-pcfx's
- * i_system_pcfx.c minus the RAINBOW re-arm branch -- there is no sky here, so
- * every flip takes the "no sky to re-arm" path: spin to raster 240 (past the
- * VDCs' SATB latch point) before publishing the weapon/HUD uploads.) */
-static void present_spin_to(unsigned raster)
-{
-    uint32_t spin = 0;
-    while (pcfx_tetsu_raster_stable() < raster && spin++ < 200000u) { }
-}
-
+ * i_system_pcfx.c minus the RAINBOW re-arm branch -- there is no sky here.
+ * Originally this acted on the wide [208..258] window and then spun in place
+ * to raster 240 (past the VDCs' common SATB-latch boundary) before publishing
+ * the weapon/HUD uploads, so the flip and the SATB-safe publish could be
+ * several hundred raster lines apart. With pcfx_present_tick() now called
+ * from real per-column poll sites during rendering (wl_draw.c/wl_scale.c),
+ * the window is caught far more often *before* raster 240, so that spin was
+ * mostly just paid inline instead of at the old sole call site
+ * (pcfx_present_flush() in WV_PresentFrame) -- no net win. Instead, narrow the
+ * action window to [240..258]: pure vblank, already past the SATB latch, so
+ * the flip and the uploads happen together with no spin at all. Frames where
+ * no poll site catches the raster before 240 still fall through to
+ * pcfx_present_flush()'s bounded busy-wait, same as before. */
 /* Body of pcfx_present_poll(), forced inline. pcfx_present_flush()'s spin
  * loop below is the hottest call site of this logic in the program -- a
  * BENCH=1 headless profile (see the tetsu_get_raster inlining commit on this
@@ -376,11 +380,12 @@ static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
         return;
     {
         unsigned r = pcfx_tetsu_raster_stable();
-        /* Act only inside [208..258]: early enough that the SAT publish still
-         * lands in this vblank, late enough to be tear-safe (BG0 rows
-         * 208..239 sit behind the opaque VDC HUD tiles; everything >= 240 is
-         * vblank). */
-        if (r < 208u || r > 258u)
+        /* Act only inside [240..258]: pure vblank, already past the VDCs'
+         * common SATB-latch boundary, so the flip and the weapon/text
+         * uploads below are tear-safe with no in-body spin needed. Frames
+         * that never see the raster in this window before pend is checked
+         * again fall through to pcfx_present_flush()'s bounded busy-wait. */
+        if (r < 240u || r > 258u)
             return;
     }
 
@@ -388,7 +393,6 @@ static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
     s_pend_buf = -1;
     g_pcfx_present_pend = 0;
 
-    present_spin_to(240u);   /* past the VDCs' common SATB-latch boundary */
     rainbow_rearm();         /* re-arm RAINBOW's floor/ceiling decode for the next field */
 
     pcfx_weapon_present();

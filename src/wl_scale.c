@@ -2,6 +2,7 @@
 
 #include "wl_def.h"
 #include "pcfx_kram.h"
+#include "pcfx_present.h"
 
 #ifdef USE_SHADING
 #include "wl_shade.h"
@@ -202,6 +203,12 @@ void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags)
 
         while (x1 < x2)
         {
+            /* Poll once per sprite column, not inside ScaleLine -- its
+             * per-segment loop holds an open KING KRAM cursor run (see
+             * pcfx_present.h contract). Between columns, no cursor/VRAM
+             * stream is open. */
+            pcfx_present_tick();
+
             if (wallheight[x1] < height)
             {
                 linecmds = &linesrc[shape->dataofs[i - shape->leftpix]];

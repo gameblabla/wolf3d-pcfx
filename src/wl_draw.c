@@ -7,6 +7,7 @@
 #include "pcfx_kram.h"
 #include "wolf_video.h"
 #include "pcfx_weapon.h"
+#include "pcfx_present.h"
 
 /*
 =============================================================================
@@ -1145,6 +1146,13 @@ void WallRefresh (void)
 
     for (pixx = 0; pixx < viewwidth; pixx++)
     {
+        /* No KING KRAM cursor run or VDC VRAM stream is open here -- every
+         * drawer below re-seeks its own cursor -- so this is a valid
+         * pcfx_present.h poll site; catches the vblank window mid-render
+         * instead of paying it as a blind spin in the next frame's
+         * pcfx_present_flush(). */
+        pcfx_present_tick();
+
         //
         // setup to trace a ray through pixx view pixel
         //

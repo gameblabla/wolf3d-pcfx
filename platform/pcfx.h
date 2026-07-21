@@ -52,7 +52,7 @@
 /* Inline equivalent of libpcfx's tetsu_get_raster() (src/tetsu.S: in.h
  * 0x300[r0] / shr 5 / andi 0x1FF -- 3 instructions, mirrored verbatim here).
  * pcfx_tetsu_raster_stable() below is on the single hottest spin-wait path in
- * the whole program (present_spin_to / pcfx_present_poll / pcfx_present_flush
+ * the whole program (pcfx_present_poll / pcfx_present_flush / wv_wait_vsync
  * busy-poll for vblank every field); profiling showed the plain jal-out to
  * tetsu_get_raster() cost far more than the 3 instructions it runs -- V810
  * profile (BENCH=1 headless) mapped ~12300 cyc/field (3.4% of a field) and

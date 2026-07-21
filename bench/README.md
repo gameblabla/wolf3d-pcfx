@@ -800,3 +800,50 @@ pure pixel-store cost). The remaining gap is no longer dominated by one
 hardware-fixed cost; the next candidates by profile share are BE (branch
 stalls, 16%), LD_H/LD_W data traffic, and the renderer's C-level column
 setup -- diffuse costs, no single 2x lever visible.
+
+## 2026-07-21 pass: CD DMA migration + in-render present polling (landed, real fps win)
+
+Two independent changes, measured separately against a fresh HEAD baseline
+(static 579 presents / 3000 fields, movement 524 presents / 3050 fields =
+10.30 fps -- reproduces the packed-pass entry above exactly).
+
+**1. CD reads migrated off the removed PIO path** (platform/pcfx_mappack.c):
+libpcfx dropped `eris_cd_read()` (CPU-PIO byte pump) entirely; the two
+mappack/bootpack read sites now call `eris_cd_read_dma()` directly -- real
+KING SCSI-to-KRAM DMA bounced through a 1024-word (one sector) scratch
+window in KRAM page 0's unclaimed tail (word 3*KFB_PAGE_WORDS; SCSI-DMA is
+already routed to page 0 by WV_Init() before any pack load runs). This is
+not just a build fix: gameplay demand-loads sprite pages from CD, so the
+PIO byte pump was burning CPU *during the movement run*. DMA migration
+alone: movement 524 -> 577 presents = **11.34 fps (+10.1%)**, static 579 ->
+592.
+
+**2. In-render present polling** (platform/wolf_video.c, src/wl_draw.c,
+src/wl_scale.c): the deferred presenter had exactly ONE runtime poll site
+(WV_BeginFrame), so a finished frame's pending flip was almost never
+serviced during the ~5-field render of the next frame -- it was paid as a
+blind raster spin inside the next WV_PresentFrame's pcfx_present_flush()
+(a fresh V810 profile attributed ~8% of all cycles to that spin+raster-read
+loop). Now `pcfx_present_tick()` (one load + branch when idle) runs at the
+top of every WallRefresh column and every ScaleShape sprite column -- both
+contract-safe sites (no KING cursor / VDC VRAM stream open between columns)
+-- and the poll body's action window narrowed [208..258] -> [240..258]
+(pure vblank, past the VDCs' SATB latch), which also deletes the in-body
+`present_spin_to(240)`: flip + weapon/text publish now happen together with
+zero spinning. On top of the DMA fix: static 592 -> **642 (+8.4%)**,
+movement 577 -> 597 presents = **11.73 fps (+3.4%)**.
+
+**Verification** (same methodology as every entry above): BENCH static
+screenshots at fields 1400/3000 vs the pre-pass baseline -- 3D view rows
+0-207 byte-identical; the only diffs are the documented benign HUD
+face-blink bbox (x 8-29, y 217-239) at field 3000, expected since flips now
+land earlier. Normal-build title + START-menu screens verified booting
+clean (byte-compare vs old baseline is not meaningful here: the DMA load
+path legitimately shifts what field the title appears on).
+
+**Net for the 20 fps goal: 10.30 -> 11.73 fps movement (+13.9% this pass,
++37% cumulative from 8.53).** The present-spin share of the profile is
+reclaimed; next known candidates: the ScalePost_Column icache aliasing
+(its sets 0x26c-0x360 mod 0x400 collide with HitHorizWall's 0x234-0x368,
+~250 misses/field concentrated in the hottest loop) and the diffuse
+LD_H/LD_W + flag-stall tail.
