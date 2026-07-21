@@ -341,7 +341,19 @@ static void present_spin_to(unsigned raster)
     while (pcfx_tetsu_raster_stable() < raster && spin++ < 200000u) { }
 }
 
-void pcfx_present_poll(void)
+/* Body of pcfx_present_poll(), forced inline. pcfx_present_flush()'s spin
+ * loop below is the hottest call site of this logic in the program -- a
+ * BENCH=1 headless profile (see the tetsu_get_raster inlining commit on this
+ * same pass) showed pcfx_present_flush() iterating thousands of times per
+ * real frame while waiting for the raster to enter the present window, each
+ * iteration previously paying a full jal + 3-word stack-frame save/restore +
+ * jmp[lp] just to run this ~15-instruction check-and-mostly-return body.
+ * Inlining it directly into the flush loop removes that call overhead from
+ * the hot path entirely; pcfx_present_poll() itself stays a real function
+ * (thin wrapper) for its one other, cold, call site (pcfx_present_tick() in
+ * pcfx_present.h, invoked once per presented frame, not worth inlining
+ * everywhere and duplicating this body's code size at). */
+static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
 {
     if (!g_pcfx_present_pend)
         return;
@@ -366,11 +378,16 @@ void pcfx_present_poll(void)
     pcfx_text_flush();
 }
 
+void pcfx_present_poll(void)
+{
+    pcfx_present_poll_body();
+}
+
 void pcfx_present_flush(void)
 {
     uint32_t spin = 0;
     while (g_pcfx_present_pend && spin++ < 4000000u)
-        pcfx_present_poll();
+        pcfx_present_poll_body();
 }
 
 /* -------------------------------------------------------------- palette ---- */
