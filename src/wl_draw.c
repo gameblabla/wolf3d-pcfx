@@ -244,54 +244,17 @@ boolean TransformTile (int tx, int ty, short *dispx, short *dispheight)
 
 //==========================================================================
 
-/*
-====================
-=
-= CalcHeight
-=
-= Calculates the height of xintercept,yintercept from viewx,viewy
-=
-====================
-*/
-
-int16_t CalcHeight (void)
-{
-    int16_t height;
-    fixed   gx,gy,gxt,gyt,nx;
-
-//
-// translate point to view centered coordinates
-//
-    gx = xintercept - viewx;
-    gy = yintercept - viewy;
-
-//
-// calculate nx
-//
-    gxt = FixedMul(gx,viewcos);
-    gyt = FixedMul(gy,viewsin);
-    nx = gxt - gyt;
-
-//
-// calculate perspective ratio
-//
-#ifdef BANDEDHOLOWALLS
-    if (nx < MINDIST)
-        nx = MINDIST - ((nx / 36) & 3);
-
-    height = (int16_t)(heightnumerator / (nx >> 8));
-
-    if (nx < MINDIST)
-        height = 0;
-#else
-    if (nx < MINDIST)
-        nx = MINDIST;             // don't let divide overflow
-
-    height = (int16_t)(heightnumerator / (nx >> 8));
-#endif
-
-    return height;
-}
+/* platform/wolf_calcheight.S: hand-scheduled V810 asm for CalcHeight --
+ * called once per rendered column (up to 256/frame) from WallRefresh's
+ * ray-cast hit handlers below. gcc compiled this as a non-leaf function
+ * (stack-spilling r28/r29/lp solely to survive two `jal FixedMul` calls);
+ * the asm version inlines both FixedMul calls directly (no jal at all) and
+ * is a true leaf, matching bit-for-bit the #else (non-BANDEDHOLOWALLS)
+ * behavior below -- see that file's header comment for the full derivation.
+ * BANDEDHOLOWALLS is not defined in this port (src/version.h), so that
+ * branch was never compiled here; if it's ever enabled, this asm routine
+ * must be extended (or bypassed) to match. */
+int16_t CalcHeight (void);
 
 //==========================================================================
 
