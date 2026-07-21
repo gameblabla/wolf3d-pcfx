@@ -248,3 +248,176 @@ numeric model of the exact bit operations against the C reference,
 removing the jal to a library routine living far from the hot renderer
 code reduces icache pollution from that jump, independent of the
 straight-line instruction count.
+
+(NOTE: between the FixedMul commit above and the 2026-07-21 pass below,
+two more commits landed -- `b98c481` HUD redesign (health added, mirrored
+ammo, DrawHUD skips recompositing when nothing changed) and `65dd831` a
+real correctness fix (`mem_zero_words_fast`'s `add 32, r6` silently
+wrapped to `add 0, r6` -- V810's short ADD's immediate field is a 5-bit
+*signed* value, -16..15, so 32 wrapped to 0 and every "bulk" zero-fill
+iteration re-cleared the same first 32 bytes forever; both callers,
+spotvis and s_hud_strip, were only ever clearing 32 of their bytes). Ask
+whoever ran that pass for numbers if needed -- this README was not
+updated for either at the time, and is being caught up here in passing.
+The `g_bench_present_count`/profile numbers used as the "before" baseline
+for the 2026-07-21 section below are freshly re-measured against
+`65dd831` (repo HEAD when that pass started), not against the last
+number this file had previously printed (488/489), since two undocumented
+commits sit in between.)
+
+## 2026-07-21 pass: eliminating jal/jmp overhead on the two hottest per-field call sites
+
+Starting point (HEAD = `65dd831`, freshly re-measured the same way as
+every number above): static-run (no `--commands`, fields 0-3000)
+`g_bench_present_count` = **493** (~9.85 fps equivalent); movement-run
+(`bench/movement.cmds`, fields 1300-4350) = 457/3050 fields = **8.98 fps**.
+V810 profile (static, 3000 fields): 120281 instructions/field, icache
+miss-rate 7.701%, JAL count 4680388 (system-wide, whole run).
+
+### tetsu_get_raster inlining
+
+The hottest 32-byte code bucket NOT already accounted for by the
+established OUT_H/ScalePost/SCSI-boot-load costs was `0x008c00`: 9305813
+count / 37015653 cycles / **2125064 icache misses** over the 3000-field
+run (12338 cyc/field, 3.4% of a field -- and 708 icache misses/field, or
+~5.5% of *all* icache misses system-wide, concentrated in one 32-byte
+bucket). `v810-nm` placed it inside libpcfx's `tetsu_get_raster()`
+(src/tetsu.S: `in.h 0x300[r0]` / `shr 5` / `andi 0x1FF` -- 3 real
+instructions). The caller is `pcfx_tetsu_raster_stable()`
+(platform/pcfx.h), on the single hottest spin-wait path in the program:
+`present_spin_to()`/`pcfx_present_poll()`/`pcfx_present_flush()`
+(platform/wolf_video.c) busy-poll it every field waiting for the raster
+to enter the present window, calling `tetsu_get_raster()` via `jal` up to
+9 times per stable-read attempt (an initial read plus up to 8 retries).
+Nearly every one of those calls missed the 1 KB icache, because the tiny
+spin loop and the tiny callee sit in different cache lines and the loop
+hammers it thousands of times per real frame.
+
+Fix: a `static inline __attribute__((always_inline))`
+`pcfx_tetsu_get_raster_fast()` in platform/pcfx.h, mirroring
+`tetsu_get_raster()`'s exact 3 instructions inline, replacing both call
+sites inside `pcfx_tetsu_raster_stable()`. No jal, no separate call
+target for the spin loop to miss on.
+
+Verified: `--screenshot` byte-identical (3D view AND HUD strip, no
+diffs at all, not even the usual benign blink one) at fields
+1400/2000/3000/3500. Static-run `g_bench_present_count`: 493 -> 515
+(+4.5%). Same-run icache miss-rate: 7.701% -> 6.768%; JAL count
+4680388 -> 2664184 (-43%, system-wide). The 0x008c00 bucket is gone
+entirely from the post-change top-16 hot list. Movement-run present
+count unchanged (457) -- noise floor for a change this size on that
+signal (see the static-vs-movement caveat earlier in this file).
+
+### pcfx_present_poll body inlining
+
+Re-profiling after the fix above still showed `pcfx_present_flush()`'s
+spin loop (platform/wolf_video.c) as the largest non-OUT_H cost: a few
+32-byte buckets inside it totalling ~24000 cyc/field. `pcfx_present_flush`
+calls `pcfx_present_poll()` once per spin iteration -- and it iterates
+thousands of times per real frame while waiting for the raster window --
+paying a full `jal` + 3-word stack-frame save/restore (r28/r29/lp) +
+`jmp[lp]` every single time, just to run `pcfx_present_poll`'s
+~15-instruction check-and-mostly-return body (the common case: raster
+not yet in [208,258], return immediately).
+
+Fix: split the body into `static inline __attribute__((always_inline))
+pcfx_present_poll_body()`; `pcfx_present_poll()` is now a thin wrapper
+around it (kept for its one other, cold, call site --
+`pcfx_present_tick()` in pcfx_present.h, called once per presented frame,
+not worth duplicating this body's code size at), and
+`pcfx_present_flush()`'s spin loop calls the inlined body directly --
+zero call overhead on the hot path.
+
+Verified: `--screenshot` byte-identical at 1400/2000/3000/3500 vs the
+tetsu-inlined build. Static `g_bench_present_count`: 515 -> **548**
+(+6.4%). JAL dropped out of the top-24 opcodes-by-cycles table entirely
+(previously 2664184 count / 11024934 cycles, ~1% of a field);
+ST_W/LD_W counts also dropped (stack-frame save/restore gone). icache
+miss-rate held steady (6.768% -> 6.797%, noise-level -- the win here is
+call-overhead elimination, not cache locality).
+
+### CalcHeight leafification
+
+`CalcHeight()` (src/wl_draw.c) runs once per rendered column (up to
+256/frame). `v810-objdump` showed gcc compiles it as a non-leaf function
+purely to survive two `jal FixedMul` calls -- a 3-word stack frame
+(r28/r29/lp) saved on entry, restored on both return paths, bracketing
+~14 instructions of real work (two fixed-point multiplies, a subtract, a
+MINDIST clamp, one native `div`).
+
+`platform/wolf_calcheight.S` replaces it with a true leaf: both FixedMul
+calls inlined directly (same MUL + rounding-carry + shr/shl/or
+reassembly as platform/wolf_fixedmul.S, no jal at all), so there's no
+frame to save either. Matches gcc's own constant-folding of the
+`nx<MINDIST` clamp (`MINDIST>>8 == 88`, sidestepping a runtime shift of a
+compile-time-known value) and its choice not to mask/sign-extend the
+`div` result before returning (the `(int16_t)` cast happens at the
+caller's 16-bit store into `wallheight[]`) -- confirmed identical via an
+objdump diff against the pre-change codegen. `BANDEDHOLOWALLS` is not
+defined in this port (src/version.h) so only the `#else` branch of the
+original C ever needed matching.
+
+Verified: `--screenshot` byte-identical at 1400/2000/3000/3500 (3D view
+and HUD strip, no diffs at all). Profile: icache miss-rate 6.797% ->
+6.436%, mean CPI 2.912 -> 2.895 cyc/instr. Raw `g_bench_present_count`
+at the fixed 3000-field window went 548 -> 529 -- looks like a
+regression, but isn't: present count was also checked at 1500/2000/2500/
+3500/4000 fields, and the gap vs. the pre-change build is a *constant*
+-19 at every single one of those (not growing), meaning it's a one-time
+cost paid once during CD boot load (a code-layout/size-driven timing
+shift, same category as the SCSI/memset boot-only costs documented
+above), not a per-frame regression. The post-load delta across an
+identical 2500-field window entirely past loading (1500->4000) is
+bit-for-bit the same for both builds: **416 presented frames either
+way**. Kept per this pass's own precedent (the pre-existing DrawHUD
+memclear-part-2 entry above): verified-correct, verified-cheaper at the
+instruction/icache level, gameplay fps unchanged (masked by boot noise
+here rather than by present-count's discreteness, but the same
+"don't discard a real, measured win just because present-count didn't
+move" logic applies).
+
+### DIV/MUL and other spin-loop patterns investigated, not changed
+
+Checked whether any other per-column/per-sprite code divides by a
+non-constant at meaningful frequency (`Scale3DShape` in src/wl_scale.c
+divides per sprite-texture-column, `FixedDiv` in src/wl_utils.c still
+uses a real int64 divide for the `TEXTURESIZE/2` fracstep setup) --
+both are real divisions of runtime values with no shift-replaceable
+constant divisor, already using the native V810 `div`/`FixedDiv`'s int64
+path is only reached a handful of times per sprite (not per column), and
+DIV/DIVU together are only ~0.35% of a field in the latest profile.
+Not a worthwhile target. `pcfx_get_tics()` (platform/pcfx_time.c) has one
+constant-divisor `divu` (`ms*7/100`) that's already a single native
+instruction post-multiply -- nothing to remove. No other tight
+call-in-a-spin-loop pattern like the two fixed above was found in
+platform/pcfx_weapon.c or platform/pcfx_text.c.
+
+### Where this pass landed
+
+Static-run `g_bench_present_count` (0-3000 fields): 493 -> 548 sustained
+post-load rate (+11.2%), 529 raw-at-3000 including the one-time
+CalcHeight-commit boot blip explained above. Movement-run present count
+stayed flat at 457 (8.98 fps) through the first two commits and ticked
+up to 478 (9.39 fps) after the third -- within this signal's documented
+noise band, not to be over-read either way.
+
+**20 fps is very unlikely to be reachable without touching the OUT_H
+hardware floor.** OUT_H alone is still 18.8% of a field at CPI 8.19 (see
+the fps-measurement section above: ~1.23 fields/frame just for the
+53248-pixel KRAM redraw, no dirty-rect tracking) -- untouched by
+anything in this pass, by design (the directive and every prior pass
+have both explicitly ruled out reducing resolution/overdraw). This
+pass's two real wins (tetsu inline, present-poll inline) closed real,
+verified call-overhead waste on the hottest non-rendering spin path, but
+that path was never more than ~6% of a field even before the fix; there
+is no comparably large *removable* call-overhead cost left that the
+profile's top-16 hot-code list surfaces -- the remaining non-OUT_H
+budget is either boot-only (SCSI/CD, confirmed via the 1300-vs-4350-field
+isolation technique established earlier in this file), already-optimal
+native instructions (MUL/DIV), or game logic spread thinly enough across
+many small functions that no single one is worth a hand-asm rewrite the
+way ScalePost/CalcHeight were. Closing the remaining ~1.8x gap to 20 fps
+would need either a resolution/overdraw reduction (a visible-quality
+tradeoff, explicitly out of scope) or reducing OUT_H's own per-write CPI
+(a hardware property of KRAM writes under pcfx-headless/real hardware,
+not something instruction scheduling can change).
