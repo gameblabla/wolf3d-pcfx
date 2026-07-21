@@ -382,15 +382,41 @@ void ScalePost (void)
     botrow = centery + ywcount - 1;
     yw=TEXTURESIZE-1;
 
-    while(botrow >= viewheight)
+    /* Clip the post's bottom to the view, i.e. skip the texels that fall below
+     * it. Wolf4SDL walks this ONE SCREEN ROW AT A TIME:
+     *
+     *     while (botrow >= viewheight) {
+     *         ywcount -= TEXTURESIZE/2;
+     *         while (ywcount <= 0) { ywcount += yd; yw--; }
+     *         botrow--;
+     *     }
+     *
+     * The row count it walks is pure off-screen overdraw, and it grows without
+     * bound as the player approaches a wall: wallheight maxes out around 2036
+     * (heightnumerator / (MINDIST>>8)), giving ywcount 254, botrow 373 and 134
+     * iterations of that loop -- for every post, every frame, before a single
+     * pixel is drawn. A profile put ScalePost at 4.2% of all RAM-code cycles
+     * with essentially all of it here.
+     *
+     * Closed form. With n = botrow - (viewheight-1) iterations, each doing
+     * ywcount -= 32 and then adding yd until positive, the final state is
+     *     ywcount = ywcount0 - 32n + yd*d,   yw = 63 - d
+     * where d is the SMALLEST count making it positive:
+     *     d = (32n >= ywcount0) ? (32n - ywcount0)/yd + 1 : 0
+     * The running per-iteration d equals this final d because the requirement
+     * 32k - ywcount0 is monotone in k, so no intermediate step can demand a
+     * larger d than the last one does. One DIV replaces the whole loop. yw is
+     * allowed to go negative exactly as before -- ScalePost_Build takes
+     * `remaining` (yw+1) and handles the <= 0 case. */
+    if (botrow >= viewheight)
     {
-        ywcount -= TEXTURESIZE/2;
-        while(ywcount <= 0)
-        {
-            ywcount += yd;
-            yw--;
-        }
-        botrow--;
+        int n = botrow - (viewheight - 1);
+        int t = n * (TEXTURESIZE/2) - ywcount;
+        int d = (t >= 0) ? (t / yd + 1) : 0;
+
+        ywcount += yd * d - n * (TEXTURESIZE/2);
+        yw      -= d;
+        botrow   = viewheight - 1;
     }
 #ifdef USE_SHADING
     /* Unchanged stretch math from the original; the pixel sink is the
@@ -1322,6 +1348,83 @@ static __attribute__((noinline)) int PushWallBackTile (int32_t xstep, int32_t ys
     return 0;
 }
 
+
+/* Vertical trace hit a door tile. Doors, like pushwalls, are rare enough per
+ * frame that their handling has no business sitting in WallRefresh's hot loop
+ * competing for a 1 KB icache -- see the PushWall* outlining above for the
+ * measurement that motivated it. Body moved verbatim; 0 == the old
+ * `goto passvert`, 1 == the old fall-through to `break`. */
+static __attribute__((noinline)) int TraceVertDoor (int32_t ystep)
+{
+    doorobj_t *door;
+    fixed      yinttemp;
+
+    door = &doorobjlist[tilehit & ~BIT_DOOR];
+
+    if (door->action == dr_open)
+        return 0;                            // door is open, continue tracing
+
+    yinttemp = yintercept + (ystep >> 1);    // add halfstep to current intercept position
+
+    //
+    // midpoint is outside tile, so it hit the side of the wall before a door
+    //
+    if (yinttemp >> TILESHIFT != yinttile)
+        return 0;
+
+    if (door->action != dr_closed)
+    {
+        //
+        // the trace hit the door plane at pixel position yintercept, see if the door is
+        // closed that much
+        //
+        if ((word)yinttemp < door->position)
+            return 0;
+    }
+
+    yintercept = yinttemp;
+    xintercept = ((fixed)xtile << TILESHIFT) + (TILEGLOBAL/2);
+
+    HitVertDoor();
+    return 1;
+}
+
+/* Horizontal trace hit a door tile -- see TraceVertDoor. */
+static __attribute__((noinline)) int TraceHorizDoor (int32_t xstep)
+{
+    doorobj_t *door;
+    fixed      xinttemp;
+
+    door = &doorobjlist[tilehit & ~BIT_DOOR];
+
+    if (door->action == dr_open)
+        return 0;                            // door is open, continue tracing
+
+    xinttemp = xintercept + (xstep >> 1);    // add half step to current intercept position
+
+    //
+    // midpoint is outside tile, so it hit the side of the wall before a door
+    //
+    if (xinttemp >> TILESHIFT != xinttile)
+        return 0;
+
+    if (door->action != dr_closed)
+    {
+        //
+        // the trace hit the door plane at pixel position xintercept, see if the door is
+        // closed that much
+        //
+        if ((word)xinttemp < door->position)
+            return 0;
+    }
+
+    xintercept = xinttemp;
+    yintercept = ((fixed)ytile << TILESHIFT) + (TILEGLOBAL/2);
+
+    HitHorizDoor();
+    return 1;
+}
+
 /* Vertical trace hit a sliding wall (tilehit == BIT_WALL). 0 = `passvert`. */
 static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
 {
@@ -1589,9 +1692,7 @@ void WallRefresh (void)
 {
     int16_t   angle;
     int32_t   xstep,ystep;
-    fixed     xinttemp,yinttemp;                            // holds temporary intercept position
     longword  xpartial,ypartial;
-    doorobj_t *door;
 
     lastside = -1;                      /* no post pending -- see postwidth */
 
@@ -1702,36 +1803,10 @@ vertentry:
                 if (tilehit & BIT_DOOR)
                 {
                     //
-                    // hit a vertical door, so find which coordinate the door would be
-                    // intersected at, and check to see if the door is open past that point
+                    // hit a vertical door (outlined -- see TraceVertDoor)
                     //
-                    door = &doorobjlist[tilehit & ~BIT_DOOR];
-
-                    if (door->action == dr_open)
-                        goto passvert;                       // door is open, continue tracing
-
-                    yinttemp = yintercept + (ystep >> 1);    // add halfstep to current intercept position
-
-                    //
-                    // midpoint is outside tile, so it hit the side of the wall before a door
-                    //
-                    if (yinttemp >> TILESHIFT != yinttile)
+                    if (!TraceVertDoor (ystep))
                         goto passvert;
-
-                    if (door->action != dr_closed)
-                    {
-                        //
-                        // the trace hit the door plane at pixel position yintercept, see if the door is
-                        // closed that much
-                        //
-                        if ((word)yinttemp < door->position)
-                            goto passvert;
-                    }
-
-                    yintercept = yinttemp;
-                    xintercept = ((fixed)xtile << TILESHIFT) + (TILEGLOBAL/2);
-
-                    HitVertDoor();
                 }
                 else if (tilehit == BIT_WALL)
                 {
@@ -1785,36 +1860,10 @@ horizentry:
                 if (tilehit & BIT_DOOR)
                 {
                     //
-                    // hit a horizontal door, so find which coordinate the door would be
-                    // intersected at, and check to see if the door is open past that point
+                    // hit a horizontal door (outlined -- see TraceHorizDoor)
                     //
-                    door = &doorobjlist[tilehit & ~BIT_DOOR];
-
-                    if (door->action == dr_open)
-                        goto passhoriz;                      // door is open, continue tracing
-
-                    xinttemp = xintercept + (xstep >> 1);    // add half step to current intercept position
-
-                    //
-                    // midpoint is outside tile, so it hit the side of the wall before a door
-                    //
-                    if (xinttemp >> TILESHIFT != xinttile)
+                    if (!TraceHorizDoor (xstep))
                         goto passhoriz;
-
-                    if (door->action != dr_closed)
-                    {
-                        //
-                        // the trace hit the door plane at pixel position xintercept, see if the door is
-                        // closed that much
-                        //
-                        if ((word)xinttemp < door->position)
-                            goto passhoriz;
-                    }
-
-                    xintercept = xinttemp;
-                    yintercept = ((fixed)ytile << TILESHIFT) + (TILEGLOBAL/2);
-
-                    HitHorizDoor();
                 }
                 else if (tilehit == BIT_WALL)
                 {
