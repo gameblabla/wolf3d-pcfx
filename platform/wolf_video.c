@@ -564,9 +564,22 @@ void WV_BeginFrame(void)
     pcfx_present_tick();
 }
 
+#ifdef WOLF_PCFX_BENCH_MAP1
+/* Dev/benchmark-only presented-frame counter, read back post-run via
+ * `--dump ram` + its known symbol address (v810-nm) to compute the actual
+ * presented-frames/elapsed-field ratio for a --frames N headless run --
+ * the V810 profile's per-field cycle counts can't distinguish "one frame
+ * every field" from "one frame every 3 fields" (see bench/README.md). */
+volatile uint32_t g_bench_present_count = 0;
+#endif
+
 void WV_PresentFrame(void)
 {
     const int page = s_back_page;      /* the page the renderer just drew into */
+
+#ifdef WOLF_PCFX_BENCH_MAP1
+    g_bench_present_count++;
+#endif
 
     /* Ensure the PREVIOUS flip already completed before reusing/naming a new
      * pending buffer -- bounded spin, costs nothing if it's long done. */

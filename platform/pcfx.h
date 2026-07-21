@@ -156,13 +156,4 @@ static inline void king_kram_stream(const uint16_t *src, int n)
 static inline void king_kram_fill(uint16_t value, int n)
 { for (int i = 0; i < n; i++) write_kram(value); }
 
-/* Fast zero-fill of `n` KRAM words at the cursor (cursor must already be
- * set, e.g. via FB_at/king_kram_set_cursor). Hand-scheduled V810 asm in
- * platform/wolf_scalepost.S (NOT inlined here -- an inlined 8x-unrolled
- * body duplicated at every call site bloats the caller's code enough to
- * hurt icache locality more than the unroll saves; a real out-of-line
- * function, called via jal from both of ScalePost's fill runs, keeps one
- * copy). n<=0 is a safe no-op. */
-extern void kram_fill_zero_fast(int n);
-
 #endif /* PCFX_H */

@@ -295,10 +295,11 @@ int16_t CalcHeight (void)
 
 //==========================================================================
 
-/* platform/wolf_scalepost.S: hand-scheduled V810 asm for ScalePost's hot
- * per-row wall-texel loop (see that function's #else branch below). */
-extern int ScalePost_TextureRun(int row, int toprow, int ywcount, int yd,
-                                 const byte *texptr, int remaining);
+/* platform/wolf_scalepost.S: hand-scheduled V810 asm for ScalePost's whole
+ * hot column -- bottom zero-fill, wall-texel stepper, top zero-fill -- as a
+ * single leaf routine (one call/return per column instead of three). */
+extern int ScalePost_Column(int botrow, int toprow, int ywcount, int yd,
+                             const byte *texptr, int remaining, int row_start);
 
 /*
 ===================
@@ -414,21 +415,14 @@ void ScalePost (void)
     addr = g_pcfx_fb_base + FB_YOFFSET(row) + postx;
     FB_at(addr, -(int)KFB_ROW_WORDS);
 
-    kram_fill_zero_fast(row - botrow);
-    row = botrow;
-
-    if (yw >= 0)
-    {
-        /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S) --
-         * this is the single hottest loop in the renderer (~38% of all
-         * attributed cycles, see bench/baseline_profile.txt). Bit-for-bit
-         * identical semantics to the C loop it replaces, including the
-         * "row not decremented on texture-exhausted break" quirk the
-         * bottom fill loop below depends on. */
-        row = ScalePost_TextureRun(row, toprow, ywcount, yd, postsource + yw, yw + 1);
-    }
-
-    kram_fill_zero_fast(row + 1);
+    /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S) -- one
+     * leaf call covers the whole column (bottom zero-fill, wall-texel
+     * stepper, top zero-fill), the single hottest code in the renderer
+     * (~38% of all attributed cycles, see bench/baseline_profile.txt).
+     * Bit-for-bit identical semantics to the three-piece C/asm split it
+     * replaces, including the "row not decremented on texture-exhausted
+     * break" quirk the trailing zero-fill depends on. */
+    ScalePost_Column(botrow, toprow, ywcount, yd, postsource + yw, yw + 1, row);
 #endif
 }
 
