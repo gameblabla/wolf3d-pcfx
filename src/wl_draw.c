@@ -703,12 +703,13 @@ byte vgaCeiling[]=
 void CeilFloorPrepareFrame (void)
 {
     WV_RainbowSetCeiling(vgaCeiling[gamestate.episode*10+gamestate.mapon], s_floor_color);
-    /* Advances GameLoop's WV_RainbowFadeIn ramp, if one is active -- a cheap
+    /* Advances GameLoop's WV_SceneFadeIn ramp, if one is active -- a cheap
      * no-op otherwise. This runs once per ACTUAL rendered gameplay frame
      * (ThreeDRefresh calls this every frame), which is what makes the fade
      * play out over real level graphics instead of over whatever static
-     * screen was last drawn -- see WV_RainbowFadeIn's comment. */
-    WV_RainbowFrameTick();
+     * screen was last drawn -- see WV_SceneFadeIn's comment. Drives RAINBOW
+     * and the main KING palette in lockstep. */
+    WV_SceneFrameTick();
 }
 
 /* PC-FX: fast clear of the 3D view to palette index 0 (transparent -- the

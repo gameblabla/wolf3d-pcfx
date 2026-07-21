@@ -76,33 +76,35 @@ void WV_FadeTo(int target_fade, int steps);
  * See platform/wolf_video.c's RAINBOW floor/ceiling block. */
 void WV_RainbowSetCeiling(int ceil_idx, int floor_idx);
 
-/* Instantly force the RAINBOW layer to neutral black (no ramp). Call when
- * leaving gameplay for a static screen (loading, death, intermission, ...)
- * so BG0's index-0 "black" fills (e.g. PreloadGraphics' NOW LOADING screen)
- * show real black instead of whatever level's ceiling/floor color RAINBOW
- * was last holding -- RAINBOW is a free-running hardware layer, re-armed
- * every field regardless of game state, so its VCE colors persist across
- * screens unless explicitly reset. */
-void WV_RainbowHide(void);
+/* Instantly force RAINBOW *and* the main 0..255 KING palette to neutral
+ * black together (no ramp). Call when leaving gameplay for a static screen
+ * (loading, death, intermission, ...) so BG0's index-0 "black" fills (e.g.
+ * PreloadGraphics' NOW LOADING screen) show real black instead of whatever
+ * level's ceiling/floor color RAINBOW was last holding -- RAINBOW is a
+ * free-running hardware layer, re-armed every field regardless of game
+ * state, so its VCE colors persist across screens unless explicitly reset.
+ * Blacking the KING palette too keeps both layers in the same state, so a
+ * later WV_SceneFadeIn has one consistent starting point to ramp from. */
+void WV_SceneFadeHide(void);
 
-/* Arms a fade of JUST the RAINBOW floor/ceiling layer from black up to its
- * currently-programmed colors (WV_RainbowSetCeiling's last call), spread over
- * the next `steps` calls to WV_RainbowFrameTick() -- NOT a blocking vsync
- * spin like WV_FadeTo: this only records the ramp, so it's safe to call
- * before gameplay's first frame is actually drawn (a blocking spin here would
- * play out over whatever's still on screen at the time, which right after
- * PreloadGraphics is the "NOW LOADING" buffer -- its own fade-out only dims
- * the main 0..255 palette, not RAINBOW's separate VCE range). Call once when
- * gameplay actually starts (right after the loading screen returns). A no-op
- * if already fully visible. */
-void WV_RainbowFadeIn(int steps);
+/* Arms a fade from black up to full brightness, across BOTH RAINBOW's
+ * floor/ceiling layer (WV_RainbowSetCeiling's last-programmed colors) AND
+ * the main 0..255 KING palette, spread over the next `steps` calls to
+ * WV_SceneFrameTick() -- NOT a blocking vsync spin like WV_FadeTo: this only
+ * records the ramp, so it's safe to call before gameplay's first frame is
+ * actually drawn (a blocking spin here would play out over whatever's still
+ * on screen at the time, which right after PreloadGraphics is the "NOW
+ * LOADING" buffer). Call once when gameplay actually starts (right after the
+ * loading screen returns). A no-op if already fully visible. */
+void WV_SceneFadeIn(int steps);
 
-/* Advances one step of an in-progress WV_RainbowFadeIn ramp; a cheap no-op if
- * none is active. Call once per ACTUAL DRAWN GAMEPLAY FRAME -- src/wl_draw.c's
+/* Advances one step of an in-progress WV_SceneFadeIn ramp (both RAINBOW and
+ * the main KING palette move together); a cheap no-op if none is active.
+ * Call once per ACTUAL DRAWN GAMEPLAY FRAME -- src/wl_draw.c's
  * CeilFloorPrepareFrame() (itself called once per ThreeDRefresh) is the only
- * intended caller, which is what ties "RAINBOW fades in" to "real level
+ * intended caller, which is what ties "the scene fades in" to "real level
  * graphics are on screen" rather than to elapsed time. */
-void WV_RainbowFrameTick(void);
+void WV_SceneFrameTick(void);
 
 /* -------------------------------------------------------------- input ------
  * WV_PollPad() returns the CURRENTLY HELD button mask (no edge detection --

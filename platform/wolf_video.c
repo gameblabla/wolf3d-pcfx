@@ -244,7 +244,7 @@ static void rainbow_rearm(void)
  * VCE palette writes) -- call whenever the ceiling color changes, not
  * per-frame. `ceil_idx`/`floor_idx` are indices into the normal 0..255 game
  * palette (wolf_palette_yuv[]), same as the old flat-fill colors. Re-applies
- * through the current RAINBOW fade level (WV_RainbowHide/WV_RainbowFadeIn),
+ * through the current RAINBOW fade level (WV_SceneFadeHide/WV_SceneFadeIn),
  * so this is safe to call while hidden or mid-fade -- it just updates what
  * the layer fades TOWARD, not the fade level itself. */
 void WV_RainbowSetCeiling(int ceil_idx, int floor_idx)
@@ -256,29 +256,37 @@ void WV_RainbowSetCeiling(int ceil_idx, int floor_idx)
     upload_rainbow_palette();
 }
 
-/* See wolf_video.h. RAINBOW free-runs (rainbow_rearm() every field,
- * unconditionally) regardless of what's on screen, so its last-programmed
- * colors otherwise persist right through static (non-gameplay) screens --
- * this is what let the previous level's sky bleed through PreloadGraphics'
- * "NOW LOADING" black (BLACK is palette index 0, RAINBOW's BG0 color-key).
- * Forcing the fade level to 0 makes fade_yuv return flat black regardless of
- * s_rainbow_ceil_idx/floor_idx, with no need to know or touch those. Also
- * cancels any ramp in progress (see WV_RainbowFadeIn) so a hide always wins. */
-void WV_RainbowHide(void)
+/* See wolf_video.h. Blacks out RAINBOW *and* the main 0..255 KING palette
+ * together, so a "hidden scene" reads as flat black on both layers, not just
+ * RAINBOW -- otherwise BG0 content that's already on screen (or drawn before
+ * the next real frame) would still show through at full brightness while
+ * only the sky was suppressed. RAINBOW free-runs (rainbow_rearm() every
+ * field, unconditionally) regardless of what's on screen, so its last-
+ * programmed colors otherwise persist right through static (non-gameplay)
+ * screens -- this is what let the previous level's sky bleed through
+ * PreloadGraphics' "NOW LOADING" black (BLACK is palette index 0, KING BG0's
+ * RAINBOW color-key). Forcing the fade level to 0 makes fade_yuv return flat
+ * black regardless of the colors actually programmed, with no need to know
+ * or touch them. Also cancels any ramp in progress (see WV_SceneFadeIn) so a
+ * hide always wins. WV_SetPaletteFade (below) already does the KING half of
+ * this -- reused here rather than duplicated. */
+void WV_SceneFadeHide(void)
 {
     s_rainbow_ramp_steps = 0;
-    if (s_rainbow_fade == 0)
-        return;
-    s_rainbow_fade = 0;
-    upload_rainbow_palette();
+    if (s_rainbow_fade != 0) {
+        s_rainbow_fade = 0;
+        upload_rainbow_palette();
+    }
+    WV_SetPaletteFade(0);
 }
 
-/* See wolf_video.h. Arms a ramp from the CURRENT fade level to fully visible
- * over `steps` calls to WV_RainbowFrameTick() -- does not itself block or
- * write anything, so it's safe to call before the first real gameplay frame
- * is drawn (the ramp only actually progresses once ThreeDRefresh starts
- * running, via CeilFloorPrepareFrame -> WV_RainbowFrameTick each frame). */
-void WV_RainbowFadeIn(int steps)
+/* See wolf_video.h. Arms a ramp from the CURRENT fade level to fully visible,
+ * across BOTH RAINBOW and the main KING palette together, over `steps` calls
+ * to WV_SceneFrameTick() -- does not itself block or write anything, so it's
+ * safe to call before the first real gameplay frame is drawn (the ramp only
+ * actually progresses once ThreeDRefresh starts running, via
+ * CeilFloorPrepareFrame -> WV_SceneFrameTick each frame). */
+void WV_SceneFadeIn(int steps)
 {
     if (steps < 1) steps = 1;
     if (s_rainbow_fade >= WV_PALETTE_FADE_FULL) {
@@ -289,19 +297,24 @@ void WV_RainbowFadeIn(int steps)
     s_rainbow_ramp_steps = steps;
 }
 
-/* See wolf_video.h. Advances one step of a WV_RainbowFadeIn ramp, if one is
+/* See wolf_video.h. Advances one step of a WV_SceneFadeIn ramp, if one is
  * active; a cheap no-op otherwise (one integer compare). Must be called from
  * somewhere that only runs on actual drawn gameplay frames -- see
- * CeilFloorPrepareFrame() in src/wl_draw.c, the only caller. */
-void WV_RainbowFrameTick(void)
+ * CeilFloorPrepareFrame() in src/wl_draw.c, the only caller. Drives RAINBOW's
+ * two VCE entries and the main 0..255 KING palette from the SAME computed
+ * level each step, so both fade in perfectly together rather than the sky
+ * lagging (or leading) the walls/HUD. */
+void WV_SceneFrameTick(void)
 {
     if (s_rainbow_ramp_steps <= 0)
         return;
     {
         int done = s_rainbow_ramp_total - s_rainbow_ramp_steps + 1;
-        s_rainbow_fade = (WV_PALETTE_FADE_FULL * done) / s_rainbow_ramp_total;
+        int level = (WV_PALETTE_FADE_FULL * done) / s_rainbow_ramp_total;
+        s_rainbow_fade = level;
+        upload_rainbow_palette();
+        WV_SetPaletteFade(level);
     }
-    upload_rainbow_palette();
     s_rainbow_ramp_steps--;
 }
 

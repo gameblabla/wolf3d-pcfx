@@ -966,10 +966,10 @@ PreloadGraphics (void)
      * free-runs behind every screen (rainbow_rearm() every field regardless
      * of game state) still holding whatever level's ceiling/floor color was
      * last programmed, so without this the "black" background here would
-     * show that stale sky/floor color instead of black. GameLoop fades
-     * RAINBOW back in once real level graphics are up (see WV_RainbowFadeIn
-     * there) -- see platform/wolf_video.h. */
-    WV_RainbowHide ();
+     * show that stale sky/floor color instead of black. GameLoop fades both
+     * RAINBOW and the main KING palette back in together once real level
+     * graphics are up (see WV_SceneFadeIn there) -- see platform/wolf_video.h. */
+    WV_SceneFadeHide ();
 
     VWB_Bar (0, 0, screenWidth, screenHeight, BLACK);
 

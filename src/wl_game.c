@@ -1414,20 +1414,28 @@ void GameLoop (void)
         }
 
         /* Real level graphics are up now (PreloadGraphics' "NOW LOADING"
-         * screen, if shown, is done) -- arm a fade of the RAINBOW floor/
-         * ceiling layer back from the black WV_RainbowHide() left it at (see
-         * PreloadGraphics/wl_inter.c). This only ARMS the ramp (see
-         * WV_RainbowFadeIn's comment) -- it does NOT call
-         * CeilFloorPrepareFrame()/tick it here, on purpose: that would
-         * consume the ramp's first step before PlayLoop has drawn a single
-         * real frame, fading in visibly over the stale "NOW LOADING" buffer
-         * still on screen at this exact point instead of over real level
-         * graphics. PlayLoop's first ThreeDRefresh calls CeilFloorPrepareFrame
-         * itself, which sets this level's real ceiling color AND takes the
-         * ramp's first step together, in the same already-real frame. A
-         * no-op if RAINBOW's already fully visible (e.g. the `died` respawn
-         * path, which never hid it). */
-        WV_RainbowFadeIn (30);   // same 30-step beat as VW_FadeIn/VW_FadeOut
+         * screen, if shown, is done) -- arm a fade of BOTH the RAINBOW floor/
+         * ceiling layer and the main KING palette back from the black
+         * WV_SceneFadeHide() left them at (see PreloadGraphics/wl_inter.c).
+         * This only ARMS the ramp (see WV_SceneFadeIn's comment) -- it does
+         * NOT call CeilFloorPrepareFrame()/tick it here, on purpose: that
+         * would consume the ramp's first step before PlayLoop has drawn a
+         * single real frame, fading in visibly over the stale "NOW LOADING"
+         * buffer still on screen at this exact point instead of over real
+         * level graphics. PlayLoop's first ThreeDRefresh calls
+         * CeilFloorPrepareFrame itself, which sets this level's real ceiling
+         * color AND takes the ramp's first step together, in the same
+         * already-real frame. A no-op if the scene's already fully visible
+         * (e.g. the `died` respawn path, which never hid it).
+         *
+         * screenfaded is cleared here too: PreloadGraphics' VW_FadeOut() (or
+         * the `died` path's own fade) left it set, and PlayLoop's own `if
+         * (screenfaded) VW_FadeIn()` would otherwise blocking-ramp the SAME
+         * main KING palette to full brightness in one shot right after the
+         * first frame -- fighting our gradual per-frame ramp above. This
+         * scene fade now owns that transition instead. */
+        WV_SceneFadeIn (30);   // same 30-step beat as VW_FadeIn/VW_FadeOut
+        screenfaded = false;
 
 //        DrawLevel ();                     // ADDEDFIX 5 - moved up  Chris Chokan
 
