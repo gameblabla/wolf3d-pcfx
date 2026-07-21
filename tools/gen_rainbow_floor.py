@@ -34,10 +34,17 @@ RLE payload, per 256px scanline run using index `idx` (0..127):
 """
 import argparse
 
-VIEW_HEIGHT = 208
+VIEW_HEIGHT = 240            # full WV_SCREEN_HEIGHT plane, not just the 208-row
+                              # 3D view -- RAINBOW is a background hardware
+                              # layer independent of wall-column drawing, so it
+                              # can (and now does) span the whole physical
+                              # screen; the VDC HUD strip (rows 208-239) simply
+                              # draws opaquely over it on its own tile layer.
 BLOCK_LINES = 16
 NUM_BLOCKS = VIEW_HEIGHT // BLOCK_LINES
-HORIZON = VIEW_HEIGHT // 2   # matches wl_draw.c's `row < viewheight/2` ceiling/floor split
+HORIZON = 122                 # dark grey (ceiling) rows 0-121, light grey
+                              # (floor) rows 122-239 -- explicit split, no
+                              # longer tied to viewheight/2
 
 CEIL_IDX = 1
 FLOOR_IDX = 2
