@@ -478,7 +478,7 @@ void CA_RLEWexpand (word *source, word *dest, int32_t length, word rlewtag)
 #define WOLF_BOOT_LUMP_FONTGLYPH  6u
 #define WOLF_BOOT_LUMP_ICONPIC    7u
 
-static uint8_t s_bootArena[96u * 1024u];       /* raw CD read of the whole boot pack; PIC lump points straight into this, kept resident for the entire game (91743 bytes measured with both fonts baked in -- see tools/wolf_assets.py build_bootpack) */
+static uint8_t s_bootArena[128u * 1024u];      /* raw CD read of the whole boot pack; PIC lump points straight into this, kept resident for the entire game. Was 96KB when the HUD used the small PC (VGAGRAPH) icon pics; the Atari Jaguar face/digit art (tools/wolf_jag_hud.py) is larger and pushed the pack to ~100KB, so this was raised to 128KB (headroom, static RAM is not tight -- see the boot-pack "too large" Quit below). */
 static uint8_t s_bootIconArena[32u * 1024u];   /* halved, decompressed ICONPIC pixels, likewise kept resident forever */
 static uint8_t s_iconScratch[2048];            /* decompress-before-halve scratch (max baked ICONPIC raw_len is ~1.2KB) */
 
