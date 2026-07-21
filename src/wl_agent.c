@@ -284,11 +284,11 @@ void StatusDrawPic (unsigned x, unsigned y, unsigned picnum)
  * overlay transparently on the scene -- index 0 = transparent, and the Jaguar
  * art (tools/wolf_jag_hud.py) is quantised so every opaque pixel has both VDC
  * nibbles set. The strip is the bottom 32 display lines (rows 208..239). */
-#define HUD_STRIP_W   256
-#define HUD_STRIP_H   32
+#define HUD_STRIP_W   128     /* = PCFX_TEXT HUD_COLS*8 (bottom-left tile block)  */
+#define HUD_STRIP_H   64      /* = PCFX_TEXT_HUD_ROWS*8 (ammo row over face row)  */
 #define HUD_FACE_X     8      /* face left inset within the strip                */
-#define HUD_ICON_GAP   6      /* space between face and ammo icon                */
-#define HUD_NUM_GAP    4      /* space between ammo icon and the count           */
+#define HUD_AMMO_H    32      /* top band: ammo icon + count                     */
+#define HUD_ICON_GAP   4      /* space between ammo icon and the count           */
 
 static byte s_hud_strip[HUD_STRIP_W * HUD_STRIP_H];
 
@@ -343,25 +343,19 @@ static int hud_strip_blit (int chunknum, int dx, int dy)
 void DrawHUD (void)
 {
     int face = HUD_FacePic();
-    int fw, fh, iw, ih, dh, x, dy;
+    int fh, iw, ih, dh, x, dy;
     char str[8];
     int  len, i;
 
     memset (s_hud_strip, 0, sizeof(s_hud_strip));   /* all transparent */
 
-    /* BJ face, bottom-aligned at the strip's left. */
-    fh = pictable[face - STARTPICS].height;
-    fw = hud_strip_blit (face, HUD_FACE_X, HUD_STRIP_H - fh);
-
-    /* ammo bullet icon, vertically centred, to the right of the face. */
-    x  = HUD_FACE_X + (fw ? fw : 24) + HUD_ICON_GAP;
+    /* Top band: ammo bullet icon + count, left-aligned above the face. */
     ih = pictable[GUNPIC - STARTPICS].height;
-    iw = hud_strip_blit (GUNPIC, x, (HUD_STRIP_H - ih) / 2);
-    x += (iw ? iw : 18) + HUD_NUM_GAP;
+    iw = hud_strip_blit (GUNPIC, HUD_FACE_X, (HUD_AMMO_H - ih) / 2);
+    x  = HUD_FACE_X + (iw ? iw : 11) + HUD_ICON_GAP;
 
-    /* ammo count, monospaced, vertically centred next to the icon. */
     dh = pictable[N_0PIC - STARTPICS].height;
-    dy = (HUD_STRIP_H - dh) / 2;
+    dy = (HUD_AMMO_H - dh) / 2;
     ltoa (gamestate.ammo, str, 10);
     len = (int) strlen (str);
     for (i = 0; i < len; i++)
@@ -371,6 +365,10 @@ void DrawHUD (void)
         hud_strip_blit (chunk, x, dy);
         x += (dw ? dw : 16);
     }
+
+    /* Bottom band: BJ face, bottom-aligned at the strip's left. */
+    fh = pictable[face - STARTPICS].height;
+    hud_strip_blit (face, HUD_FACE_X, HUD_STRIP_H - fh);
 
     pcfx_hud_submit (s_hud_strip);
 }

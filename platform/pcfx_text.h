@@ -26,7 +26,7 @@
 #define PCFX_TEXT_COLS 32
 #define PCFX_TEXT_ROWS 30
 
-#define PCFX_TEXT_HUD_ROWS 4                   /* bottom 4 cell rows = the 32px HUD bar */
+#define PCFX_TEXT_HUD_ROWS 8                   /* bottom 8 cell rows = a 64px HUD region (ammo stacked above the face) */
 
 void pcfx_text_init(void);                     /* upload font CG, enable the BG layer  */
 void pcfx_text_begin(void);                    /* clear all cells (blank tile)         */

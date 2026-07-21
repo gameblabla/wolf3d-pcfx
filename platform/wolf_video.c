@@ -345,13 +345,13 @@ unsigned WV_PollPad(void)
     if (raw & JOY_DOWN)   m |= WV_PAD_DOWN;
     if (raw & JOY_LEFT)   m |= WV_PAD_LEFT;
     if (raw & JOY_RIGHT)  m |= WV_PAD_RIGHT;
-    if (raw & JOY_II)     m |= WV_PAD_FIRE;
-    if (raw & JOY_I)      m |= WV_PAD_USE;
-    if (raw & JOY_IV)     m |= WV_PAD_STRAFE;
+    if (raw & JOY_II)     m |= WV_PAD_FIRE;         /* B */
+    if (raw & JOY_I)      m |= WV_PAD_USE;          /* A */
+    if (raw & JOY_IV)     m |= WV_PAD_STRAFE_LEFT;  /* X */
+    if (raw & JOY_V)      m |= WV_PAD_STRAFE_RIGHT; /* Y */
+    if (raw & JOY_III)    m |= WV_PAD_WEAPON_NEXT;  /* C */
+    if (raw & JOY_VI)     m |= WV_PAD_WEAPON_PREV;  /* Z */
     if (raw & JOY_SELECT) m |= WV_PAD_RUN;
-    if (raw & JOY_III)    m |= WV_PAD_WEAPON_NEXT;
-    if (raw & JOY_V)      m |= WV_PAD_WEAPON_PREV;
-    if (raw & JOY_VI)     m |= WV_PAD_MENU;
-    if (raw & JOY_RUN)    m |= WV_PAD_START;
+    if (raw & JOY_RUN)    m |= WV_PAD_MENU;
     return m;
 }

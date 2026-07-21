@@ -40,7 +40,12 @@
  * HUD CG is re-uploaded when a widget changes (pcfx_text_hud_update). */
 #define HUD_TILE_BASE    0x80
 #define HUD_ROW0         (PCFX_TEXT_ROWS - PCFX_TEXT_HUD_ROWS)   /* first HUD cell row */
-#define HUD_STRIP_W      256
+/* The in-game HUD occupies a bottom-LEFT block, HUD_COLS wide x PCFX_TEXT_HUD_ROWS
+ * tall, not the full 32-col screen width -- so the taller (8-row) region needed to
+ * stack the ammo above the face still fits in <=128 HUD tiles (8*16=128), whose CG
+ * ends exactly at the weapon banks (VRAM 0x1000). */
+#define HUD_COLS         16
+#define HUD_STRIP_W      (HUD_COLS * 8)         /* 128px composited strip width */
 
 /* Persistent shadow tilemap (tile numbers); only changed intervals are flushed. */
 static u16 s_bat[BAT_CELLS];
@@ -173,9 +178,9 @@ void pcfx_text_hud_place(void)
     if (s_hud_visible && !s_hud_overwritten)
         return;
     for (int r = 0; r < PCFX_TEXT_HUD_ROWS; r++)
-        for (int c = 0; c < PCFX_TEXT_COLS; c++)
+        for (int c = 0; c < HUD_COLS; c++)
             bat_set((HUD_ROW0 + r) * BAT_W + c,
-                    (u16)(HUD_TILE_BASE + r * PCFX_TEXT_COLS + c));
+                    (u16)(HUD_TILE_BASE + r * HUD_COLS + c));
     s_hud_overwritten = 0;
 }
 
@@ -213,7 +218,7 @@ void pcfx_text_hud_update(const unsigned char *strip)
     build_remap();
 
     for (int tr = 0; tr < PCFX_TEXT_HUD_ROWS; tr++)
-        for (int tc = 0; tc < PCFX_TEXT_COLS; tc++) {
+        for (int tc = 0; tc < HUD_COLS; tc++) {
             int changed = !s_hud_shadow_valid;
             for (int y = 0; y < 8 && !changed; y++) {
                 const u8 *src = strip + (tr * 8 + y) * HUD_STRIP_W + tc * 8;
@@ -227,7 +232,7 @@ void pcfx_text_hud_update(const unsigned char *strip)
             if (!changed)
                 continue;
 
-            unsigned tile = HUD_TILE_BASE + tr * PCFX_TEXT_COLS + tc;
+            unsigned tile = HUD_TILE_BASE + tr * HUD_COLS + tc;
             u16 cg0[16] = {0}, cg1[16] = {0};
             for (int y = 0; y < 8; y++) {
                 u16 w01_0 = 0, w23_0 = 0, w01_1 = 0, w23_1 = 0;
@@ -271,9 +276,9 @@ void pcfx_text_stage(void)
 {
     if (s_hud_visible && !s_hud_this_frame)
         for (int r = 0; r < PCFX_TEXT_HUD_ROWS; r++)
-            for (int c = 0; c < PCFX_TEXT_COLS; c++) {
+            for (int c = 0; c < HUD_COLS; c++) {
                 int i = (HUD_ROW0 + r) * BAT_W + c;
-                u16 hud = (u16)(HUD_TILE_BASE + r * PCFX_TEXT_COLS + c);
+                u16 hud = (u16)(HUD_TILE_BASE + r * HUD_COLS + c);
                 if (s_bat[i] == hud)
                     bat_set(i, BLANK_TILE);
             }

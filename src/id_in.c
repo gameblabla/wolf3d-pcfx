@@ -131,17 +131,38 @@ bool IN_IsInputGrabbed (void)
  * Keyboard[] array stays false -- there's no PC-FX equivalent, and nothing
  * critical (gameplay input goes through IN_ReadControl below, not
  * Keyboard[]). */
+/* GAMEPLAY buttons read buttonstate[bt_*] = Keyboard[buttonscan[bt_*]] each
+ * frame (wl_play.c PollKeyboardButtons; the joystick/mouse paths are disabled
+ * on this port), so the pad's action buttons only work if we drive the SAME
+ * scancodes buttonscan[] maps to. buttonscan defaults (wl_play.c) are
+ *   bt_attack=sc_Control  bt_strafe=sc_Alt  bt_run=sc_LShift  bt_use=sc_Space
+ *   bt_ready{knife,pistol,machinegun,chaingun}=sc_1..sc_4
+ * and IN_Startup below wires the two cycle + two strafe scancodes we add here.
+ * Earlier this only set the menu scancodes (Return/Escape/arrows/Space), so
+ * FIRE/STRAFE/RUN/weapon-switch never registered in gameplay -- that's the
+ * "can't fire / can't strafe" bug this fixes. */
 static void IN_UpdateVirtualKeyboard (unsigned pad)
 {
     memset (Keyboard, 0, sizeof(Keyboard));
 
+    /* d-pad -> movement (PollKeyboardMove reads dirscan[] = the arrow keys). */
     Keyboard[sc_UpArrow]    = (pad & WV_PAD_UP)    != 0;
     Keyboard[sc_DownArrow]  = (pad & WV_PAD_DOWN)  != 0;
     Keyboard[sc_LeftArrow]  = (pad & WV_PAD_LEFT)  != 0;
     Keyboard[sc_RightArrow] = (pad & WV_PAD_RIGHT) != 0;
-    Keyboard[sc_Return]     = (pad & (WV_PAD_FIRE | WV_PAD_START)) != 0;
+
+    /* gameplay action buttons (buttonscan[] scancodes). */
+    Keyboard[sc_Control]    = (pad & WV_PAD_FIRE)         != 0;  /* bt_attack      */
+    Keyboard[sc_Space]      = (pad & WV_PAD_USE)          != 0;  /* bt_use         */
+    Keyboard[sc_LShift]     = (pad & WV_PAD_RUN)          != 0;  /* bt_run         */
+    Keyboard[sc_Z]          = (pad & WV_PAD_STRAFE_LEFT)  != 0;  /* bt_strafeleft  */
+    Keyboard[sc_X]          = (pad & WV_PAD_STRAFE_RIGHT) != 0;  /* bt_straferight */
+    Keyboard[sc_E]          = (pad & WV_PAD_WEAPON_NEXT)  != 0;  /* bt_nextweapon  */
+    Keyboard[sc_Q]          = (pad & WV_PAD_WEAPON_PREV)  != 0;  /* bt_prevweapon  */
+
+    /* menu/UI: FIRE also confirms, MENU (pad RUN) opens/backs out. */
+    Keyboard[sc_Return]     = (pad & WV_PAD_FIRE)  != 0;
     Keyboard[sc_Escape]     = (pad & WV_PAD_MENU)  != 0;
-    Keyboard[sc_Space]      = (pad & WV_PAD_USE)   != 0;
 
     if (Keyboard[sc_Return])
         LastScan = sc_Return;
@@ -185,6 +206,15 @@ void IN_Startup(void)
 
     JoyNumButtons = 0;
     MousePresent = false;
+
+    /* buttonscan[] ships mappings only for attack/strafe-mod/run/use and the
+     * four ready-weapon slots (wl_play.c). Wire the scancodes our FX-Pad synth
+     * (IN_UpdateVirtualKeyboard) drives for the weapon-cycle and dedicated
+     * strafe buttons so they reach buttonstate[] via PollKeyboardButtons. */
+    buttonscan[bt_nextweapon] = sc_E;
+    buttonscan[bt_prevweapon] = sc_Q;
+    buttonscan[bt_strafeleft]  = sc_Z;
+    buttonscan[bt_straferight] = sc_X;
 
     IN_Started = true;
 }
@@ -255,8 +285,8 @@ void IN_ReadControl (ControlInfo *info)
 
     if (pad & WV_PAD_FIRE)
         buttons |= 1 << 0;         // bt_attack
-    if (pad & WV_PAD_STRAFE)
-        buttons |= 1 << 1;         // bt_strafe
+    if (pad & (WV_PAD_STRAFE_LEFT | WV_PAD_STRAFE_RIGHT))
+        buttons |= 1 << 1;         // bt_strafe (legacy ControlInfo path)
     if (pad & WV_PAD_RUN)
         buttons |= 1 << 2;         // bt_run
     if (pad & WV_PAD_USE)

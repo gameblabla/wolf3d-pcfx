@@ -80,14 +80,14 @@ void WV_FadeTo(int target_fade, int steps);
 #define WV_PAD_DOWN         0x0002u   /* d-pad down                     */
 #define WV_PAD_LEFT         0x0004u   /* d-pad left                     */
 #define WV_PAD_RIGHT        0x0008u   /* d-pad right                    */
-#define WV_PAD_FIRE         0x0010u   /* JOY_II  -- fire weapon         */
+#define WV_PAD_FIRE         0x0010u   /* JOY_II  -- fire weapon (+ menu confirm) */
 #define WV_PAD_USE          0x0020u   /* JOY_I   -- use/open door       */
-#define WV_PAD_STRAFE       0x0040u   /* JOY_IV  -- strafe modifier     */
-#define WV_PAD_RUN          0x0080u   /* JOY_SELECT -- run modifier     */
-#define WV_PAD_WEAPON_NEXT  0x0100u   /* JOY_III -- cycle weapon fwd    */
-#define WV_PAD_WEAPON_PREV  0x0200u   /* JOY_V   -- cycle weapon back   */
-#define WV_PAD_MENU         0x0400u   /* JOY_VI  -- menu/map            */
-#define WV_PAD_START        0x0800u   /* JOY_RUN -- pad's RUN face button, used as start/confirm */
+#define WV_PAD_STRAFE_LEFT  0x0040u   /* JOY_IV  -- strafe left         */
+#define WV_PAD_RUN          0x0080u   /* JOY_SELECT -- run (hold)       */
+#define WV_PAD_WEAPON_NEXT  0x0100u   /* JOY_III -- next weapon         */
+#define WV_PAD_STRAFE_RIGHT 0x0200u   /* JOY_V   -- strafe right        */
+#define WV_PAD_WEAPON_PREV  0x0400u   /* JOY_VI  -- prev weapon         */
+#define WV_PAD_MENU         0x0800u   /* JOY_RUN -- open/close menu (Esc)*/
 
 /* Returns the WV_PAD_* bitmask of currently held buttons. */
 unsigned WV_PollPad(void);
