@@ -75,6 +75,42 @@ void    ScaleSkyPost();
 
 int     postx;
 byte    *postsource;
+
+/* ---- DOS-style POST COALESCING (2026-07-22) --------------------------------
+ * Restored from the original id Software DOS renderer (wolf3d/WOLFSRC/
+ * WL_DRAW.C, HitVertWall/HitHorizWall/Hit*Door): consecutive screen columns
+ * whose rays land on the SAME texture column of the SAME wall are merged into
+ * ONE scaled post `postwidth` columns wide, instead of re-running the whole
+ * texture-mapping stepper per column. Wolf4SDL dropped this entirely and calls
+ * ScalePost() once per column unconditionally, which is what this port
+ * inherited.
+ *
+ * It matters enormously here. Instrumenting the movement benchmark (run-length
+ * histogram weighted by wall height, i.e. by actual emitted words) showed only
+ * 8% of the wall-drawing work lives in runs of length 1; 92% is in runs of
+ * 2..5, with 3s and 4s dominating -- because the columns that cost the most are
+ * exactly the tall, NEAR walls, and a near wall's 64 texture columns are spread
+ * across hundreds of screen columns. ScalePost_Column was 58% of all RAM-code
+ * cycles before this change.
+ *
+ * As in DOS, a merged column takes the run's first column's height verbatim
+ * (`wallheight[pixx] = wallheight[pixx-1]`), so a wide post is a flat strip
+ * rather than per-column perspective. That is the original game's own
+ * behaviour and look; Wolf4SDL's per-column heights were the deviation. It
+ * also means CalcHeight()'s DIV is skipped for merged columns, along with
+ * ScalePost()'s setup, PM_GetPage() and the wallpic/texture selection.
+ *
+ * `lastside` distinguishes the four drawers so a vertical and a horizontal
+ * face of the same tile never merge: 1 = vertical wall, 0 = horizontal wall,
+ * 2 = door (doors key off tilehit alone, which is unique per door, exactly as
+ * DOS does). -1 means "no post pending". The pending post is flushed by the
+ * next non-matching column and, finally, by WallRefresh's own flush before
+ * DrawScaleds() runs -- see the end of WallRefresh(). */
+int      postwidth;                     /* columns this pending post covers  */
+static int   lastside = -1;
+static int   lastintercept;
+static word  lasttilehit;
+static int   lasttexture;
 #ifdef USE_SKYWALLPARALLAX
 byte    *postsourcesky;
 #endif
@@ -261,9 +297,24 @@ int16_t CalcHeight (void);
 
 /* platform/wolf_scalepost.S: hand-scheduled V810 asm for ScalePost's whole
  * hot column -- bottom zero-fill, wall-texel stepper, top zero-fill -- as a
- * single leaf routine (one call/return per column instead of three). */
-extern int ScalePost_Column(int botrow, int toprow, int ywcount, int yd,
-                             const byte *texptr, int remaining, int row_start);
+ * single leaf routine (one call/return per column instead of three).
+ *
+ * Split into BUILD + BLAST for post coalescing (see `postwidth` above):
+ * ScalePost_Build runs the stepper once and writes the finished column into a
+ * RAM word buffer with st.h; ScalePost_Blast streams that buffer into KRAM
+ * with out.h, once per screen column the post covers. A KRAM port write costs
+ * ~8.3 cycles against ~3 for a RAM store, so building once and blasting N
+ * times is far cheaper than N stepper passes for N >= 2 -- which is where 92%
+ * of the wall-drawing work lives. */
+extern int  ScalePost_Build(int botrow, int toprow, int ywcount, int yd,
+                             const byte *texptr, int remaining, int row_start,
+                             uint16_t *dst);
+extern void ScalePost_Blast(const uint16_t *src, int nwords);
+
+/* One rendered column, in emission order. viewheight/2 words (120 at
+ * viewheight 240); 4-byte aligned and a multiple of 4 words long, both
+ * required by ScalePost_Blast's ld.w-based 4-deep unroll. */
+static uint16_t s_postbuf[WV_SCREEN_HEIGHT / 2] __attribute__((aligned(4)));
 
 /*
 ===================
@@ -424,19 +475,34 @@ void ScalePost (void)
      * so row_start (= viewheight-1) is odd -- the asm requires that (the
      * column always opens on a fresh word and closes exactly at word 0). */
     row = viewheight - 1;
+
+    /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S). Build the
+     * column once (bottom zero-fill, wall-texel stepper, top zero-fill --
+     * the single hottest code in the renderer), then blast it into each of
+     * the postwidth screen columns this post covers. Visible-pixel-identical
+     * semantics to the per-pixel version, including the "row not decremented
+     * on texture-exhausted break" quirk the trailing zero-fill depends on
+     * (see wolf_scalepost.S's header for the one dropped invisible padding
+     * write). */
     addr = g_pcfx_fb_base + FB_XOFFSET(postx) + ((unsigned)row >> 1);
     FB_at(addr, -1);
+    ScalePost_Build(botrow, toprow, ywcount, yd, postsource + yw, yw + 1, row,
+                     s_postbuf);
 
-    /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S) -- one
-     * leaf call covers the whole column (bottom zero-fill, wall-texel
-     * stepper, top zero-fill), the single hottest code in the renderer
-     * (~38% of all attributed cycles, see bench/baseline_profile.txt),
-     * emitting packed pixel-pair words. Visible-pixel-identical semantics
-     * to the per-pixel version, including the "row not decremented on
-     * texture-exhausted break" quirk the trailing zero-fill depends on
-     * (see wolf_scalepost.S's header for the one dropped invisible
-     * padding write). */
-    ScalePost_Column(botrow, toprow, ywcount, yd, postsource + yw, yw + 1, row);
+    /* Build wrote the post's FIRST column straight to KRAM as it went, and a
+     * copy of it into s_postbuf; replay that copy into the remaining columns.
+     * A width-1 post (the common case only for distant walls) therefore never
+     * enters this loop and pays just the extra st.h per word. */
+    {
+        const int nwords = (row + 1) >> 1;      /* = viewheight/2 */
+        int i;
+        for (i = 1; i < postwidth; i++)
+        {
+            addr = g_pcfx_fb_base + FB_XOFFSET(postx + i) + ((unsigned)row >> 1);
+            FB_at(addr, -1);
+            ScalePost_Blast(s_postbuf, nwords);
+        }
+    }
 #endif
 }
 
@@ -535,8 +601,25 @@ void HitVertWall (void)
         xintercept += TILEGLOBAL;
     }
 
+    if (lastside == 1 && lastintercept == xtile && lasttilehit == tilehit
+        && lasttexture == texture)
+    {
+        /* same texture column of the same wall face -- widen the pending post */
+        wallheight[pixx] = wallheight[pixx - 1];
+        postwidth++;
+        return;
+    }
+    if (lastside != -1)
+        ScalePost ();                   /* flush the post this one ends */
+
+    lastside = 1;
+    lastintercept = xtile;
+    lasttilehit = tilehit;
+    lasttexture = texture;
+
     wallheight[pixx] = CalcHeight();
     postx = pixx;
+    postwidth = 1;
 
     if (tilehit & BIT_WALL)
     {
@@ -555,7 +638,6 @@ void HitVertWall (void)
 #ifdef USE_SKYWALLPARALLAX
     postsourcesky = postsource - texture;
 #endif
-    ScalePost ();
 }
 
 
@@ -582,8 +664,24 @@ void HitHorizWall (void)
     else
         texture = TEXTUREMASK - texture;
 
+    if (lastside == 0 && lastintercept == ytile && lasttilehit == tilehit
+        && lasttexture == texture)
+    {
+        wallheight[pixx] = wallheight[pixx - 1];
+        postwidth++;
+        return;
+    }
+    if (lastside != -1)
+        ScalePost ();
+
+    lastside = 0;
+    lastintercept = ytile;
+    lasttilehit = tilehit;
+    lasttexture = texture;
+
     wallheight[pixx] = CalcHeight();
     postx = pixx;
+    postwidth = 1;
 
     if (tilehit & BIT_WALL)
     {
@@ -602,7 +700,6 @@ void HitHorizWall (void)
 #ifdef USE_SKYWALLPARALLAX
     postsourcesky = postsource - texture;
 #endif
-    ScalePost ();
 }
 
 //==========================================================================
@@ -624,8 +721,22 @@ void HitHorizDoor (void)
     doornum = tilehit & ~BIT_DOOR;
     texture = ((xintercept - doorobjlist[doornum].position) >> FIXED2TEXSHIFT) & TEXTUREMASK;
 
+    if (lastside == 2 && lasttilehit == tilehit && lasttexture == texture)
+    {
+        wallheight[pixx] = wallheight[pixx - 1];
+        postwidth++;
+        return;
+    }
+    if (lastside != -1)
+        ScalePost ();
+
+    lastside = 2;
+    lasttilehit = tilehit;
+    lasttexture = texture;
+
     wallheight[pixx] = CalcHeight();
     postx = pixx;
+    postwidth = 1;
 
     switch (doorobjlist[doornum].lock)
     {
@@ -646,8 +757,6 @@ void HitHorizDoor (void)
     }
 
     postsource = PM_GetPage(doorpage) + texture;
-
-    ScalePost ();
 }
 
 //==========================================================================
@@ -669,8 +778,22 @@ void HitVertDoor (void)
     doornum = tilehit & ~BIT_DOOR;
     texture = ((yintercept - doorobjlist[doornum].position) >> FIXED2TEXSHIFT) & TEXTUREMASK;
 
+    if (lastside == 2 && lasttilehit == tilehit && lasttexture == texture)
+    {
+        wallheight[pixx] = wallheight[pixx - 1];
+        postwidth++;
+        return;
+    }
+    if (lastside != -1)
+        ScalePost ();
+
+    lastside = 2;
+    lasttilehit = tilehit;
+    lasttexture = texture;
+
     wallheight[pixx] = CalcHeight();
     postx = pixx;
+    postwidth = 1;
 
     switch (doorobjlist[doornum].lock)
     {
@@ -691,8 +814,6 @@ void HitVertDoor (void)
     }
 
     postsource = PM_GetPage(doorpage) + texture;
-
-    ScalePost ();
 }
 
 //==========================================================================
@@ -1472,6 +1593,8 @@ void WallRefresh (void)
     longword  xpartial,ypartial;
     doorobj_t *door;
 
+    lastside = -1;                      /* no post pending -- see postwidth */
+
     for (pixx = 0; pixx < viewwidth; pixx++)
     {
         /* No KING KRAM cursor run or VDC VRAM stream is open here -- every
@@ -1721,7 +1844,17 @@ passhoriz:
             xinttile = xintercept >> TILESHIFT;
         }
     }
+
+    /* Flush the last pending post of the frame. Must happen before
+     * DrawScaleds() so sprites still composite over finished wall columns
+     * (see the post-coalescing comment near postwidth). */
+    if (lastside != -1)
+    {
+        ScalePost ();
+        lastside = -1;
+    }
 }
+
 
 
 /*

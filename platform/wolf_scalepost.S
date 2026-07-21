@@ -47,10 +47,29 @@
  * inline measurably regressed icache miss-rate when tried (6.92% ->
  * 7.35%, see bench/README.md's ScalePost_Column section).
  *
- * C signature (unchanged):
- *   int ScalePost_Column(int botrow, int toprow, int ywcount, int yd,
+ * 2026-07-22, POST COALESCING (see src/wl_draw.c's `postwidth` comment): as
+ * it emits each word the routine now writes it BOTH to KRAM (out.h, ~8.3
+ * cycles -- the post's first screen column, exactly as before) AND to a
+ * caller-supplied RAM word buffer (st.h, ~3 cycles). ScalePost_Blast() then
+ * replays that buffer into each of the post's REMAINING columns. A one-column
+ * post therefore pays only the extra st.h and never touches the buffer again,
+ * while an N-column post runs this stepper once instead of N times. Restoring the DOS renderer's merging of
+ * adjacent columns that share a texture column means a run of N columns now
+ * runs this stepper ONCE and pays only N cheap blasts, instead of N full
+ * stepper passes; a height-weighted histogram of the movement benchmark put
+ * 92% of all wall-drawing work in runs of N=2..5.
+ *
+ * The buffer is filled in EMISSION order (dst[0] first), and Blast replays it
+ * into a cursor opened at the same start word with the same -1 increment, so
+ * the KRAM mapping is bit-for-bit what the old direct-write version produced.
+ *
+ * C signatures:
+ *   int  ScalePost_Build(int botrow, int toprow, int ywcount, int yd,
  *                         const unsigned char *texptr, int remaining,
- *                         int row_start);
+ *                         int row_start, unsigned short *dst);
+ *   void ScalePost_Blast(const unsigned short *src, int nwords);
+ * ScalePost_Blast requires nwords to be a nonzero multiple of 4 (it is
+ * viewheight/2 = 120).
  * row_start MUST be odd (it is viewheight-1; viewheight is even).
  * v810-gcc ABI: first 4 int args in r6-r9, remaining args on the stack
  * (0[sp], 4[sp], 8[sp]). Return value (scratch, unused by the caller) in
@@ -76,20 +95,26 @@
  *
  * Register map:
  *   r6=botrow r7=toprow r8=ywcount r9=yd r10=row r11=texptr r12=remaining
- *   r13=ld.b scratch r14=col r15/r16=scratch+fillers r17=fill word count
- *   r18=pending low byte r19=fill phase flag (0: texture section follows,
- *   1: return after fill)
+ *   r13=ld.b scratch r14=col r15=scratch/filler r16=dst write pointer
+ *   r17=fill word count r18=pending low byte r19=fill phase flag (0: texture
+ *   section follows, 1: return after fill)
+ * r16 used to be a pure flag-stall filler; those fillers are now `mov r16,r16`
+ * (equally flag-neutral, clobbers nothing) so r16 can carry the dst pointer --
+ * every register this file touches still stays inside the caller-saved r6..r19
+ * range (see the REGISTER SAFETY note above).
  */
 	.text
 	.align 2
-	.global	_ScalePost_Column
+	.global	_ScalePost_Build
+	.global	_ScalePost_Blast
 
-_ScalePost_Column:
+_ScalePost_Build:
 	/* r6=botrow  r7=toprow  r8=ywcount  r9=yd
 	   stack: 0[sp]=texptr  4[sp]=remaining  8[sp]=row_start */
 	ld.w	8[sp], r10		/* r10 = row_start (odd)                 */
 	ld.w	0[sp], r11		/* r11 = texptr                          */
 	ld.w	4[sp], r12		/* r12 = remaining                       */
+	ld.w	12[sp], r16		/* r16 = dst (RAM word buffer)           */
 
 	mov	r10, r17
 	sub	r6, r17			/* n1 = row_start - botrow  (bytes)      */
@@ -106,14 +131,26 @@ _ScalePost_Column:
 .Lfill_bulk:
 	cmp	8, r17
 	blt	.Lfill_tailcheck
+	st.h	r0, 0[r16]
 	out.h	r0, 0x604[r0]
+	st.h	r0, 2[r16]
 	out.h	r0, 0x604[r0]
+	st.h	r0, 4[r16]
 	out.h	r0, 0x604[r0]
+	st.h	r0, 6[r16]
 	out.h	r0, 0x604[r0]
+	st.h	r0, 8[r16]
 	out.h	r0, 0x604[r0]
+	st.h	r0, 10[r16]
 	out.h	r0, 0x604[r0]
+	st.h	r0, 12[r16]
 	out.h	r0, 0x604[r0]
+	st.h	r0, 14[r16]
 	out.h	r0, 0x604[r0]
+	addi	16, r16, r16		/* NOT `add 16,r16`: V810's ADD imm form
+					 * is a 5-bit SIGNED field (-16..+15), so 16
+					 * silently assembles as -16. Use the
+					 * 16-bit-immediate ADDI form.            */
 	add	-8, r17
 	br	.Lfill_bulk
 
@@ -121,7 +158,9 @@ _ScalePost_Column:
 	cmp	0, r17
 	ble	.Lfill_done
 .Lfill_tail:
+	st.h	r0, 0[r16]
 	out.h	r0, 0x604[r0]
+	add	2, r16
 	add	-1, r17
 	bgt	.Lfill_tail
 
@@ -140,15 +179,15 @@ _ScalePost_Column:
 	andi	0xff, r13, r14		/* r14 = col                             */
 	cmp	r7, r10			/* botrow < toprow: loop never runs      */
 	blt	.Lskip_tex
-	andi	1, r6, r16
-	cmp	0, r16
+	andi	1, r6, r15
+	cmp	0, r15
 	bne	.Lt_odd			/* botrow odd -> open a fresh word       */
 	br	.Lt_even		/* botrow even -> complete pending(=0)   */
 
 	/* No texel run: rows botrow..0 are all zero. Dispatch on parity. */
 .Lskip_tex:
-	andi	1, r10, r16
-	cmp	0, r16
+	andi	1, r10, r15
+	cmp	0, r15
 	bne	.Lex_fresh		/* odd row next: plain zero words        */
 	br	.Lex_pending		/* even row next: close pending first    */
 
@@ -156,16 +195,16 @@ _ScalePost_Column:
 .Lt_odd:				/* emit ODD row: stash the low byte      */
 	mov	r14, r18		/* pending = col                          */
 	addi	-32, r8, r8		/* ywcount -= TEXTURESIZE/2; sets flags   */
-	mov	r14, r16		/* filler (dodges ADD->Bcc flag stall)    */
+	mov	r16, r16		/* filler (dodges ADD->Bcc flag stall)    */
 	bgt	.Lt_odd_nrf		/* ywcount > 0: same texel next row       */
 .Lt_odd_rf:
 	add	-1, r11			/* texptr--                               */
 	add	-1, r12			/* remaining--                            */
 	add	r9, r8			/* ywcount += yd; sets flags              */
-	mov	r12, r16		/* filler                                 */
+	mov	r16, r16		/* filler                                 */
 	ble	.Lt_odd_rf		/* ywcount <= 0: keep stepping (do-while) */
 	cmp	0, r12
-	mov	r11, r16		/* filler                                 */
+	mov	r16, r16		/* filler                                 */
 	ble	.Lex_odd_exh		/* texture exhausted after the stash      */
 	ld.b	0[r11], r13
 	andi	0xff, r13, r14		/* col = *texptr                          */
@@ -179,18 +218,20 @@ _ScalePost_Column:
 	mov	r14, r15
 	shl	8, r15
 	or	r18, r15		/* word = (col<<8) | pending              */
+	st.h	r15, 0[r16]
 	out.h	r15, 0x604[r0]
+	add	2, r16
 	addi	-32, r8, r8		/* ywcount -= TEXTURESIZE/2; sets flags   */
-	mov	r14, r16		/* filler                                 */
+	mov	r16, r16		/* filler                                 */
 	bgt	.Lt_even_nrf
 .Lt_even_rf:
 	add	-1, r11
 	add	-1, r12
 	add	r9, r8
-	mov	r12, r16		/* filler                                 */
+	mov	r16, r16		/* filler                                 */
 	ble	.Lt_even_rf
 	cmp	0, r12
-	mov	r11, r16		/* filler                                 */
+	mov	r16, r16		/* filler                                 */
 	ble	.Lex_even_exh		/* exhausted with the word complete       */
 	ld.b	0[r11], r13
 	andi	0xff, r13, r14
@@ -213,7 +254,9 @@ _ScalePost_Column:
 
 	/* ---- top-fill entries ---- */
 .Lex_pending:				/* r10 = next row, EVEN; r18 = pending    */
-	out.h	r18, 0x604[r0]		/* close the word: (0<<8) | pending       */
+	st.h	r18, 0[r16]		/* close the word: (0<<8) | pending       */
+	out.h	r18, 0x604[r0]
+	add	2, r16
 	mov	r10, r17
 	shr	1, r17			/* r10/2 full zero words remain           */
 	mov	1, r19			/* final fill -> return after             */
@@ -226,4 +269,33 @@ _ScalePost_Column:
 	br	.Lfill
 
 .Lret:
+	jmp	[r31]
+
+/* ---------------------------------------------------------------------------
+ * void ScalePost_Blast(const unsigned short *src, int nwords)
+ *
+ * Stream a column built by ScalePost_Build into KRAM through the already-seeked
+ * write cursor (caller does FB_at(start, -1)). Reads the buffer 32 bits at a
+ * time -- src is 4-byte aligned and the low half is the earlier word, which is
+ * the one that must be emitted first -- and is unrolled 4 words deep, so the
+ * per-word cost is one out.h plus ~0.7 of an instruction. nwords must be a
+ * nonzero multiple of 4 (it is viewheight/2 = 120).
+ *
+ * Leaf; uses only r6..r9, all caller-saved.
+ * ------------------------------------------------------------------------ */
+	.align 2
+_ScalePost_Blast:
+	/* r6 = src, r7 = nwords */
+.Lblast:
+	ld.w	0[r6], r8
+	out.h	r8, 0x604[r0]
+	shr	16, r8
+	out.h	r8, 0x604[r0]
+	ld.w	4[r6], r9
+	out.h	r9, 0x604[r0]
+	shr	16, r9
+	out.h	r9, 0x604[r0]
+	add	8, r6
+	add	-4, r7
+	bgt	.Lblast
 	jmp	[r31]
