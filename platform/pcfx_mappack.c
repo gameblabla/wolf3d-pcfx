@@ -9,12 +9,25 @@
  * CD-link pass generates the real values; the `cd` Makefile target recompiles
  * with -DHAVE_GENERATED_LBAS so the real LBAs get baked in.
  *
- * eris_cd_read is r20-safe in libpcfx (see doom-pcfx-libpcfx-migration notes),
- * so it's called directly -- no wrapper needed.
+ * CD->RAM reads go through eris_cd_read_dma() (libpcfx dropped the CPU-PIO
+ * eris_cd_read() path entirely): real KING SCSI-to-KRAM DMA bounced through a
+ * caller-supplied KRAM scratch window, copied out between bursts.
  */
 #include <string.h>
 #include <eris/cd.h>
 #include "pcfx_mappack.h"
+#include "pcfx_kram.h"
+
+/* Scratch window for eris_cd_read_dma()'s CD->RAM bounce: one sector (the
+ * size libpcfx recommends as the throughput floor), placed in page 0's
+ * unclaimed tail (only words 0..3*KFB_PAGE_WORDS-1 hold the three
+ * framebuffers, see pcfx_kram.h). The SCSI-DMA engine is already routed to
+ * page 0 by the time any mappack/bootpack load runs: WV_Init() completes at
+ * the top of SignonScreen() (its rainbow loader routes SCSI to page 1 only
+ * transiently) before CAL_SetupMapFile()/wolf_bootpack_load() ever call down
+ * here -- no king_set_page_setting_raw() needed. */
+#define WPAK_SCRATCH_KRAM_WORD  (3u * KFB_PAGE_WORDS)
+#define WPAK_SCRATCH_WORDS      1024u
 
 #ifdef HAVE_GENERATED_LBAS
 #include "lbas.h"
@@ -61,7 +74,8 @@ static int wpak_load_index(wpak_blob_t *b)
     if (b->loaded)
         return b->valid;
     b->loaded = 1;
-    if (!eris_cd_read(b->base_lba, b->index, SECTOR))
+    if (!eris_cd_read_dma(b->base_lba, b->index, SECTOR,
+                          WPAK_SCRATCH_KRAM_WORD, WPAK_SCRATCH_WORDS))
         return 0;
     if (b->index[0] != b->magic[0] || b->index[1] != b->magic[1] ||
         b->index[2] != b->magic[2] || b->index[3] != b->magic[3])
@@ -130,7 +144,8 @@ static int wpak_load(wpak_blob_t *b, unsigned idx, void *arena, unsigned arena_b
         return 0;
 
     unsigned lba = b->base_lba + start_sec / SECTOR;
-    if (!eris_cd_read(lba, (unsigned char *)arena, span))
+    if (!eris_cd_read_dma(lba, (unsigned char *)arena, span,
+                          WPAK_SCRATCH_KRAM_WORD, WPAK_SCRATCH_WORDS))
         return 0;
 
     unsigned char *bytes = (unsigned char *)arena;
