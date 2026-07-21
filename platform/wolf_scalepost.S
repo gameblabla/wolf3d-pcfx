@@ -43,7 +43,7 @@
  * independent filler instruction between each flag-writer and its
  * dependent Bcc to dodge the V810's 2-cycle flag-forwarding stall. The
  * two zero-fill phases share ONE copy of the unrolled 8x fill body
- * (reached by plain branches, phase-flagged in r20) -- duplicating it
+ * (reached by plain branches, phase-flagged in r19) -- duplicating it
  * inline measurably regressed icache miss-rate when tried (6.92% ->
  * 7.35%, see bench/README.md's ScalePost_Column section).
  *
@@ -56,13 +56,28 @@
  * (0[sp], 4[sp], 8[sp]). Return value (scratch, unused by the caller) in
  * r10. Leaf function, no frame, no jal used (so r31/lp is never touched --
  * the single `jmp [r31]` at the end returns straight to the C caller).
- * r6-r20 are caller-saved on this ABI (see lz4_depack.S), so nothing here
- * needs to be preserved.
+ *
+ * REGISTER SAFETY (2026-07-22 -- this was a real, shipped bug): only
+ * r6..r19 are caller-saved on v810-gcc. r20..r29 are CALLEE-saved -- verify
+ * with `v810-objdump -d` on any build: gcc's prologues spill exactly
+ * r20..r29 to the stack frame (r29 in 297 functions, r28 in 219, ... r20 in
+ * 39) and never r6..r19 except as ordinary around-call live-range spills.
+ * This routine's earlier header claimed "r6-r20 are caller-saved" and used
+ * r20 as its fill-phase flag, so every column it drew silently destroyed
+ * whatever the CALLER chain held in r20. It is reached from WallRefresh's
+ * per-column loop (WallRefresh -> Hit*Wall -> ScalePost -> here), so the
+ * casualty was one of the ray-cast's own live variables -- which one, and
+ * whether it mattered, depended entirely on register allocation, i.e. it
+ * changed with any unrelated edit anywhere in wl_draw.c. Symptom: sliding
+ * pushwalls were mostly not drawn, because the corrupted value made
+ * WallRefresh's `tilehit == BIT_WALL` handler reject the hit and trace on
+ * through the moving wall. The flag now lives in r19, inside the
+ * caller-saved range, like every other register this file uses.
  *
  * Register map:
  *   r6=botrow r7=toprow r8=ywcount r9=yd r10=row r11=texptr r12=remaining
  *   r13=ld.b scratch r14=col r15/r16=scratch+fillers r17=fill word count
- *   r18=pending low byte r20=fill phase flag (0: texture section follows,
+ *   r18=pending low byte r19=fill phase flag (0: texture section follows,
  *   1: return after fill)
  */
 	.text
@@ -79,7 +94,7 @@ _ScalePost_Column:
 	mov	r10, r17
 	sub	r6, r17			/* n1 = row_start - botrow  (bytes)      */
 	shr	1, r17			/* full zero WORDS in the bottom fill    */
-	mov	r0, r20			/* phase 0: texture section after fill   */
+	mov	r0, r19			/* phase 0: texture section after fill   */
 	br	.Lfill			/* bottom fill; if botrow is EVEN, n1 is
 					   odd and the dropped half-word is the
 					   pending zero low byte at row botrow+1
@@ -111,7 +126,7 @@ _ScalePost_Column:
 	bgt	.Lfill_tail
 
 .Lfill_done:
-	cmp	0, r20			/* phase != 0 -> that was the TOP fill:  */
+	cmp	0, r19			/* phase != 0 -> that was the TOP fill:  */
 	bne	.Lret			/* whole column done, return             */
 
 	/* ---- texture-section entry (phase 0 fill just finished) ---- */
@@ -201,13 +216,13 @@ _ScalePost_Column:
 	out.h	r18, 0x604[r0]		/* close the word: (0<<8) | pending       */
 	mov	r10, r17
 	shr	1, r17			/* r10/2 full zero words remain           */
-	mov	1, r20			/* final fill -> return after             */
+	mov	1, r19			/* final fill -> return after             */
 	br	.Lfill
 
 .Lex_fresh:				/* r10 = next row, ODD (or -1); no pending*/
 	addi	1, r10, r17
 	shr	1, r17			/* (r10+1)/2 zero words (0 when r10=-1)   */
-	mov	1, r20
+	mov	1, r19
 	br	.Lfill
 
 .Lret:
