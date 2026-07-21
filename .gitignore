@@ -22,7 +22,7 @@ __pycache__/
 *.pyc
 
 # Benchmark build outputs (regenerated via `make BENCH=1 cd`)
-bench/wolf_pcfx_bench.*
+bench/wolf_pcfx_bench*
 bench/*.png
 bench/baseline_*.txt
 bench/opt_*.txt

@@ -295,6 +295,11 @@ int16_t CalcHeight (void)
 
 //==========================================================================
 
+/* platform/wolf_scalepost.S: hand-scheduled V810 asm for ScalePost's hot
+ * per-row wall-texel loop (see that function's #else branch below). */
+extern int ScalePost_TextureRun(int row, int toprow, int ywcount, int yd,
+                                 const byte *texptr, int remaining);
+
 /*
 ===================
 =
@@ -409,39 +414,21 @@ void ScalePost (void)
     addr = g_pcfx_fb_base + FB_YOFFSET(row) + postx;
     FB_at(addr, -(int)KFB_ROW_WORDS);
 
-    while (row > botrow)
-    {
-        write_kram(0);
-        row--;
-    }
+    kram_fill_zero_fast(row - botrow);
+    row = botrow;
 
     if (yw >= 0)
     {
-        col = postsource[yw];
-        while(row >= toprow)
-        {
-            FB_puti(col);
-            ywcount -= TEXTURESIZE/2;
-            if(ywcount <= 0)
-            {
-                do
-                {
-                    ywcount += yd;
-                    yw--;
-                }
-                while(ywcount <= 0);
-                if(yw < 0) break;
-                col = postsource[yw];
-            }
-            row--;
-        }
+        /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S) --
+         * this is the single hottest loop in the renderer (~38% of all
+         * attributed cycles, see bench/baseline_profile.txt). Bit-for-bit
+         * identical semantics to the C loop it replaces, including the
+         * "row not decremented on texture-exhausted break" quirk the
+         * bottom fill loop below depends on. */
+        row = ScalePost_TextureRun(row, toprow, ywcount, yd, postsource + yw, yw + 1);
     }
 
-    while (row >= 0)
-    {
-        write_kram(0);
-        row--;
-    }
+    kram_fill_zero_fast(row + 1);
 #endif
 }
 
