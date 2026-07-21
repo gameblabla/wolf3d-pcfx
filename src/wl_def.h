@@ -1510,14 +1510,33 @@ extern uint32_t PCFX_TicsCounter;
 #ifndef _WIN32
     /* itoa() is already declared/provided by newlib's stdlib.h on this
      * toolchain -- don't redeclare it (conflicting static/non-static
-     * linkage error). ltoa() isn't, so keep our fallback for that one. */
+     * linkage error). ltoa() isn't, so provide it here.
+     *
+     * This used to `snprintf(string, strlen(string)+1, ...)` -- sizing the
+     * write from the strlen of the caller's UNINITIALISED buffer. When that
+     * first stack byte was 0 (common) the size came out 1 and snprintf wrote
+     * only the terminator, i.e. an EMPTY string -- which is exactly why the
+     * HUD ammo count silently vanished. Convert the digits directly instead
+     * (standard ltoa contract: caller's buffer is assumed large enough). */
     static inline char *ltoa (long value, char *string, int radix)
     {
-        int len = strlen(string) + 1;
+        char  tmp[33];
+        char *p = string;
+        int   i = 0;
+        unsigned long v;
+        int   neg = (radix == 10 && value < 0);
 
-	    snprintf (string,len,"%ld",value);
-
-	    return string;
+        if (radix < 2 || radix > 36) { *p = '\0'; return string; }
+        v = neg ? (unsigned long)(-value) : (unsigned long)value;
+        do {
+            int d = (int)(v % (unsigned)radix);
+            tmp[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+            v /= (unsigned)radix;
+        } while (v);
+        if (neg) *p++ = '-';
+        while (i) *p++ = tmp[--i];
+        *p = '\0';
+        return string;
     }
 #endif
 
