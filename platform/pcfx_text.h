@@ -52,7 +52,10 @@ void pcfx_text_hud_place(void);
  * gameplay frame; the presenter calls pcfx_hud_frame() every frame to upload +
  * place it (or leave it blank off gameplay). Runs on the VDC BG-tile layer, so
  * it composites transparently over the KING scene -- no framebuffer writes. */
-void pcfx_hud_submit(const unsigned char *strip256x32);
+/* Hand the composited 256x32 HUD strip to the VDC tile layer. `generation`
+ * must change whenever the strip's CONTENT changes (and only then): the tile-CG
+ * upload is skipped outright while it is unchanged -- see pcfx_text.c. */
+void pcfx_hud_submit(const unsigned char *strip256x32, unsigned generation);
 void pcfx_hud_frame(void);
 
 /* RGB888 (256*3 bytes) source palette for the HUD-strip opaque-remap (every bar

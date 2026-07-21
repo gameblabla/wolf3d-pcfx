@@ -1,4 +1,4 @@
-/* pcfx_time.c — IRQ-driven millisecond clock.
+/* pcfx_time.c — IRQ-driven Wolf tic clock (70 Hz).
  *
  * Ported from doom-pcfx/platform/pcfx_support.c. Wolf's engine previously
  * derived its tic counter (wl_main.c PCFX_TicsCounter) from a plain ++ in
@@ -10,6 +10,27 @@
  * fixed it with a free-running hardware interval-timer IRQ that can't miss
  * ticks regardless of frame rate. This is the same fix for Wolf.
  *
+ * 2026-07-22, IRQ-RATE CUT (measured, big): this clock used to fire at
+ * ~1 kHz and count MILLISECONDS, with pcfx_get_tics() converting ms->tics as
+ * (ms*7)/100. Nothing in this port ever wanted sub-tic resolution -- Wolf's
+ * whole engine clock, including the SDL_GetTicks()/GetTicks() compat macros
+ * in src/wl_def.h, is in 70 Hz tics -- but every one of those ~1000 IRQs/s
+ * was dispatched through the PC-FX BIOS's interrupt vector table, which is
+ * FAT: a V810 headless profile of the movement benchmark attributed
+ * 241,610,892 cycles (15.5% of ALL cycles in the run, 79.4M instructions =
+ * ~1100 instructions per IRQ) to non-RAM PCs, i.e. BIOS ROM, and that figure
+ * was identical across builds whose renderers differed wildly -- a constant
+ * background cost proportional only to the IRQ rate. 18k instructions/field
+ * / 16.7 IRQs-per-field = the BIOS dispatch, not our handler (which is three
+ * instructions).
+ *
+ * So the timer now runs at exactly the tic rate: one IRQ per Wolf tic, 70 Hz
+ * instead of 1000 Hz, and the handler increments the tic counter directly
+ * (no ms->tic division, and no risk of the (ms*7)/100 conversion's jitter).
+ * That deletes ~93% of the BIOS interrupt traffic. Timing semantics are
+ * unchanged at the only resolution the engine ever observes: pcfx_get_tics()
+ * still returns a monotonic, frame-rate-independent 70 Hz tic count.
+ *
  * Only the interval Timer (V810 IRQ level 9 / mask bit d6) is unmasked here.
  */
 #include <stdint.h>
@@ -19,21 +40,24 @@
 #include <pcfx/v810.h>
 #include <pcfx/timer.h>
 
-#define PCFX_TIMER_PERIOD 1432          /* 1432 / 1.4318 MHz ~= 1.0001 ms */
+/* The interval timer counts at CPUclk/15 = 21477270/15 = 1431818 Hz, and its
+ * period register is 16-bit (1..65535, see libpcfx pcfx/timer.h). One Wolf
+ * tic is 1/70 s: 1431818/70 = 20454.5 -> 20455 (70.0 Hz to within 0.003%). */
+#define PCFX_TIMER_PERIOD 20455
 
-volatile uint32_t g_ms_irq = 0;         /* milliseconds since pcfx_time_init */
+volatile uint32_t g_tic_irq = 0;        /* Wolf tics (70 Hz) since pcfx_time_init */
 
-__attribute__((noinline)) static void tick_ms(void) { g_ms_irq++; }
+__attribute__((noinline)) static void tick_tic(void) { g_tic_irq++; }
 
 __attribute__((interrupt)) void pcfx_timer_irq(void)
 {
     timer_ack_irq();
-    tick_ms();
+    tick_tic();
 }
 
 void pcfx_time_init(void)
 {
-    g_ms_irq = 0;
+    g_tic_irq = 0;
     irq_set_mask(0x7F);                          /* mask every maskable source  */
     irq_set_raw_handler(0x9, pcfx_timer_irq);    /* level 9 = interval Timer     */
     timer_init();
@@ -42,11 +66,4 @@ void pcfx_time_init(void)
     irq_set_mask(0x3F);                          /* enable Timer only (d6=0)      */
     irq_set_level(8);                            /* accept maskable levels >= 8   */
     irq_enable();
-}
-
-/* Monotonic 70 Hz Wolf tic from the ms clock: ms*7/100 (exact; 32-bit, no
- * libcall; ms*7 wraps only past ~7 days). */
-uint32_t pcfx_get_tics(void)
-{
-    return (g_ms_irq * 7u) / 100u;
 }

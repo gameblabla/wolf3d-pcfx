@@ -1,26 +1,27 @@
-/* pcfx_time.h — IRQ-driven millisecond clock.
+/* pcfx_time.h — IRQ-driven Wolf tic clock.
  *
  * Ported from doom-pcfx/platform/pcfx_time.h: an interval-timer IRQ bumps a
- * millisecond counter every ~1 ms, independent of how long rendering takes.
- * Wolf's engine wants tics at 70 Hz (see PollControls' `(ms * 7) / 100`
- * demo-timing conversion in src/wl_play.c), so this header also exposes
- * pcfx_get_tics() which derives 70 Hz tics from that real clock.
+ * counter at a fixed real-time rate, independent of how long rendering takes.
+ * Wolf's engine wants tics at 70 Hz (see PollControls' demo timing in
+ * src/wl_play.c), so the timer is programmed to fire at exactly that rate and
+ * the IRQ counts tics directly -- see pcfx_time.c for why the old ~1 kHz
+ * millisecond clock was a measurable (15% of all cycles) BIOS-dispatch cost.
  */
 #ifndef PCFX_TIME_H
 #define PCFX_TIME_H
 
 #include <stdint.h>
 
-/* Milliseconds since pcfx_time_init, incremented by the ~1 ms interval-timer
+/* Wolf tics (70 Hz) since pcfx_time_init, incremented by the interval-timer
  * IRQ (pcfx_time.c). Real-time regardless of frame rate. */
-extern volatile uint32_t g_ms_irq;
+extern volatile uint32_t g_tic_irq;
 
-/* Install the interval-timer IRQ and start the ms clock. Call once at
+/* Install the interval-timer IRQ and start the tic clock. Call once at
  * startup, before anything reads GetTicks(). */
 void pcfx_time_init(void);
 
-/* Wolf tic clock: 70 Hz, derived from the real ms IRQ clock (ms*7/100).
- * Monotonic and frame-rate independent -- this is what GetTicks() reads. */
-uint32_t pcfx_get_tics(void);
+/* Wolf tic clock: 70 Hz, monotonic and frame-rate independent -- this is what
+ * GetTicks() reads. */
+static inline uint32_t pcfx_get_tics(void) { return g_tic_irq; }
 
 #endif

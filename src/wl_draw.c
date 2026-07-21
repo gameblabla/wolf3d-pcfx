@@ -1120,6 +1120,335 @@ void CalcTics (void)
 //==========================================================================
 
 
+/* ---------------------------------------------------------------------------
+ * PC-FX: PUSHWALL PATHS, OUTLINED OUT OF WallRefresh's HOT LOOP.
+ *
+ * WallRefresh compiled to 5656 bytes -- five and a half times the V810's
+ * ENTIRE 1 KB direct-mapped instruction cache -- and a headless V810 profile
+ * of the movement benchmark charged it 32.5M icache misses, 46% of every miss
+ * in the program and 0.63 misses per instruction executed (CPI 4.07): the
+ * per-column loop was being streamed out of DRAM in its entirety, every
+ * column, and it evicted ScalePost_Column/Hit*Wall on the way through.
+ *
+ * Nearly all of that bulk is sliding-pushwall handling: three big blocks that
+ * only run when a pushwall is actually in motion in the traced tile
+ * (`tilehit == BIT_WALL`, or the player standing in a pushwall's back tile) --
+ * i.e. a handful of columns on a handful of frames per level. Moving them into
+ * noinline leaf functions leaves the genuinely hot code (angle setup, the two
+ * DDA loops, the tilehit dispatch) as the only thing competing for the icache.
+ *
+ * The bodies below are moved VERBATIM from the loops they came out of; only
+ * the control flow at the edges is re-expressed, since `goto passvert` /
+ * `goto passhoriz` / falling through to `break` can't cross a function
+ * boundary:
+ *      return 0  ==  the old `goto passvert` / `goto passhoriz`
+ *                    (not a hit here, keep tracing)
+ *      return 1  ==  the old fall-through to `break`
+ *                    (a wall was drawn, this column is done)
+ * xstep/ystep are WallRefresh locals, so they come in as arguments; everything
+ * else these touch (xtile/ytile/x-y-intercept/tilehit/texdelta/pwall*) is a
+ * file-scope global they already used directly.
+ * ------------------------------------------------------------------------ */
+
+/* Player is standing in the back tile of a moving pushwall -- the pre-loop
+ * special case. Returns nonzero if it drew this column (old `continue`). */
+static __attribute__((noinline)) int PushWallBackTile (int32_t xstep, int32_t ystep)
+{
+    fixed xinttemp, yinttemp;
+
+    if ((pwalldir == di_east && xtilestep == 1) || (pwalldir == di_west && xtilestep == -1))
+    {
+        yinttemp = yintercept - ((ystep * (64 - pwallpos)) >> 6);
+
+        //
+        //  trace hit vertical pushwall back?
+        //
+        if (yinttemp >> TILESHIFT == focalty)
+        {
+            if (pwalldir == di_east)
+                xintercept = (focaltx << TILESHIFT) + (pwallpos << 10);
+            else
+                xintercept = ((focaltx << TILESHIFT) - TILEGLOBAL) + ((64 - pwallpos) << 10);
+
+            yintercept = yinttemp;
+            yinttile = yintercept >> TILESHIFT;
+            tilehit = pwalltile;
+            HitVertWall();
+            return 1;
+        }
+    }
+    else if ((pwalldir == di_south && ytilestep == 1) || (pwalldir == di_north && ytilestep == -1))
+    {
+        xinttemp = xintercept - ((xstep * (64 - pwallpos)) >> 6);
+
+        //
+        // trace hit horizontal pushwall back?
+        //
+        if (xinttemp >> TILESHIFT == focaltx)
+        {
+            if (pwalldir == di_south)
+                yintercept = (focalty << TILESHIFT) + (pwallpos << 10);
+            else
+                yintercept = ((focalty << TILESHIFT) - TILEGLOBAL) + ((64 - pwallpos) << 10);
+
+            xintercept = xinttemp;
+            xinttile = xintercept >> TILESHIFT;
+            tilehit = pwalltile;
+            HitHorizWall();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Vertical trace hit a sliding wall (tilehit == BIT_WALL). 0 = `passvert`. */
+static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
+{
+    fixed yinttemp;
+    int   pwallposnorm, pwallposinv, pwallposi;
+
+    if (pwalldir == di_west || pwalldir == di_east)
+    {
+        if (pwalldir == di_west)
+        {
+            pwallposnorm = 64 - pwallpos;
+            pwallposinv = pwallpos;
+        }
+        else
+        {
+            pwallposnorm = pwallpos;
+            pwallposinv = 64 - pwallpos;
+        }
+
+        if ((pwalldir == di_east && xtile == pwallx && yinttile == pwally)
+         || (pwalldir == di_west && !(xtile == pwallx && yinttile == pwally)))
+        {
+            yinttemp = yintercept + ((ystep * pwallposnorm) >> 6);
+
+            if (yinttemp >> TILESHIFT != yinttile)
+                return 0;
+
+            yintercept = yinttemp;
+            xintercept = (((fixed)xtile << TILESHIFT) + TILEGLOBAL) - (pwallposinv << 10);
+            yinttile = yintercept >> TILESHIFT;
+            tilehit = pwalltile;
+
+            HitVertWall();
+        }
+        else
+        {
+            yinttemp = yintercept + ((ystep * pwallposinv) >> 6);
+
+            if (yinttemp >> TILESHIFT != yinttile)
+                return 0;
+
+            yintercept = yinttemp;
+            xintercept = ((fixed)xtile << TILESHIFT) - (pwallposinv << 10);
+            yinttile = yintercept >> TILESHIFT;
+            tilehit = pwalltile;
+
+            HitVertWall();
+        }
+    }
+    else
+    {
+        if (pwalldir == di_north)
+            pwallposi = 64 - pwallpos;
+        else
+            pwallposi = pwallpos;
+
+        if ((pwalldir == di_south && (word)yintercept < (pwallposi << 10))
+         || (pwalldir == di_north && (word)yintercept > (pwallposi << 10)))
+        {
+            if (xtile == pwallx && yinttile == pwally)
+            {
+                if ((pwalldir == di_south && (int32_t)((word)yintercept) + ystep < (pwallposi << 10))
+                 || (pwalldir == di_north && (int32_t)((word)yintercept) + ystep > (pwallposi << 10)))
+                    return 0;
+
+                //
+                // set up a horizontal intercept position
+                //
+                if (pwalldir == di_south)
+                    yintercept = (yinttile << TILESHIFT) + (pwallposi << 10);
+                else
+                    yintercept = ((yinttile << TILESHIFT) - TILEGLOBAL) + (pwallposi << 10);
+
+                xintercept -= (xstep * (64 - pwallpos)) >> 6;
+                xinttile = xintercept >> TILESHIFT;
+                tilehit = pwalltile;
+
+                HitHorizWall();
+            }
+            else
+            {
+                texdelta = pwallposi << 10;
+                xintercept = (fixed)xtile << TILESHIFT;
+                tilehit = pwalltile;
+
+                HitVertWall();
+            }
+        }
+        else
+        {
+            if (xtile == pwallx && yinttile == pwally)
+            {
+                texdelta = pwallposi << 10;
+                xintercept = (fixed)xtile << TILESHIFT;
+                tilehit = pwalltile;
+
+                HitVertWall();
+            }
+            else
+            {
+                if ((pwalldir == di_south && (int32_t)((word)yintercept) + ystep > (pwallposi << 10))
+                 || (pwalldir == di_north && (int32_t)((word)yintercept) + ystep < (pwallposi << 10)))
+                    return 0;
+
+                //
+                // set up a horizontal intercept position
+                //
+                if (pwalldir == di_south)
+                    yintercept = (yinttile << TILESHIFT) - ((64 - pwallpos) << 10);
+                else
+                    yintercept = (yinttile << TILESHIFT) + ((64 - pwallpos) << 10);
+
+                xintercept -= (xstep * pwallpos) >> 6;
+                xinttile = xintercept >> TILESHIFT;
+                tilehit = pwalltile;
+
+                HitHorizWall();
+            }
+        }
+    }
+    return 1;
+}
+
+/* Horizontal trace hit a sliding wall (tilehit == BIT_WALL). 0 = `passhoriz`. */
+static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep)
+{
+    fixed xinttemp;
+    int   pwallposnorm, pwallposinv, pwallposi;
+
+    if (pwalldir == di_north || pwalldir == di_south)
+    {
+        if (pwalldir == di_north)
+        {
+            pwallposnorm = 64 - pwallpos;
+            pwallposinv = pwallpos;
+        }
+        else
+        {
+            pwallposnorm = pwallpos;
+            pwallposinv = 64 - pwallpos;
+        }
+
+        if ((pwalldir == di_south && xinttile == pwallx && ytile == pwally)
+         || (pwalldir == di_north && !(xinttile == pwallx && ytile == pwally)))
+        {
+            xinttemp = xintercept + ((xstep * pwallposnorm) >> 6);
+
+            if (xinttemp >> TILESHIFT != xinttile)
+                return 0;
+
+            xintercept = xinttemp;
+            yintercept = (((fixed)ytile << TILESHIFT) + TILEGLOBAL) - (pwallposinv << 10);
+            xinttile = xintercept >> TILESHIFT;
+            tilehit = pwalltile;
+
+            HitHorizWall();
+        }
+        else
+        {
+            xinttemp = xintercept + ((xstep * pwallposinv) >> 6);
+
+            if (xinttemp >> TILESHIFT != xinttile)
+                return 0;
+
+            xintercept = xinttemp;
+            yintercept = ((fixed)ytile << TILESHIFT) - (pwallposinv << 10);
+            xinttile = xintercept >> TILESHIFT;
+            tilehit = pwalltile;
+
+            HitHorizWall();
+        }
+    }
+    else
+    {
+        if (pwalldir == di_west)
+            pwallposi = 64 - pwallpos;
+        else
+            pwallposi = pwallpos;
+
+        if ((pwalldir == di_east && (word)xintercept < (pwallposi << 10))
+         || (pwalldir == di_west && (word)xintercept > (pwallposi << 10)))
+        {
+            if (xinttile == pwallx && ytile == pwally)
+            {
+                if ((pwalldir == di_east && (int32_t)((word)xintercept) + xstep < (pwallposi << 10))
+                 || (pwalldir == di_west && (int32_t)((word)xintercept) + xstep > (pwallposi << 10)))
+                    return 0;
+
+                //
+                // set up a vertical intercept position
+                //
+                yintercept -= (ystep * (64 - pwallpos)) >> 6;
+                yinttile = yintercept >> TILESHIFT;
+
+                if (pwalldir == di_east)
+                    xintercept = (xinttile << TILESHIFT) + (pwallposi << 10);
+                else
+                    xintercept = ((xinttile << TILESHIFT) - TILEGLOBAL) + (pwallposi << 10);
+
+                tilehit = pwalltile;
+
+                HitVertWall();
+            }
+            else
+            {
+                texdelta = pwallposi << 10;
+                yintercept = ytile << TILESHIFT;
+                tilehit = pwalltile;
+
+                HitHorizWall();
+            }
+        }
+        else
+        {
+            if (xinttile == pwallx && ytile == pwally)
+            {
+                texdelta = pwallposi << 10;
+                yintercept = ytile << TILESHIFT;
+                tilehit = pwalltile;
+
+                HitHorizWall();
+            }
+            else
+            {
+                if ((pwalldir == di_east && (int32_t)((word)xintercept) + xstep > (pwallposi << 10))
+                 || (pwalldir == di_west && (int32_t)((word)xintercept) + xstep < (pwallposi << 10)))
+                    return 0;
+
+                //
+                // set up a vertical intercept position
+                //
+                yintercept -= (ystep * pwallpos) >> 6;
+                yinttile = yintercept >> TILESHIFT;
+
+                if (pwalldir == di_east)
+                    xintercept = (xinttile << TILESHIFT) - ((64 - pwallpos) << 10);
+                else
+                    xintercept = (xinttile << TILESHIFT) + ((64 - pwallpos) << 10);
+
+                tilehit = pwalltile;
+
+                HitVertWall();
+            }
+        }
+    }
+    return 1;
+}
+
 /*
 =====================
 =
@@ -1142,7 +1471,6 @@ void WallRefresh (void)
     fixed     xinttemp,yinttemp;                            // holds temporary intercept position
     longword  xpartial,ypartial;
     doorobj_t *door;
-    int       pwallposnorm,pwallposinv,pwallposi;           // holds modified pwallpos
 
     for (pixx = 0; pixx < viewwidth; pixx++)
     {
@@ -1221,48 +1549,8 @@ void WallRefresh (void)
         //
         if (tilemap[focaltx][focalty] == BIT_WALL)
         {
-            if ((pwalldir == di_east && xtilestep == 1) || (pwalldir == di_west && xtilestep == -1))
-            {
-                yinttemp = yintercept - ((ystep * (64 - pwallpos)) >> 6);
-
-                //
-                //  trace hit vertical pushwall back?
-                //
-                if (yinttemp >> TILESHIFT == focalty)
-                {
-                    if (pwalldir == di_east)
-                        xintercept = (focaltx << TILESHIFT) + (pwallpos << 10);
-                    else
-                        xintercept = ((focaltx << TILESHIFT) - TILEGLOBAL) + ((64 - pwallpos) << 10);
-
-                    yintercept = yinttemp;
-                    yinttile = yintercept >> TILESHIFT;
-                    tilehit = pwalltile;
-                    HitVertWall();
-                    continue;
-                }
-            }
-            else if ((pwalldir == di_south && ytilestep == 1) || (pwalldir == di_north && ytilestep == -1))
-            {
-                xinttemp = xintercept - ((xstep * (64 - pwallpos)) >> 6);
-
-                //
-                // trace hit horizontal pushwall back?
-                //
-                if (xinttemp >> TILESHIFT == focaltx)
-                {
-                    if (pwalldir == di_south)
-                        yintercept = (focalty << TILESHIFT) + (pwallpos << 10);
-                    else
-                        yintercept = ((focalty << TILESHIFT) - TILEGLOBAL) + ((64 - pwallpos) << 10);
-
-                    xintercept = xinttemp;
-                    xinttile = xintercept >> TILESHIFT;
-                    tilehit = pwalltile;
-                    HitHorizWall();
-                    continue;
-                }
-            }
+            if (PushWallBackTile (xstep, ystep))
+                continue;
         }
 
 //
@@ -1325,122 +1613,10 @@ vertentry:
                 else if (tilehit == BIT_WALL)
                 {
                     //
-                    // hit a sliding vertical wall
+                    // hit a sliding vertical wall (outlined -- see PushWallVert)
                     //
-                    if (pwalldir == di_west || pwalldir == di_east)
-                    {
-                        if (pwalldir == di_west)
-                        {
-                            pwallposnorm = 64 - pwallpos;
-                            pwallposinv = pwallpos;
-                        }
-                        else
-                        {
-                            pwallposnorm = pwallpos;
-                            pwallposinv = 64 - pwallpos;
-                        }
-
-                        if ((pwalldir == di_east && xtile == pwallx && yinttile == pwally)
-                         || (pwalldir == di_west && !(xtile == pwallx && yinttile == pwally)))
-                        {
-                            yinttemp = yintercept + ((ystep * pwallposnorm) >> 6);
-
-                            if (yinttemp >> TILESHIFT != yinttile)
-                                goto passvert;
-
-                            yintercept = yinttemp;
-                            xintercept = (((fixed)xtile << TILESHIFT) + TILEGLOBAL) - (pwallposinv << 10);
-                            yinttile = yintercept >> TILESHIFT;
-                            tilehit = pwalltile;
-
-                            HitVertWall();
-                        }
-                        else
-                        {
-                            yinttemp = yintercept + ((ystep * pwallposinv) >> 6);
-
-                            if (yinttemp >> TILESHIFT != yinttile)
-                                goto passvert;
-
-                            yintercept = yinttemp;
-                            xintercept = ((fixed)xtile << TILESHIFT) - (pwallposinv << 10);
-                            yinttile = yintercept >> TILESHIFT;
-                            tilehit = pwalltile;
-
-                            HitVertWall();
-                        }
-                    }
-                    else
-                    {
-                        if (pwalldir == di_north)
-                            pwallposi = 64 - pwallpos;
-                        else
-                            pwallposi = pwallpos;
-
-                        if ((pwalldir == di_south && (word)yintercept < (pwallposi << 10))
-                         || (pwalldir == di_north && (word)yintercept > (pwallposi << 10)))
-                        {
-                            if (xtile == pwallx && yinttile == pwally)
-                            {
-                                if ((pwalldir == di_south && (int32_t)((word)yintercept) + ystep < (pwallposi << 10))
-                                 || (pwalldir == di_north && (int32_t)((word)yintercept) + ystep > (pwallposi << 10)))
-                                    goto passvert;
-
-                                //
-                                // set up a horizontal intercept position
-                                //
-                                if (pwalldir == di_south)
-                                    yintercept = (yinttile << TILESHIFT) + (pwallposi << 10);
-                                else
-                                    yintercept = ((yinttile << TILESHIFT) - TILEGLOBAL) + (pwallposi << 10);
-
-                                xintercept -= (xstep * (64 - pwallpos)) >> 6;
-                                xinttile = xintercept >> TILESHIFT;
-                                tilehit = pwalltile;
-
-                                HitHorizWall();
-                            }
-                            else
-                            {
-                                texdelta = pwallposi << 10;
-                                xintercept = (fixed)xtile << TILESHIFT;
-                                tilehit = pwalltile;
-
-                                HitVertWall();
-                            }
-                        }
-                        else
-                        {
-                            if (xtile == pwallx && yinttile == pwally)
-                            {
-                                texdelta = pwallposi << 10;
-                                xintercept = (fixed)xtile << TILESHIFT;
-                                tilehit = pwalltile;
-
-                                HitVertWall();
-                            }
-                            else
-                            {
-                                if ((pwalldir == di_south && (int32_t)((word)yintercept) + ystep > (pwallposi << 10))
-                                 || (pwalldir == di_north && (int32_t)((word)yintercept) + ystep < (pwallposi << 10)))
-                                    goto passvert;
-
-                                //
-                                // set up a horizontal intercept position
-                                //
-                                if (pwalldir == di_south)
-                                    yintercept = (yinttile << TILESHIFT) - ((64 - pwallpos) << 10);
-                                else
-                                    yintercept = (yinttile << TILESHIFT) + ((64 - pwallpos) << 10);
-
-                                xintercept -= (xstep * pwallpos) >> 6;
-                                xinttile = xintercept >> TILESHIFT;
-                                tilehit = pwalltile;
-
-                                HitHorizWall();
-                            }
-                        }
-                    }
+                    if (!PushWallVert (xstep, ystep))
+                        goto passvert;
                 }
                 else
                 {
@@ -1520,124 +1696,10 @@ horizentry:
                 else if (tilehit == BIT_WALL)
                 {
                     //
-                    // hit a sliding horizontal wall
+                    // hit a sliding horizontal wall (outlined -- see PushWallHoriz)
                     //
-                    if (pwalldir == di_north || pwalldir == di_south)
-                    {
-                        if (pwalldir == di_north)
-                        {
-                            pwallposnorm = 64 - pwallpos;
-                            pwallposinv = pwallpos;
-                        }
-                        else
-                        {
-                            pwallposnorm = pwallpos;
-                            pwallposinv = 64 - pwallpos;
-                        }
-
-                        if ((pwalldir == di_south && xinttile == pwallx && ytile == pwally)
-                         || (pwalldir == di_north && !(xinttile == pwallx && ytile == pwally)))
-                        {
-                            xinttemp = xintercept + ((xstep * pwallposnorm) >> 6);
-
-                            if (xinttemp >> TILESHIFT != xinttile)
-                                goto passhoriz;
-
-                            xintercept = xinttemp;
-                            yintercept = (((fixed)ytile << TILESHIFT) + TILEGLOBAL) - (pwallposinv << 10);
-                            xinttile = xintercept >> TILESHIFT;
-                            tilehit = pwalltile;
-
-                            HitHorizWall();
-                        }
-                        else
-                        {
-                            xinttemp = xintercept + ((xstep * pwallposinv) >> 6);
-
-                            if (xinttemp >> TILESHIFT != xinttile)
-                                goto passhoriz;
-
-                            xintercept = xinttemp;
-                            yintercept = ((fixed)ytile << TILESHIFT) - (pwallposinv << 10);
-                            xinttile = xintercept >> TILESHIFT;
-                            tilehit = pwalltile;
-
-                            HitHorizWall();
-                        }
-                    }
-                    else
-                    {
-                        if (pwalldir == di_west)
-                            pwallposi = 64 - pwallpos;
-                        else
-                            pwallposi = pwallpos;
-
-                        if ((pwalldir == di_east && (word)xintercept < (pwallposi << 10))
-                         || (pwalldir == di_west && (word)xintercept > (pwallposi << 10)))
-                        {
-                            if (xinttile == pwallx && ytile == pwally)
-                            {
-                                if ((pwalldir == di_east && (int32_t)((word)xintercept) + xstep < (pwallposi << 10))
-                                 || (pwalldir == di_west && (int32_t)((word)xintercept) + xstep > (pwallposi << 10)))
-                                    goto passhoriz;
-
-                                //
-                                // set up a vertical intercept position
-                                //
-                                yintercept -= (ystep * (64 - pwallpos)) >> 6;
-                                yinttile = yintercept >> TILESHIFT;
-
-                                if (pwalldir == di_east)
-                                    xintercept = (xinttile << TILESHIFT) + (pwallposi << 10);
-                                else
-                                    xintercept = ((xinttile << TILESHIFT) - TILEGLOBAL) + (pwallposi << 10);
-
-                                tilehit = pwalltile;
-
-                                HitVertWall();
-                            }
-                            else
-                            {
-                                texdelta = pwallposi << 10;
-                                yintercept = ytile << TILESHIFT;
-                                tilehit = pwalltile;
-
-                                HitHorizWall();
-                            }
-                        }
-                        else
-                        {
-                            if (xinttile == pwallx && ytile == pwally)
-                            {
-                                texdelta = pwallposi << 10;
-                                yintercept = ytile << TILESHIFT;
-                                tilehit = pwalltile;
-
-                                HitHorizWall();
-                            }
-                            else
-                            {
-                                if ((pwalldir == di_east && (int32_t)((word)xintercept) + xstep > (pwallposi << 10))
-                                 || (pwalldir == di_west && (int32_t)((word)xintercept) + xstep < (pwallposi << 10)))
-                                    goto passhoriz;
-
-                                //
-                                // set up a vertical intercept position
-                                //
-                                yintercept -= (ystep * pwallpos) >> 6;
-                                yinttile = yintercept >> TILESHIFT;
-
-                                if (pwalldir == di_east)
-                                    xintercept = (xinttile << TILESHIFT) - ((64 - pwallpos) << 10);
-                                else
-                                    xintercept = (xinttile << TILESHIFT) + ((64 - pwallpos) << 10);
-
-                                tilehit = pwalltile;
-
-                                HitVertWall();
-                            }
-                        }
-                    }
+                    if (!PushWallHoriz (xstep, ystep))
+                        goto passhoriz;
                 }
                 else
                 {

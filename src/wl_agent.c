@@ -323,6 +323,11 @@ void StatusDrawPic (unsigned x, unsigned y, unsigned picnum)
 static byte s_hud_strip[2][HUD_STRIP_W * HUD_STRIP_H] __attribute__((aligned(4)));
 static int  s_hud_strip_idx;
 static byte *s_hud_cur = s_hud_strip[0];   /* buffer hud_strip_blit writes into this call */
+/* Bumped by DrawHUD only when it actually recomposites the strip; lets
+ * platform/pcfx_text.c skip its 128-tile CG dirty scan on every frame that
+ * merely re-submits unchanged content (2.8% of all cycles -- see
+ * pcfx_hud_submit's comment there). */
+static unsigned s_hud_gen;
 
 static int HUD_FacePic (void)
 {
@@ -422,7 +427,7 @@ void DrawHUD (void)
     if (face == s_last_face && gamestate.health == s_last_health &&
         gamestate.ammo == s_last_ammo)
     {
-        pcfx_hud_submit (s_hud_cur);   /* still-valid, already-submitted-once buffer */
+        pcfx_hud_submit (s_hud_cur, s_hud_gen);   /* still-valid, already-submitted-once buffer */
         return;
     }
     s_last_face = face;
@@ -434,6 +439,7 @@ void DrawHUD (void)
      * reading yet (see the double-buffering comment on s_hud_strip above). */
     s_hud_strip_idx ^= 1;
     s_hud_cur = s_hud_strip[s_hud_strip_idx];
+    s_hud_gen++;                 /* content really changes here -- see pcfx_hud_submit */
 
     mem_zero_words_fast (s_hud_cur, sizeof(s_hud_strip[0]) / sizeof(int32_t));   /* all transparent */
 
@@ -473,7 +479,7 @@ void DrawHUD (void)
         blit_digit_string (str, len, x, HUD_STRIP_H / 2);
     }
 
-    pcfx_hud_submit (s_hud_cur);
+    pcfx_hud_submit (s_hud_cur, s_hud_gen);
 }
 
 void StatusDrawFace(unsigned picnum)

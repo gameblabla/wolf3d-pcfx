@@ -199,7 +199,32 @@ void pcfx_text_hud_place(void)
  * auto-hides off gameplay. */
 static const unsigned char *s_hud_pending;
 static const unsigned char *s_hud_cg_pending;   /* strip whose tile CG still owes a VRAM upload */
-void pcfx_hud_submit(const unsigned char *strip256x32) { s_hud_pending = strip256x32; }
+
+/* Content generation of the submitted strip, and of the one whose CG is
+ * already in VDC VRAM.
+ *
+ * 2026-07-22: DrawHUD() re-submits its strip EVERY gameplay frame (the BAT
+ * cells have to be re-stamped every frame -- see pcfx_text_begin()), but only
+ * *recomposites* it when the face/health/ammo actually change. The tile-CG
+ * upload below was nevertheless re-run every frame, and even though it skips
+ * unchanged tiles, deciding that costs a full 128-tile x 8-row x 2-word shadow
+ * comparison: a V810 profile of the movement benchmark charged
+ * pcfx_text_hud_update 36.4M cycles, 2.8% of all RAM-code cycles, essentially
+ * all of it that scan finding nothing to do.
+ *
+ * A generation counter, bumped by DrawHUD only when it actually recomposites,
+ * skips the whole call instead. A plain pointer compare would NOT be safe --
+ * the strip is double-buffered (s_hud_strip[2] in src/wl_agent.c), so an
+ * A -> B -> A sequence returns the same pointer with different content --
+ * hence a monotonically increasing generation rather than an identity test. */
+static unsigned s_hud_gen_pending;
+static unsigned s_hud_gen_uploaded = ~0u;   /* nothing uploaded yet */
+
+void pcfx_hud_submit(const unsigned char *strip256x32, unsigned generation)
+{
+    s_hud_pending = strip256x32;
+    s_hud_gen_pending = generation;
+}
 
 void pcfx_hud_frame(void)
 {
@@ -211,7 +236,7 @@ void pcfx_hud_frame(void)
      * (mid-frame, from WV_PresentFrame) raced the VDC's tile fetch and corrupted
      * any tile whose art changed that frame -- the static ammo icon survived but
      * the ammo digits, rewritten on every count change, tore. */
-    s_hud_cg_pending = s_hud_pending;
+    s_hud_cg_pending = (s_hud_gen_pending == s_hud_gen_uploaded) ? 0 : s_hud_pending;
     pcfx_text_hud_place();
     s_hud_pending = 0;                       /* consume; re-submitted each gameplay frame */
 }
@@ -319,6 +344,7 @@ void pcfx_text_flush(void)
      * still needs its CG re-uploaded. */
     if (s_hud_cg_pending) {
         pcfx_text_hud_update(s_hud_cg_pending);   /* re-uploads only changed tiles */
+        s_hud_gen_uploaded = s_hud_gen_pending;
         s_hud_cg_pending = 0;
     }
 
