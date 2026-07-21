@@ -43,8 +43,14 @@ FACE1APIC = 109
 FACE8APIC = 130
 GOTGATLINGPIC = 131
 MUTANTBJPIC = 132
+GUNPIC = 92                 # weapon-icon pic (never drawn by this port) -> ammo bullet
 
 BACKDROP = {(125, 146, 158), (102, 119, 129), (99, 116, 125)}
+
+# Top-left ammo bullet/cartridge icon (a thin 7x16 cartridge), scaled ~1.6x to
+# sit beside the ammo count in the 32px VDC HUD tile strip, aspect preserved.
+AMMO_ICON_BOX = (9, 10, 16, 26)     # tight source bbox (x0,y0,x1,y1) = 7x16
+AMMO_ICON_W, AMMO_ICON_H = 11, 26   # display size (7:16 aspect kept)
 
 FACE_ROWS = [(77, 108), (110, 141), (143, 174), (176, 207),
              (209, 240), (242, 273), (275, 306), (308, 339)]
@@ -159,20 +165,49 @@ def build_hud_overrides(hud_png_path, quant):
     # N_BLANKPIC -> fully transparent (index 0), same stored geometry as a digit.
     ov[N_BLANKPIC] = (DIGIT_W * 2, DIGIT_H, bytes(DIGIT_W * 2 * DIGIT_H))
 
+    # ---- ammo bullet icon (repurposes the never-drawn GUNPIC chunk) ----
+    x0, y0, x1, y1 = AMMO_ICON_BOX
+    crop = im.crop((x0, y0, x1, y1)).resize((AMMO_ICON_W, AMMO_ICON_H), Image.LANCZOS)
+    cp = crop.load()
+    cw, ch = AMMO_ICON_W, AMMO_ICON_H
+    idx = bytearray(cw * ch)
+    for y in range(ch):
+        for x in range(cw):
+            r, g, b, a = cp[x, y]
+            if a < 128 or (r, g, b) in BACKDROP:
+                continue
+            idx[y * cw + x] = quant((r, g, b))
+    dw = cw * 2
+    doubled = bytearray(dw * ch)
+    for y in range(ch):
+        for x in range(cw):
+            v = idx[y * cw + x]
+            doubled[y * dw + x * 2] = v
+            doubled[y * dw + x * 2 + 1] = v
+    ov[GUNPIC] = (dw, ch, bytes(doubled))
+
     return ov
 
 
 def make_gamepal_quantizer(pal):
-    """RGB -> nearest gamepal index in 1..255 (index 0 reserved transparent)."""
+    """RGB -> nearest gamepal index whose BOTH VDC nibbles are non-zero
+    ((i & 0x0F) and (i & 0xF0)). The HUD art becomes VDC BG tiles composited
+    over the KING scene AND the weapon sprites (platform/pcfx_text.c): a tile
+    pixel is transparent where its low nibble is 0, and it only hides the weapon
+    (drawn behind the BG) on BOTH VDCs where its high nibble is also non-zero.
+    So every opaque HUD colour must have both nibbles set; index 0 stays the
+    sole transparent slot. 225 of 256 slots qualify -- ample for flesh/steel/
+    blood tones."""
     cache = {}
+    slots = [s for s in range(1, 256) if (s & 0x0F) and (s & 0xF0)]
 
     def q(rgb):
         v = cache.get(rgb)
         if v is not None:
             return v
         r, g, b = rgb
-        best, bd = 1, 1 << 30
-        for s in range(1, 256):
+        best, bd = slots[0], 1 << 30
+        for s in slots:
             cr, cg, cb = pal[s]
             dr, dg, db = cr - r, cg - g, cb - b
             d = 2 * dr * dr + 4 * dg * dg + db * db

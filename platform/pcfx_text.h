@@ -44,6 +44,14 @@ void pcfx_text_flush(void);                    /* stream staged snapshot to VDC 
 void pcfx_text_hud_update(const unsigned char *strip256x32);
 void pcfx_text_hud_place(void);
 
+/* In-game HUD strip: the engine composites a 256x32 palette-indexed strip (face
+ * + ammo icon + ammo digits, index 0 = transparent) and submits it once per
+ * gameplay frame; the presenter calls pcfx_hud_frame() every frame to upload +
+ * place it (or leave it blank off gameplay). Runs on the VDC BG-tile layer, so
+ * it composites transparently over the KING scene -- no framebuffer writes. */
+void pcfx_hud_submit(const unsigned char *strip256x32);
+void pcfx_hud_frame(void);
+
 /* RGB888 (256*3 bytes) source palette for the HUD-strip opaque-remap (every bar
  * pixel must have both VDC nibbles non-zero, see pcfx_text.c build_remap). Call
  * once the game's palette is known/loaded and again on any palette change;

@@ -161,6 +161,7 @@ static void build_remap(void)
         }
         s_remap[i] = (u8)best;
     }
+    s_remap[0] = 0;   /* index 0 is the transparent colour key -- never remap it opaque */
     s_remap_ready = 1;
 }
 
@@ -176,6 +177,26 @@ void pcfx_text_hud_place(void)
             bat_set((HUD_ROW0 + r) * BAT_W + c,
                     (u16)(HUD_TILE_BASE + r * PCFX_TEXT_COLS + c));
     s_hud_overwritten = 0;
+}
+
+/* ---- in-game HUD strip submission ------------------------------------------
+ * The engine (src/wl_agent.c DrawHUD) composites the face + ammo icon + ammo
+ * digits into a 256x32 palette-indexed strip once per gameplay frame and hands
+ * it here via pcfx_hud_submit(). The presenter then calls pcfx_hud_frame() each
+ * frame (after pcfx_text_begin): if a strip was submitted this frame it uploads
+ * the changed tile CG and stamps the BAT rows; if not (menus, intermission,
+ * etc.) it does nothing and pcfx_text_stage() blanks the HUD rows, so the bar
+ * auto-hides off gameplay. */
+static const unsigned char *s_hud_pending;
+void pcfx_hud_submit(const unsigned char *strip256x32) { s_hud_pending = strip256x32; }
+
+void pcfx_hud_frame(void)
+{
+    if (!s_hud_pending)
+        return;
+    pcfx_text_hud_update(s_hud_pending);   /* re-uploads only changed tiles */
+    pcfx_text_hud_place();
+    s_hud_pending = 0;                       /* consume; re-submitted each gameplay frame */
 }
 
 /* No-op placeholder kept for API parity with doom-pcfx (the HUD shadow here is

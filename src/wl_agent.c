@@ -1,6 +1,7 @@
 // WL_AGENT.C
 
 #include "wl_def.h"
+#include "pcfx_text.h"   /* pcfx_hud_submit: hand the composed HUD strip to the VDC tile layer */
 
 /*
 =============================================================================
@@ -274,16 +275,22 @@ void StatusDrawPic (unsigned x, unsigned y, unsigned picnum)
     (void)x; (void)y; (void)picnum;
 }
 
-/* ---- minimal in-game HUD overlay (bottom-left face + ammo above) ----------
- * Drawn every frame from ThreeDRefresh (the full-screen 3D view repaints the
- * whole KING plane, so the classic event-driven status draws no longer
- * persist). Coordinates are in 256x240 display pixels; the safe margins keep
- * the readout clear of CRT overscan. */
-#define HUD_SAFE_L    16      /* left inset  (multiple of 8 for VWB_DrawPic)  */
-#define HUD_SAFE_B    16      /* bottom inset                                 */
-#define HUD_FACE_H    32      /* Jaguar BJ face pic height (wolf_jag_hud.py FACE_H) */
-#define HUD_DIGIT_W   16      /* Jaguar status-number advance (wolf_jag_hud.py DIGIT_W) */
-#define HUD_DIGIT_H   18      /* Jaguar status-number height  (wolf_jag_hud.py DIGIT_H) */
+/* ---- minimal in-game HUD (bottom-left: BJ face | ammo icon | ammo count) ----
+ * NOT drawn into the KING framebuffer: writing pics there (VL_MemToScreen has
+ * no transparency and stomps every pixel, and each of the 3 flip buffers would
+ * need its own copy) left an opaque black box around the art. Instead the HUD
+ * is composited into a 256x32 palette-indexed strip and handed to the VDC
+ * BG-tile layer (platform/pcfx_text.c pcfx_hud_submit), which the two HuC6270s
+ * overlay transparently on the scene -- index 0 = transparent, and the Jaguar
+ * art (tools/wolf_jag_hud.py) is quantised so every opaque pixel has both VDC
+ * nibbles set. The strip is the bottom 32 display lines (rows 208..239). */
+#define HUD_STRIP_W   256
+#define HUD_STRIP_H   32
+#define HUD_FACE_X     8      /* face left inset within the strip                */
+#define HUD_ICON_GAP   6      /* space between face and ammo icon                */
+#define HUD_NUM_GAP    4      /* space between ammo icon and the count           */
+
+static byte s_hud_strip[HUD_STRIP_W * HUD_STRIP_H];
 
 static int HUD_FacePic (void)
 {
@@ -304,25 +311,68 @@ static int HUD_FacePic (void)
     return FACE8APIC;
 }
 
+/* Blit one boot-pack pic chunk into the HUD strip, skipping index-0
+ * (transparent) source pixels and clipping to the strip. Returns the pic width
+ * (0 if the chunk wasn't baked) so the caller can advance the cursor. */
+static int hud_strip_blit (int chunknum, int dx, int dy)
+{
+    const byte *src = grsegs[chunknum];
+    int w, h, x, y;
+
+    if (!src)
+        return 0;
+    w = pictable[chunknum - STARTPICS].width;
+    h = pictable[chunknum - STARTPICS].height;
+    for (y = 0; y < h; y++)
+    {
+        int ty = dy + y;
+        if (ty < 0 || ty >= HUD_STRIP_H) continue;
+        for (x = 0; x < w; x++)
+        {
+            int tx = dx + x;
+            byte v;
+            if (tx < 0 || tx >= HUD_STRIP_W) continue;
+            v = src[y * w + x];
+            if (v)
+                s_hud_strip[ty * HUD_STRIP_W + tx] = v;
+        }
+    }
+    return w;
+}
+
 void DrawHUD (void)
 {
-    int fx = HUD_SAFE_L;
-    int fy = viewheight - HUD_FACE_H - HUD_SAFE_B;    /* bottom-left face   */
-    int ay = fy - HUD_DIGIT_H - 4;                    /* ammo row above it  */
+    int face = HUD_FacePic();
+    int fw, fh, iw, ih, dh, x, dy;
     char str[8];
-    int  len, i, dx;
+    int  len, i;
 
-    VWB_DrawPic (fx, fy, HUD_FacePic());
+    memset (s_hud_strip, 0, sizeof(s_hud_strip));   /* all transparent */
 
-    /* ammo count, left-aligned above the face */
+    /* BJ face, bottom-aligned at the strip's left. */
+    fh = pictable[face - STARTPICS].height;
+    fw = hud_strip_blit (face, HUD_FACE_X, HUD_STRIP_H - fh);
+
+    /* ammo bullet icon, vertically centred, to the right of the face. */
+    x  = HUD_FACE_X + (fw ? fw : 24) + HUD_ICON_GAP;
+    ih = pictable[GUNPIC - STARTPICS].height;
+    iw = hud_strip_blit (GUNPIC, x, (HUD_STRIP_H - ih) / 2);
+    x += (iw ? iw : 18) + HUD_NUM_GAP;
+
+    /* ammo count, monospaced, vertically centred next to the icon. */
+    dh = pictable[N_0PIC - STARTPICS].height;
+    dy = (HUD_STRIP_H - dh) / 2;
     ltoa (gamestate.ammo, str, 10);
     len = (int) strlen (str);
-    dx  = fx;
     for (i = 0; i < len; i++)
     {
-        VWB_DrawPic (dx, ay, str[i]-'0' + N_0PIC);
-        dx += HUD_DIGIT_W;
+        int chunk = str[i] - '0' + N_0PIC;
+        int dw = pictable[chunk - STARTPICS].width;
+        hud_strip_blit (chunk, x, dy);
+        x += (dw ? dw : 16);
     }
+
+    pcfx_hud_submit (s_hud_strip);
 }
 
 void StatusDrawFace(unsigned picnum)

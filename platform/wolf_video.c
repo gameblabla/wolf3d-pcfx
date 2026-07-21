@@ -309,6 +309,13 @@ void WV_PresentFrame(void)
      * pending buffer -- bounded spin, costs nothing if it's long done. */
     pcfx_present_flush();
 
+    /* Rebuild the VDC HUD/text tilemap for this frame: begin() clears it, then
+     * pcfx_hud_frame() (re)places the in-game HUD strip if DrawHUD submitted one
+     * this frame -- otherwise the HUD rows blank out, so the bar shows only
+     * during gameplay. Done here (every present path, gameplay + menus) so it
+     * runs after DrawHUD's submit and before the snapshot below. */
+    pcfx_text_begin();
+    pcfx_hud_frame();
     pcfx_text_stage();                 /* snapshot the finished VDC text tilemap */
     s_pend_buf = page;
     g_pcfx_present_pend = 1;
