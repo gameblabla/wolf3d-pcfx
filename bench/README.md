@@ -421,3 +421,147 @@ would need either a resolution/overdraw reduction (a visible-quality
 tradeoff, explicitly out of scope) or reducing OUT_H's own per-write CPI
 (a hardware property of KRAM writes under pcfx-headless/real hardware,
 not something instruction scheduling can change).
+
+## 2026-07-21 pass: investigating a tank3d-style shadow-buffer KRAM write-elision scheme (measured, NOT adopted)
+
+A sibling PC-FX project in this environment (`maka_apple_pcfx_project_accuratefps_cd`,
+"tank3d") measured a real 31->131 fps (4x) win from a technique documented in
+its `PERFORMANCE_NOTES.md`: keep a per-display-page shadow of what's
+currently in KRAM, skip the `out.h`/KING write for any word whose new value
+equals the shadow (the hardware just keeps showing the old pixel, which is
+correct since nothing changed), and only reseek the KRAM write cursor when
+starting a new run of changed words (small unchanged gaps inside an
+otherwise-changed run are bridged -- written through anyway -- because a
+reseek costs ~5 IO transfers vs. 1 for streaming through, per that
+project's own comments in `tank_buf_write_row_delta`). The question this
+pass answers: does the same trick pay off for this port's renderer, where
+(unlike tank3d's small moving sprite over a large static background) the
+whole 256x208 view is raycast and CPU-written fresh every single frame
+(floor/ceiling overdraw was already eliminated in an earlier pass -- see
+above -- so only wall/sprite columns are written, but *all* of every one of
+those columns, every frame, no dirty-rect tracking)?
+
+**Measurement approach.** KRAM itself isn't part of the 2 MB CPU RAM a
+`--dump ram` captures (it's KING's private port-mapped memory, written only
+via `out.h` streaming through a fixed I/O address, not a readable
+CPU-addressable array), so redundancy can't be measured by diffing two RAM
+dumps directly. Instead, a throwaway (never committed) shadow-compare probe
+was added alongside the real renderer: a `_ScalePost_Column_Probe` twin of
+`platform/wolf_scalepost.S`'s `_ScalePost_Column` that keeps the exact same
+fill/texture-stepper structure and real `out.h` writes, but also does an
+`ld.b`/`cmp`/`st.b` shadow-buffer compare around every pixel, plus a global
+running total/match counter (flushed to memory once per call, not per
+pixel, mirroring the batching gcc itself does for simple accumulator
+loops). Global counters were read back post-run the same way
+`g_bench_present_count` is (`--dump ram` + `v810-nm` address lookup).
+
+The first attempt at this probe instead replaced the whole column with a
+plain (non-hand-scheduled) C reimplementation of the pre-asm ScalePost
+algorithm, calling `write_kram`/`FB_puti` directly with an inline shadow
+compare. That build was so much slower per column that the CD-load
+("NOW LOADING") screen never finished within a 3000-field run at all
+(confirmed via `--screenshot`: still on the loading screen at both field
+1400 and field 3000, vs. the real build's gameplay being on-screen by
+field ~1400) -- worthless for measuring gameplay redundancy, since gameplay
+never started. The asm-twin version above, which keeps the real fast
+structure and only adds the compare, reaches gameplay on the same schedule
+as the unmodified build (confirmed via matching `--screenshot` at field
+1400).
+
+**RAM budget forced an approximation, bounded and accounted for.** A
+fully page-correct shadow (one shadow per `KFB_NUM_BUFS` = 3 physical
+KRAM pages, since the presenter triple-buffers -- see `pcfx_kram.h`) would
+need 3 x 256 x 208 = 159,744 bytes. This build's `BENCH=1` baseline is
+already at `dec=1980986` of the ~2,097,152-byte RAM budget (the link-time
+`ASSERT` in `platform/pcfx_hot.ld` requires 6 KiB spare below the stack),
+leaving only ~113 KB of slack -- not enough for 3 shadows (confirmed: a
+first attempt at 3 x 52 KB failed the link with "PC-FX RAM overflow: less
+than 6 KiB remains below the stack"). Two single-shadow (52 KB) variants
+were measured instead:
+
+- **Distance-1** (compare against the immediately-previous rendered
+  frame's value, regardless of which of the 3 physical pages it lands on
+  this time): an over-estimate of the real triple-buffer-correct
+  redundancy, since consecutive rendered frames differ less than frames 3
+  apart during continuous movement.
+- **Distance-3** (mathematically equivalent to a true page-correct shadow
+  under this engine's fixed 3-buffer rotation: only compare/update the one
+  shadow buffer on every 3rd rendered frame -- gated by a per-frame counter
+  bumped when `postx==0` -- using the real fast asm path on the other 2 of
+  every 3 frames so per-field timing/gameplay pacing stays close to
+  normal). This is the number that actually matters for a real
+  triple-buffered write-elision scheme.
+
+**Results** (movement run: `bench/movement.cmds`, fields 1300-4350;
+static run: fields 0-3000, matching this file's established methodology).
+
+(Sanity check caught one bad measurement before trusting any number: the
+very first probe run -- the naive-C-reimplementation version that never
+actually reached gameplay, see above -- showed a suspiciously identical
+16577/23136 = 71.65% match rate for both a 4350-field movement run and a
+3000-field static run, which was the tell that both runs were frozen on
+the same "NOW LOADING" state rather than measuring real gameplay. The
+numbers below are from the corrected asm-twin probe, which verified
+byte-identical `--screenshot` output at field 1400 against the unmodified
+build, i.e. actually reaches and measures real gameplay.)
+
+| run | distance-1 (total / match / %) | distance-3 (total / match / %) |
+|---|---|---|
+| movement (1300-4350) | 20,928,548 / 6,729,882 / **32.16%** | 8,563,476 / 2,798,210 / **32.68%** |
+| static (0-3000) | 12,686,240 / 9,538,395 / **75.19%** | 5,429,248 / 4,081,918 / **75.18%** |
+
+Distance-1 and distance-3 come back almost identical for both runs -- the
+redundancy here is dominated by the constant floor/ceiling zero-fill rows
+(which trivially match frame-to-frame regardless of exact recency, since
+they're 0 whenever that part of the column isn't covered by the wall,
+independent of camera motion), not by the textured wall band itself being
+stable across time. The static run's 75% (not ~100%, despite an
+unmoving camera) is consistent with this engine's animated wall textures
+(flickering/animated tiles) causing genuine per-pixel churn even with a
+frozen viewpoint -- expected, not a measurement bug.
+
+**Verdict: not adopted.** The movement number that matters (the realistic
+gameplay load) is **~32-33%**, right at or below the break-even point once
+the real cost model is applied, for two compounding reasons this port's
+directive called out in advance:
+
+1. *Compare overhead vs. OUT_H cost*: OUT_H itself is ~8.6 cyc/write
+   (bench/README's own established number, see the fps section above); a
+   cheap `ld.b`+`cmp`+`st.b`/branch compare is itself ~3-4 cyc, paid on
+   *every* pixel (matched or not). Break-even needs match-rate >
+   ~35-45% just to net a cycle win before accounting for anything else --
+   this measurement's ~32-33% is below that line on its own.
+2. *This engine can't skip a word for free, unlike tank3d.* Tank3d
+   addresses KRAM words directly (`king_seek_write_word`), so a skipped
+   word costs nothing and only a *run boundary* costs a reseek. This
+   port's KRAM writes go through an auto-incrementing hardware cursor
+   (`king_kram_set_cursor` + `write_kram`/`out.h` to a fixed port, see
+   `platform/pcfx.h`/`pcfx_kram.h`) -- the cursor only advances as a side
+   effect of an actual write. Skipping a mismatched-free word without
+   writing it requires a real reseek (~5 IO transfers, same hardware cost
+   tank3d's own comments describe) unless it's bridged (written anyway).
+   Since ScalePost's compare runs down a *vertical* column where
+   consecutive rows' values depend on continuously-varying texture-scale
+   math (not a horizontal run over a large static background, tank3d's
+   case), matches are expected to be scattered rather than in long
+   contiguous runs -- exactly the pattern where bridging (still paying
+   OUT_H) rather than reseeking is the only viable choice, which forfeits
+   the write-elision savings this scheme depends on. This wasn't measured
+   run-length-by-run-length (not worth the extra probe complexity once
+   the raw match-rate was already at/below break-even), but it can only
+   push the real number further from a win, never closer.
+
+Combined, this is the same category of outcome as tank3d's own discarded
+"16-bit packed dirty-buffer experiment" (measured/tried, didn't pay off,
+not kept) -- a real, quantified negative result, not a missed opportunity.
+No renderer code was changed by this pass: the probe (`wl_draw.c`,
+`wolf_scalepost.S` additions) was throwaway, verified, measured, and then
+reverted (`git checkout`) rather than committed, per the investigation's
+own instructions. Baseline numbers are unchanged from the last pass:
+static-run `g_bench_present_count` (0-3000 fields) = 529 raw / 548
+post-load-window (see the CalcHeight entry above for why those differ);
+movement-run (1300-4350 fields) = 478/3050 fields = **9.39 fps** -- both
+independently reconfirmed against a clean rebuild of this file's HEAD
+during this investigation. The OUT_H hardware floor conclusion from the
+prior pass stands: still no verified path to 20 fps without a
+resolution/overdraw cut.
