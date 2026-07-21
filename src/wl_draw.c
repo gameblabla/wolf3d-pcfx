@@ -28,6 +28,12 @@
 
 byte     *vbuf;
 
+/* Per-frame ceiling/floor fill colors read by ScalePost()'s column-spanning
+ * KRAM write -- set once per frame by CeilFloorPrepareFrame() instead of
+ * being re-derived per row like VGAClearScreen used to. */
+static byte s_ceil_color;
+static const byte s_floor_color = 0x19;
+
 visobj_t vislist[MAXVISABLE];
 
 int32_t    lasttimecount;
@@ -307,6 +313,24 @@ int16_t CalcHeight (void)
  * into a buffer that no longer exists. Writes walk bottom row -> top row,
  * same order as the original (yendoffs counting down).
  */
+/* PC-FX: this column's ceiling/floor rows (whatever the wall post doesn't
+ * itself cover) used to come from a prior full-screen VGAClearScreen() pass:
+ * every row of every column got painted, and then the wall texels below
+ * overwrote the middle of it. On real hardware every KRAM pixel is an
+ * expensive KING register OUT (no CPU framebuffer -- see pcfx_kram.h), so
+ * that pre-pass was paying for two writes to every wall-covered pixel
+ * (profiler measured this at ~29% of the whole frame budget, worst in tight
+ * corridors where a post covers nearly the full column).
+ *
+ * Fixed by folding the ceiling/floor fill into ScalePost's own single KRAM
+ * seek instead of giving them a separate pass: the seek below now walks the
+ * WHOLE column top row (viewheight-1, near the bottom of a downward-address
+ * column) to row 0 -- floor color while row>botrow, wall texels through
+ * [toprow,botrow], ceiling color while row<toprow -- so every pixel is
+ * written exactly once, and a fully wall-covered column (common in
+ * corridors) naturally costs zero extra floor/ceiling writes since those
+ * loops just run 0 iterations. No extra seek versus the original code: it's
+ * still the one FB_at this function always did. */
 void ScalePost (void)
 {
     int ywcount, yw, yd;
@@ -345,13 +369,13 @@ void ScalePost (void)
         }
         botrow--;
     }
+#ifdef USE_SHADING
+    /* Unchanged from the original: VGAClearScreen already painted every row
+     * of every column, so a column with no wall texture left just leaves
+     * that pre-painted ceiling/floor showing. */
     if(yw < 0) return;
 
-#ifdef USE_SHADING
     col = curshades[postsource[yw]];
-#else
-    col = postsource[yw];
-#endif
     row = botrow;
     addr = g_pcfx_fb_base + FB_YOFFSET(row) + postx;
     FB_at(addr, -(int)KFB_ROW_WORDS);
@@ -368,14 +392,63 @@ void ScalePost (void)
             }
             while(ywcount <= 0);
             if(yw < 0) break;
-#ifdef USE_SHADING
             col = curshades[postsource[yw]];
-#else
-            col = postsource[yw];
-#endif
         }
         row--;
     }
+#else
+    /* Single seek spanning the WHOLE column, bottom (viewheight-1) to top
+     * (row 0): floor color while above the wall's bottom edge, wall texels
+     * through [toprow,botrow], ceiling color once past its top edge. See
+     * this function's block comment -- this is what replaces the old
+     * VGAClearScreen pre-fill + wall-overwrite double write. */
+    row = viewheight - 1;
+    addr = g_pcfx_fb_base + FB_YOFFSET(row) + postx;
+    FB_at(addr, -(int)KFB_ROW_WORDS);
+
+    while (row > botrow)
+    {
+        FB_puti(s_floor_color);
+        row--;
+    }
+
+    if (yw >= 0)
+    {
+        col = postsource[yw];
+        while(row >= toprow)
+        {
+            FB_puti(col);
+            ywcount -= TEXTURESIZE/2;
+            if(ywcount <= 0)
+            {
+                do
+                {
+                    ywcount += yd;
+                    yw--;
+                }
+                while(ywcount <= 0);
+                if(yw < 0) break;
+                col = postsource[yw];
+            }
+            row--;
+        }
+    }
+
+    /* Reached either by falling out of the wall loop normally (row is now
+     * toprow-1) or by its early "texture exhausted" break (row can still be
+     * anywhere down to toprow -- rows it didn't get to draw need the exact
+     * per-row viewheight/2 split, same as VGAClearScreen used to give them,
+     * not a blanket ceiling color). Since toprow<=viewheight/2 always
+     * (ywcount is never negative), every row left here is <viewheight/2
+     * whenever the wall loop ran to completion, so this is a plain ceiling
+     * fill in the common case and only degrades to the mixed test in the
+     * rare mid-column break. */
+    while (row >= 0)
+    {
+        FB_puti(row < viewheight / 2 ? s_ceil_color : s_floor_color);
+        row--;
+    }
+#endif
 }
 
 #ifdef USE_SKYWALLPARALLAX
@@ -625,6 +698,15 @@ byte vgaCeiling[]=
 =
 =====================
 */
+
+/* PC-FX: replaces the VGAClearScreen() full-screen pre-fill in the main
+ * render path (see ThreeDRefresh) -- just picks this frame's ceiling color;
+ * WallRefresh's per-column ScalePost() calls do the actual KRAM writes, only
+ * for rows each wall post doesn't itself cover. */
+void CeilFloorPrepareFrame (void)
+{
+    s_ceil_color = vgaCeiling[gamestate.episode*10+gamestate.mapon];
+}
 
 void VGAClearScreen (void)
 {
@@ -1543,7 +1625,11 @@ void ThreeDRefresh (void)
 //
 // follow the walls from there to the right, drawing as we go
 //
+#ifdef USE_SHADING
     VGAClearScreen ();
+#else
+    CeilFloorPrepareFrame ();
+#endif
 #if defined(USE_FEATUREFLAGS) && defined(USE_STARSKY)
     if(GetFeatureFlags() & FF_STARSKY)
         DrawStarSky();
