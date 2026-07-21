@@ -37,7 +37,9 @@ boolean singlestep,godmode,noclip,ammocheat,mapreveal;
 int     extravbls;
 
 tiletype tilemap[MAPSIZE][MAPSIZE]; // wall values only
-bool     spotvis[MAPSIZE][MAPSIZE];
+/* Word-aligned so mem_zero_words_fast() (platform/wolf_memclear.S) can clear
+ * it with ST.W instead of a byte loop -- see ThreeDRefresh() in wl_draw.c. */
+bool     spotvis[MAPSIZE][MAPSIZE] __attribute__((aligned(4)));
 objtype *actorat[MAPSIZE][MAPSIZE];
 #ifdef REVEALMAP
 bool     mapseen[MAPSIZE][MAPSIZE];

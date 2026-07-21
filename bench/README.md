@@ -131,3 +131,53 @@ overhead genuinely reduced) with a small OUT_H/icache-miss uptick that
 partially offsets it, consistent with a small net win, not the 20 fps
 target -- there is no single hot loop left whose micro-optimization gets
 there from here (see the fps section above).
+
+## mem_zero_words_fast: replacing memset(spotvis) (this pass)
+
+A `--frames 1300` vs `--frames 4350` profile A/B (isolating the pre-gameplay
+boot/load window from the movement window) showed most of the surprising
+non-renderer hot code (`eris_scsi_command`/`eris_scsi_data_in`, CD-read
+related) is IDENTICAL between the two runs -- i.e. entirely a one-time
+boot/level-load cost, not a per-frame one, so not worth touching for fps.
+`memset` was the exception: absent from the 1300-field top-16 entirely,
+but 22,569,426 count / 50,812,218 cycles in the 4350-field run -- meaning
+all of it accumulates during the 3050-field movement window. Traced to
+`ThreeDRefresh()` (src/wl_draw.c): `memset(spotvis, 0, MAPAREA)`, once per
+rendered frame, clearing the 4096-byte (MAPSIZE*MAPSIZE) sprite-visibility
+grid before ray casting -- ~16660 cycles/field, ~4.65% of the whole field
+budget, from v810-gcc 4.9.4's generic (byte-loop) libc memset.
+
+`mem_zero_words_fast` (platform/wolf_memclear.S) replaces it with an
+unrolled-8x ST.W loop, same shape as wolf_scalepost.S's KRAM zero-fills but
+storing to a moving RAM pointer instead of the fixed KRAM port. `spotvis`
+is now explicitly `__attribute__((aligned(4)))` (src/wl_play.c) so the
+word-store loop is safe -- confirmed via `v810-nm` (0x4f7a8, a multiple of
+4) it already landed word-aligned by default, but the attribute makes that
+a guarantee rather than an accident.
+
+Verified byte-identical `--screenshot` output (3D view) at fields
+1400/2000/3000; field 3500's only diff is the same benign HUD blink-cycle
+artifact documented above. Measured via `g_bench_present_count` over the
+same static 0-3000-field run used for the ScalePost_Column A/B: 481 -> 488
+presented frames (+1.5% on top of that change, +5.6% vs. the pass's
+original 462 baseline). Field-normalized instructions/field also dropped
+below the *pre-ScalePost_Column* baseline (121900 vs. 121942), i.e. this
+fix's savings more than paid for the earlier merge's small icache-miss
+uptick.
+
+## Where this pass landed
+
+Combined (ScalePost_Column + mem_zero_words_fast), static-run present count
+over 3000 fields: 462 -> 488 (+5.6%). Movement-run present count (the
+noisier signal, see above) moved from 8.53 fps to ~8.1-8.4 fps depending on
+which intermediate build is compared -- within the noise band documented
+above, i.e. not a reliable read on a change this small. Trust the static
+number: a modest, verified, real improvement, not the 20 fps target. The
+gap that's left is dominated by the OUT_H hardware floor (see the fps
+section above) and by renderer/game-logic cost spread thinly enough across
+the rest of the program that no other single function shows up as a
+worthwhile hand-asm target the way ScalePost and this memset did -- closing
+the remaining ~2.2x would need either a resolution/overdraw reduction (a
+visible-quality tradeoff, not attempted here) or a much broader sweep
+across the game-logic C code the profile shows is NOT concentrated in any
+one hot spot.

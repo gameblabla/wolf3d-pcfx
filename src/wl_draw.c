@@ -1630,12 +1630,18 @@ void Setup3DView (void)
 ========================
 */
 
+/* platform/wolf_memclear.S: hand-scheduled V810 word-store zero-fill,
+ * replacing gcc/libc's generic (byte-loop) memset for this recurring
+ * per-frame clear -- see that file's header comment for the profiler
+ * evidence (~4.65% of a field's cycle budget under BENCH=1). */
+extern void mem_zero_words_fast(void *dst, int nwords);
+
 void ThreeDRefresh (void)
 {
 //
 // clear out the traced array
 //
-    memset(spotvis,0,MAPAREA);
+    mem_zero_words_fast(spotvis, MAPAREA / sizeof(int32_t));
 #ifdef PLAYDEMOLIKEORIGINAL      // ADDEDFIX 30 - Chris
     if (DEMOCOND_SDL)
 #endif
