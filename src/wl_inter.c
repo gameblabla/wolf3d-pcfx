@@ -1,6 +1,7 @@
 // WL_INTER.C
 
 #include "wl_def.h"
+#include "wolf_video.h"
 
 LRstruct LevelRatios[LRpack];
 int32_t lastBreathTime = 0;
@@ -960,6 +961,15 @@ PreloadGraphics (void)
      * message centred on a black background. Keeps the same fade contract the
      * caller (GameLoop) relies on: FadeIn -> brief hold -> FadeOut -> border. */
     ClearSplitVWB ();           // set up for double buffering in split screen
+
+    /* BLACK below is palette index 0 -- KING BG0's RAINBOW color-key. RAINBOW
+     * free-runs behind every screen (rainbow_rearm() every field regardless
+     * of game state) still holding whatever level's ceiling/floor color was
+     * last programmed, so without this the "black" background here would
+     * show that stale sky/floor color instead of black. GameLoop fades
+     * RAINBOW back in once real level graphics are up (see WV_RainbowFadeIn
+     * there) -- see platform/wolf_video.h. */
+    WV_RainbowHide ();
 
     VWB_Bar (0, 0, screenWidth, screenHeight, BLACK);
 

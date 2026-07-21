@@ -2,6 +2,7 @@
 
 #include "wl_def.h"
 #include "wl_fixmath.h"
+#include "wolf_video.h"
 
 /*
 =============================================================================
@@ -1411,6 +1412,22 @@ void GameLoop (void)
             died = false;
             fizzlein = true;
         }
+
+        /* Real level graphics are up now (PreloadGraphics' "NOW LOADING"
+         * screen, if shown, is done) -- arm a fade of the RAINBOW floor/
+         * ceiling layer back from the black WV_RainbowHide() left it at (see
+         * PreloadGraphics/wl_inter.c). This only ARMS the ramp (see
+         * WV_RainbowFadeIn's comment) -- it does NOT call
+         * CeilFloorPrepareFrame()/tick it here, on purpose: that would
+         * consume the ramp's first step before PlayLoop has drawn a single
+         * real frame, fading in visibly over the stale "NOW LOADING" buffer
+         * still on screen at this exact point instead of over real level
+         * graphics. PlayLoop's first ThreeDRefresh calls CeilFloorPrepareFrame
+         * itself, which sets this level's real ceiling color AND takes the
+         * ramp's first step together, in the same already-real frame. A
+         * no-op if RAINBOW's already fully visible (e.g. the `died` respawn
+         * path, which never hid it). */
+        WV_RainbowFadeIn (30);   // same 30-step beat as VW_FadeIn/VW_FadeOut
 
 //        DrawLevel ();                     // ADDEDFIX 5 - moved up  Chris Chokan
 

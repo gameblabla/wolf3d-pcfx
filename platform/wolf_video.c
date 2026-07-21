@@ -156,7 +156,39 @@ uint32_t pcfx_fb_display_base(void)
 #define RB_PALETTE_OFFSET 256u
 #define RB_PAL(i) (uint16_t)(RB_PALETTE_OFFSET + (i))
 
-static int s_rainbow_ceil_color = -1;   /* last-programmed ceiling color, -1 = none yet */
+/* Target colors (indices into the normal 0..255 game palette) most recently
+ * given to WV_RainbowSetCeiling, and the RAINBOW-only fade level applied on
+ * top of them (see WV_RainbowHide/WV_RainbowFadeIn) -- separate from
+ * s_palette_fade/upload_palette below, since RAINBOW's two VCE entries live
+ * outside the normal 0..255 palette range and free-run across screens
+ * regardless of what the main palette is doing. Starts at fade 0 (hidden)
+ * so nothing flashes before the first explicit show. */
+static int s_rainbow_ceil_idx  = 0;
+static int s_rainbow_floor_idx = 0;
+static int s_rainbow_fade      = 0;
+
+/* Non-blocking ramp state for WV_RainbowFadeIn/WV_RainbowFrameTick: advances
+ * s_rainbow_fade by one step per ACTUAL DRAWN GAMEPLAY FRAME (WV_RainbowFrameTick
+ * is called from CeilFloorPrepareFrame, itself called once per ThreeDRefresh),
+ * not per vsync -- a blocking vsync spin here would visibly run over whatever
+ * KRAM buffer is currently on screen, which right after PreloadGraphics is
+ * still the "NOW LOADING" static buffer (that screen's own fade-out only dims
+ * the MAIN 0..255 palette, not RAINBOW's separate VCE range), showing the sky
+ * fading in UNDER the stale loading text instead of over real level graphics.
+ * Tying the ramp to real render calls instead guarantees it only progresses
+ * once gameplay is actually drawing frames. */
+static int s_rainbow_ramp_steps = 0;   /* frames left in the active ramp, 0 = none */
+static int s_rainbow_ramp_total = 1;   /* total steps of the active ramp          */
+
+static uint16_t fade_yuv(uint16_t c, int level);   /* defined below, in the palette-fade section */
+
+static void upload_rainbow_palette(void)
+{
+    tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_CEIL_INDEX),
+                       fade_yuv(wolf_palette_yuv[s_rainbow_ceil_idx], s_rainbow_fade));
+    tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_FLOOR_INDEX),
+                       fade_yuv(wolf_palette_yuv[s_rainbow_floor_idx], s_rainbow_fade));
+}
 
 /* HuC6271 RAINBOW decoder control ports 0x200..0x214 (direct out.b/out.h,
  * NOT the KING register file) -- verbatim from doom-pcfx's rainbow_setup():
@@ -211,14 +243,66 @@ static void rainbow_rearm(void)
 /* Program RAINBOW's ceiling/floor colors for the current level. Cheap (two
  * VCE palette writes) -- call whenever the ceiling color changes, not
  * per-frame. `ceil_idx`/`floor_idx` are indices into the normal 0..255 game
- * palette (wolf_palette_yuv[]), same as the old flat-fill colors. */
+ * palette (wolf_palette_yuv[]), same as the old flat-fill colors. Re-applies
+ * through the current RAINBOW fade level (WV_RainbowHide/WV_RainbowFadeIn),
+ * so this is safe to call while hidden or mid-fade -- it just updates what
+ * the layer fades TOWARD, not the fade level itself. */
 void WV_RainbowSetCeiling(int ceil_idx, int floor_idx)
 {
-    if (ceil_idx == s_rainbow_ceil_color)
+    if (ceil_idx == s_rainbow_ceil_idx && floor_idx == s_rainbow_floor_idx)
         return;
-    s_rainbow_ceil_color = ceil_idx;
-    tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_CEIL_INDEX), wolf_palette_yuv[ceil_idx]);
-    tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_FLOOR_INDEX), wolf_palette_yuv[floor_idx]);
+    s_rainbow_ceil_idx = ceil_idx;
+    s_rainbow_floor_idx = floor_idx;
+    upload_rainbow_palette();
+}
+
+/* See wolf_video.h. RAINBOW free-runs (rainbow_rearm() every field,
+ * unconditionally) regardless of what's on screen, so its last-programmed
+ * colors otherwise persist right through static (non-gameplay) screens --
+ * this is what let the previous level's sky bleed through PreloadGraphics'
+ * "NOW LOADING" black (BLACK is palette index 0, RAINBOW's BG0 color-key).
+ * Forcing the fade level to 0 makes fade_yuv return flat black regardless of
+ * s_rainbow_ceil_idx/floor_idx, with no need to know or touch those. Also
+ * cancels any ramp in progress (see WV_RainbowFadeIn) so a hide always wins. */
+void WV_RainbowHide(void)
+{
+    s_rainbow_ramp_steps = 0;
+    if (s_rainbow_fade == 0)
+        return;
+    s_rainbow_fade = 0;
+    upload_rainbow_palette();
+}
+
+/* See wolf_video.h. Arms a ramp from the CURRENT fade level to fully visible
+ * over `steps` calls to WV_RainbowFrameTick() -- does not itself block or
+ * write anything, so it's safe to call before the first real gameplay frame
+ * is drawn (the ramp only actually progresses once ThreeDRefresh starts
+ * running, via CeilFloorPrepareFrame -> WV_RainbowFrameTick each frame). */
+void WV_RainbowFadeIn(int steps)
+{
+    if (steps < 1) steps = 1;
+    if (s_rainbow_fade >= WV_PALETTE_FADE_FULL) {
+        s_rainbow_ramp_steps = 0;
+        return;
+    }
+    s_rainbow_ramp_total = steps;
+    s_rainbow_ramp_steps = steps;
+}
+
+/* See wolf_video.h. Advances one step of a WV_RainbowFadeIn ramp, if one is
+ * active; a cheap no-op otherwise (one integer compare). Must be called from
+ * somewhere that only runs on actual drawn gameplay frames -- see
+ * CeilFloorPrepareFrame() in src/wl_draw.c, the only caller. */
+void WV_RainbowFrameTick(void)
+{
+    if (s_rainbow_ramp_steps <= 0)
+        return;
+    {
+        int done = s_rainbow_ramp_total - s_rainbow_ramp_steps + 1;
+        s_rainbow_fade = (WV_PALETTE_FADE_FULL * done) / s_rainbow_ramp_total;
+    }
+    upload_rainbow_palette();
+    s_rainbow_ramp_steps--;
 }
 
 static void rainbow_init(void)
@@ -228,6 +312,7 @@ static void rainbow_init(void)
     rainbow_load_floor_cd();
     tetsu_set_rainbow_palette((uint16_t)RB_PALETTE_OFFSET);
     tetsu_set_palette(RB_PAL(0), 0x0088);   /* index 0 = RAINBOW's own transparent key; neutral */
+    upload_rainbow_palette();   /* s_rainbow_fade starts at 0 -- programs both entries black */
     rainbow_rearm();   /* arm the first field; pcfx_present_poll() re-arms every field after */
 }
 
