@@ -26,10 +26,11 @@ void *safe_malloc (size_t size, const char *fname, uint32_t line)
 }
 
 
-fixed FixedMul (fixed a, fixed b)
-{
-	return (fixed)(((int64_t)a * b + 0x8000) >> FRACBITS);
-}
+/* FixedMul is now platform/wolf_fixedmul.S (hand-scheduled V810 asm using
+ * the native MUL instruction directly) -- v810-gcc 4.9.4 doesn't map this
+ * function's (int64_t)a*b widening-multiply idiom to that native
+ * instruction and calls libgcc's ___multi3 instead; see that file's header
+ * comment for the profiler evidence. Declared in wl_utils.h as before. */
 
 fixed FixedDiv (fixed a, fixed b)
 {

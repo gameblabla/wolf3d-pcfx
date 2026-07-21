@@ -207,3 +207,44 @@ change this small doesn't reliably tip an extra frame boundary in any one
 window, so treat this as a verified-correct, verified-cheaper change
 whose fps effect is real but too small to resolve at this measurement
 granularity, not a discrepancy to chase further.
+
+## FixedMul: native MUL instead of libgcc's __muldi3 (this pass)
+
+A fresh full movement-bench profile (post the two memset fixes above)
+mapped one of its hot 32-byte buckets to `___muldi3` via `v810-nm`/
+`v810-addr2line` -- NOT `sbrk` as a stale address lookup first suggested;
+re-checking against `v810-nm`'s full sorted symbol table placed the exact
+address inside `___muldi3`'s range, not sbrk's. `___muldi3` is libgcc's
+generic signed 64-bit multiply, invoked by `FixedMul` (src/wl_utils.c,
+called twice per column from WallRefresh's ray-cast setup):
+`(fixed)(((int64_t)a * b + 0x8000) >> FRACBITS)`.
+
+Confirmed via an isolated compiler probe (`long long f(int,int){return
+(long long)a*b;}`) that v810-gcc 4.9.4 does NOT recognize this
+widen-then-multiply idiom as V810's native 32x32->64 `MUL` instruction --
+it sign-extends both operands to 64 bits and calls `___muldi3` (a jal, not
+just extra ALU ops). A plain `a*b` (32x32->32) DOES compile to one native
+`mul` instruction (confirmed the same way) -- gcc just doesn't extend that
+recognition to the pattern FixedMul needs.
+
+`FixedMul` (platform/wolf_fixedmul.S) replaces it: one `mul` (V810's
+native reg1*reg2 -> reg2 low32 / r30 high32, confirmed via the V810 core
+source in a sibling checkout, not guessed), a rounding add with
+carry-propagation into the high half, then reassembling bits [16:47] of
+the 64-bit rounded product with shr/shl/or. No jal, no software 64-bit
+emulation. (Caught and fixed one real bug before verifying further: the
+rounding bias +0x8000 is NOT representable as a 16-bit ADDI immediate --
+0x8000 sign-extends to -32768 -- so it's built as 0x00010000 - 0x8000 via
+movhi+addi instead, both of which ARE representable.)
+
+Verified three ways: (1) `--screenshot` diffs at 1400/2000/3000/3500 match
+the same benign HUD-blink-only pattern every prior fix in this pass has
+shown -- no 3D-view differences; (2) an offline 200,000-case randomized
+numeric model of the exact bit operations against the C reference,
+0 mismatches; (3) `g_bench_present_count` static-run check: 488 -> 489 over
+3000 fields. Instructions/field ticked up slightly in this specific build
+(121450 -> 122134, noise-level), but icache miss-rate improved measurably
+(7.34% -> 6.86%, better than this whole pass's original 6.92% baseline) --
+removing the jal to a library routine living far from the hot renderer
+code reduces icache pollution from that jump, independent of the
+straight-line instruction count.
