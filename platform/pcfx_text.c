@@ -193,13 +193,20 @@ void pcfx_text_hud_place(void)
  * etc.) it does nothing and pcfx_text_stage() blanks the HUD rows, so the bar
  * auto-hides off gameplay. */
 static const unsigned char *s_hud_pending;
+static const unsigned char *s_hud_cg_pending;   /* strip whose tile CG still owes a VRAM upload */
 void pcfx_hud_submit(const unsigned char *strip256x32) { s_hud_pending = strip256x32; }
 
 void pcfx_hud_frame(void)
 {
     if (!s_hud_pending)
         return;
-    pcfx_text_hud_update(s_hud_pending);   /* re-uploads only changed tiles */
+    /* Place the HUD tiles into the BAT shadow now (so pcfx_text_stage snapshots
+     * them this frame), but DEFER the tile-CG VRAM upload to pcfx_text_flush,
+     * which runs in vblank. hud_update writes VDC VRAM directly; doing it here
+     * (mid-frame, from WV_PresentFrame) raced the VDC's tile fetch and corrupted
+     * any tile whose art changed that frame -- the static ammo icon survived but
+     * the ammo digits, rewritten on every count change, tore. */
+    s_hud_cg_pending = s_hud_pending;
     pcfx_text_hud_place();
     s_hud_pending = 0;                       /* consume; re-submitted each gameplay frame */
 }
@@ -301,6 +308,15 @@ void pcfx_text_stage(void)
  * combine. Runs in vblank so the VDCs read a complete map for the frame. */
 void pcfx_text_flush(void)
 {
+    /* Deferred in-game HUD tile-CG upload (see pcfx_hud_frame): runs here, in
+     * vblank, so rewriting the ammo-digit tiles never races scanout. Must be
+     * before the BAT early-out below -- a digit changing without any BAT change
+     * still needs its CG re-uploaded. */
+    if (s_hud_cg_pending) {
+        pcfx_text_hud_update(s_hud_cg_pending);   /* re-uploads only changed tiles */
+        s_hud_cg_pending = 0;
+    }
+
     if (s_snap_first >= BAT_CELLS)
         return;
 
