@@ -69,6 +69,13 @@ void WV_SetPaletteFade(int fade);
  * damage-flash type transitions. */
 void WV_FadeTo(int target_fade, int steps);
 
+/* Program the RAINBOW floor/ceiling layer's two colors (palette indices into
+ * the normal 0..255 game palette, same values the old flat-fill used). Cheap
+ * (two VCE palette writes); no-ops if ceil_idx hasn't changed since the last
+ * call, so calling it once per rendered frame from the 3D renderer is fine.
+ * See platform/wolf_video.c's RAINBOW floor/ceiling block. */
+void WV_RainbowSetCeiling(int ceil_idx, int floor_idx);
+
 /* -------------------------------------------------------------- input ------
  * WV_PollPad() returns the CURRENTLY HELD button mask (no edge detection --
  * that's the engine's job, same as scanning any other native input device).

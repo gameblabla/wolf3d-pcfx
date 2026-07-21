@@ -28,10 +28,9 @@
 
 byte     *vbuf;
 
-/* Per-frame ceiling/floor fill colors read by ScalePost()'s column-spanning
- * KRAM write -- set once per frame by CeilFloorPrepareFrame() instead of
- * being re-derived per row like VGAClearScreen used to. */
-static byte s_ceil_color;
+/* Floor color is a fixed palette index; ceiling varies per level (vgaCeiling[]
+ * below). Both are now painted by the RAINBOW hardware layer, not KRAM
+ * writes -- see CeilFloorPrepareFrame() and WV_RainbowSetCeiling(). */
 static const byte s_floor_color = 0x19;
 
 visobj_t vislist[MAXVISABLE];
@@ -314,23 +313,26 @@ int16_t CalcHeight (void)
  * same order as the original (yendoffs counting down).
  */
 /* PC-FX: this column's ceiling/floor rows (whatever the wall post doesn't
- * itself cover) used to come from a prior full-screen VGAClearScreen() pass:
- * every row of every column got painted, and then the wall texels below
- * overwrote the middle of it. On real hardware every KRAM pixel is an
- * expensive KING register OUT (no CPU framebuffer -- see pcfx_kram.h), so
- * that pre-pass was paying for two writes to every wall-covered pixel
- * (profiler measured this at ~29% of the whole frame budget, worst in tight
- * corridors where a post covers nearly the full column).
+ * itself cover) used to come from a prior full-screen VGAClearScreen() pass,
+ * then from this function's own single-seek fill of the actual floor/ceiling
+ * COLORS (see git history) -- either way a KING KRAM register OUT per pixel
+ * (no CPU framebuffer -- see pcfx_kram.h), unavoidable every frame since the
+ * wall span (and so which rows even ARE floor/ceiling) changes every frame a
+ * column's ray distance changes. What IS avoidable is computing/loading which
+ * color: floor/ceiling are now a RAINBOW hardware layer composited behind
+ * KING BG0 (see WV_RainbowSetCeiling()/rainbow_rearm() in platform/
+ * wolf_video.c) that's shown wherever a KRAM pixel is left at palette index
+ * 0. So this seek fills those rows with the compile-time constant 0 instead
+ * of a level-dependent color (no memory load, no dependency on which level's
+ * ceiling color is active) -- same single KRAM seek, same pixel count as
+ * before, just a cheaper source value.
  *
- * Fixed by folding the ceiling/floor fill into ScalePost's own single KRAM
- * seek instead of giving them a separate pass: the seek below now walks the
- * WHOLE column top row (viewheight-1, near the bottom of a downward-address
- * column) to row 0 -- floor color while row>botrow, wall texels through
- * [toprow,botrow], ceiling color while row<toprow -- so every pixel is
- * written exactly once, and a fully wall-covered column (common in
- * corridors) naturally costs zero extra floor/ceiling writes since those
- * loops just run 0 iterations. No extra seek versus the original code: it's
- * still the one FB_at this function always did. */
+ * (KingClear() -- see below -- is NOT called from here / per-frame: this
+ * loop already writes every row of every column exactly once each frame, so
+ * a full-view clear on top of it would make every wall-covered pixel cost
+ * TWO KRAM writes again, exactly the double-write 1173732 fixed. KingClear()
+ * is only needed once, to reset a fresh/previously-static buffer before this
+ * loop starts touching it every frame -- see SetupGameLevel().) */
 void ScalePost (void)
 {
     int ywcount, yw, yd;
@@ -398,17 +400,18 @@ void ScalePost (void)
     }
 #else
     /* Single seek spanning the WHOLE column, bottom (viewheight-1) to top
-     * (row 0): floor color while above the wall's bottom edge, wall texels
-     * through [toprow,botrow], ceiling color once past its top edge. See
-     * this function's block comment -- this is what replaces the old
-     * VGAClearScreen pre-fill + wall-overwrite double write. */
+     * (row 0): transparent (index 0, RAINBOW shows the real floor color)
+     * while above the wall's bottom edge, wall texels through
+     * [toprow,botrow], transparent again once past its top edge (RAINBOW's
+     * ceiling color). Same shape as the old flat-color fill this replaces --
+     * see this function's block comment. */
     row = viewheight - 1;
     addr = g_pcfx_fb_base + FB_YOFFSET(row) + postx;
     FB_at(addr, -(int)KFB_ROW_WORDS);
 
     while (row > botrow)
     {
-        FB_puti(s_floor_color);
+        write_kram(0);
         row--;
     }
 
@@ -434,18 +437,9 @@ void ScalePost (void)
         }
     }
 
-    /* Reached either by falling out of the wall loop normally (row is now
-     * toprow-1) or by its early "texture exhausted" break (row can still be
-     * anywhere down to toprow -- rows it didn't get to draw need the exact
-     * per-row viewheight/2 split, same as VGAClearScreen used to give them,
-     * not a blanket ceiling color). Since toprow<=viewheight/2 always
-     * (ywcount is never negative), every row left here is <viewheight/2
-     * whenever the wall loop ran to completion, so this is a plain ceiling
-     * fill in the common case and only degrades to the mixed test in the
-     * rare mid-column break. */
     while (row >= 0)
     {
-        FB_puti(row < viewheight / 2 ? s_ceil_color : s_floor_color);
+        write_kram(0);
         row--;
     }
 #endif
@@ -702,10 +696,44 @@ byte vgaCeiling[]=
 /* PC-FX: replaces the VGAClearScreen() full-screen pre-fill in the main
  * render path (see ThreeDRefresh) -- just picks this frame's ceiling color;
  * WallRefresh's per-column ScalePost() calls do the actual KRAM writes, only
- * for rows each wall post doesn't itself cover. */
+ * for rows each wall post doesn't itself cover. Floor/ceiling themselves are
+ * now the RAINBOW hardware layer (see platform/wolf_video.c); this just tells
+ * it this level's ceiling color (a cheap two-palette-entry write, and a
+ * no-op unless the color actually changed -- see WV_RainbowSetCeiling). */
 void CeilFloorPrepareFrame (void)
 {
-    s_ceil_color = vgaCeiling[gamestate.episode*10+gamestate.mapon];
+    WV_RainbowSetCeiling(vgaCeiling[gamestate.episode*10+gamestate.mapon], s_floor_color);
+}
+
+/* PC-FX: fast clear of the 3D view to palette index 0 (transparent -- the
+ * RAINBOW floor/ceiling layer shows through, see WV_RainbowSetCeiling() and
+ * platform/wolf_video.c). One KRAM seek, then a tight manually-unrolled run
+ * of write_kram(0) -- no per-pixel branch, no per-pixel address recompute,
+ * nothing but the seek's own two instructions (king_kram_set_cursor,
+ * always_inline) followed by a straight run of `out.h` -- stays in
+ * registers/icache instead of looping FB_puti's index-pack shift/or per
+ * word. WV_VIEW_HEIGHT*KFB_ROW_WORDS (208*256 = 53248) is exactly divisible
+ * by the unroll factor.
+ *
+ * NOT called per-frame: ScalePost's own seek (see above) already writes
+ * every row of every column exactly once each frame -- a full-view clear on
+ * top of that would make every wall-covered pixel cost two KRAM writes
+ * again, exactly what 1173732 removed. Call this once, whenever a KRAM
+ * buffer is about to start being driven by ScalePost's every-row-every-
+ * column writes but might still hold something else (a previous static
+ * screen, level-transition garbage, or -- with three rotating buffers, see
+ * pcfx_kram.h -- simply never having been the gameplay target before): see
+ * SetupGameLevel() in wl_game.c. */
+void KingClear (void)
+{
+    unsigned n = (WV_VIEW_HEIGHT * KFB_ROW_WORDS) / 8u;
+
+    FB_at(g_pcfx_fb_base, 1);
+    while (n--)
+    {
+        write_kram(0); write_kram(0); write_kram(0); write_kram(0);
+        write_kram(0); write_kram(0); write_kram(0); write_kram(0);
+    }
 }
 
 void VGAClearScreen (void)

@@ -652,6 +652,11 @@ void SetupGameLevel (void)
 
     CA_CacheMap (mapnum);
 
+    /* One-time defensive reset of the 3D view's KRAM buffer to transparent
+     * (see KingClear()'s comment in wl_draw.c) before ScalePost starts
+     * driving it every frame -- NOT a per-frame call. */
+    KingClear ();
+
     mapwidth = mapheaderseg[mapnum]->width;
     mapheight = mapheaderseg[mapnum]->height;
 

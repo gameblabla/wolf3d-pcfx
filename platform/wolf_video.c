@@ -19,6 +19,8 @@
 #include <pcfx/king.h>
 #include <pcfx/tetsu.h>
 #include <pcfx/contrlr.h>
+#include <eris/cd.h>
+#include <eris/cdda.h>
 
 #include "pcfx.h"
 #include "pcfx_kram.h"
@@ -26,6 +28,17 @@
 #include "pcfx_weapon.h"
 #include "pcfx_text.h"
 #include "wolf_video.h"
+#include "wolf_rainbow_floor.h"
+
+/* Placeholder LBA before the first CD-link pass (see platform/pcfx_mappack.c's
+ * comment for why: `cd`'s two-pass build recompiles with -DHAVE_GENERATED_LBAS
+ * once the real value exists). */
+#ifdef HAVE_GENERATED_LBAS
+#include "lbas.h"
+#endif
+#ifndef BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN
+#define BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN  1600u
+#endif
 
 /* TODO(asset-pipeline): src/generated/wolf_palette.h doesn't exist yet --
  * see wolf_video.h for the assumed contract (WOLF_PALETTE_COUNT,
@@ -58,6 +71,36 @@ static int s_static_active  = 0; /* currently pinned to one buffer (see above)  
 /* Nonzero while a flip is outstanding (pcfx_present.h contract). */
 int g_pcfx_present_pend;
 
+/* BG0 affine setup (priority/rotate-enable + the A/B/C/D/center coefficients,
+ * regs 0x38-0x3d). On real PC-FX hardware the KING affine unit does NOT keep
+ * this state reliably across frames the way pcfxemu does: the reference
+ * maka_apple_pcfx_project's tank3d renderer confirmed (2026-07-21, real
+ * PC-FXGA silicon, see hardware_bringup/PCFXEMU_ACCURACY_FIXES.md and
+ * memory/pcfx-hardware-vs-emulator-divergences.md) that BG0's affine
+ * coefficients must be valid EVERY time the plane is presented, and dumping
+ * the commercial title Miraculum showed it rewriting priority reg 0x12
+ * (0x1004 affine-enable <-> 0x0000) every vblank rather than once at boot.
+ * So this must run once per displayed frame, not just at init -- called from
+ * king_set_display_page() below, which executes on every flip. A one-shot
+ * init-only write is what looked correct under pcfxemu but left BG0 zoomed/
+ * scrambled on hardware. */
+static void king_bg0_affine_apply(void)
+{
+    king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
+                          KING_BGPRIO_HIDE, 1);
+
+    /* A=2.0 (0x0200) steps 2 source texels per display dot -> horizontal 2:1
+     * downscale sampling only even source columns; D=1.0 (0x0100) keeps
+     * scanlines 1:1; B/C shear and the center offsets are zero (pure
+     * axis-aligned scale, no rotation). */
+    king_reg16(0x38, 0x0200);   /* A */
+    king_reg16(0x39, 0x0000);   /* B */
+    king_reg16(0x3a, 0x0000);   /* C */
+    king_reg16(0x3b, 0x0100);   /* D */
+    king_reg16(0x3c, 0x0000);   /* center X */
+    king_reg16(0x3d, 0x0000);   /* center Y */
+}
+
 /* Point BG0 (and its sub layer) at the pixel data for framebuffer `page` (0..2).
  * CG base is in 1024-word units: 0/32/64. Buffer 2's base (word 0x10000) keeps
  * CG bit 17 clear, so the one programmed microprogram bank serves all three
@@ -67,6 +110,8 @@ static void king_set_display_page(int page)
     uint32_t cg = (uint32_t)page * (KFB_PAGE_WORDS / KRAM_CG_UNIT);
     king_set_bat_cg_addr(KING_BG0, 0, cg);
     king_set_bat_cg_addr(KING_BG0SUB, 0, cg);
+    /* Reassert every flip -- see king_bg0_affine_apply()'s comment above. */
+    king_bg0_affine_apply();
     s_display_buf = page;
 }
 
@@ -74,6 +119,116 @@ static void king_set_display_page(int page)
 uint32_t pcfx_fb_display_base(void)
 {
     return pcfx_fb_page_base(s_display_buf);
+}
+
+/* ---------------------------------------------------- RAINBOW floor/ceiling
+ * The 3D renderer used to paint floor/ceiling as flat KRAM color writes every
+ * column -- every KRAM pixel is a KING register OUT (no CPU framebuffer, see
+ * pcfx_kram.h), the V810 profiler's single biggest render-loop cost. Instead,
+ * the HuC6271 RAINBOW decoder holds a tiny static palettized-RLE image
+ * (src/generated/wolf_rainbow_floor.bin, see tools/gen_rainbow_floor.py) and
+ * is composited BEHIND KING BG0: wherever the wall renderer leaves a KRAM
+ * pixel at palette index 0 (see KingClear() in src/wl_draw.c), the RAINBOW
+ * layer shows through, at effectively zero per-frame CPU cost -- only KING
+ * register pokes, not per-pixel writes.
+ *
+ * The HuC6271 only decodes KRAM data delivered by the KING SCSI/CD-DMA
+ * engine -- the CPU KRAM write port (write_kram) does NOT feed it (confirmed
+ * the hard way porting doom-pcfx's RAINBOW sky, see its platform/
+ * i_system_pcfx.c rainbow_load_cd() comment). So the stream lives on the CD
+ * and is DMA'd into KRAM page 1 once at boot; RAINBOW then re-decodes those
+ * same resident bytes every field (rainbow_rearm(), a handful of register
+ * writes) rather than being re-fed. Only the two palette entries it uses
+ * (RAINBOW's own VCE palette bank, offset 256 so it never collides with
+ * BG0/VDC's 0..255 palette) are rewritten when the level's ceiling color
+ * changes -- see WV_RainbowSetCeiling(). */
+
+/* KRAM page-assignment bitmask, KING register 0x0F -- raw out.w, not the
+ * king_set_kram_pages() wrapper (doom-pcfx found that wrapper doesn't route
+ * RAINBOW to the right page on real hardware; see its i_system_pcfx.c). */
+#define KPS_SCSI1    0x0001u
+#define KPS_RAINBOW1 0x1000u
+
+/* RAINBOW's own VCE palette window: tetsu_set_rainbow_palette(n) points its
+ * 128-entry (7-bit index) window at palette_table_cache[n*2 .. n*2+255]; the
+ * rest of the game only ever programs entries 0..255 via tetsu_set_palette,
+ * so offset 256 is a private range nothing else touches. */
+#define RB_PALETTE_OFFSET 256u
+#define RB_PAL(i) (uint16_t)(RB_PALETTE_OFFSET + (i))
+
+static int s_rainbow_ceil_color = -1;   /* last-programmed ceiling color, -1 = none yet */
+
+/* HuC6271 RAINBOW decoder control ports 0x200..0x214 (direct out.b/out.h,
+ * NOT the KING register file) -- verbatim from doom-pcfx's rainbow_setup():
+ * control=3 is decoder-enable (bit0) + endless horizontal scroll (bit1); we
+ * don't scroll (hscroll stays 0) but endless mode is harmless static. */
+static void rainbow_hw_setup(void)
+{
+    uint16_t zero = 0, control = 3;
+    __asm__ volatile (
+        "out.b %[z],0x200[r0]\n"
+        "out.b %[z],0x202[r0]\n"
+        "movea -128,r0,r10\n"
+        "out.h r10,0x208[r0]\n"
+        "out.h %[z],0x20c[r0]\n"
+        "out.h %[z],0x210[r0]\n"
+        "out.h %[z],0x214[r0]\n"
+        "out.h %[c],0x204[r0]\n"
+        : : [z] "r" (zero), [c] "r" (control) : "r10", "memory");
+}
+
+static inline void king_set_page_setting_raw(uint32_t ps)
+{
+    king_reg32(0x0F, ps);
+}
+
+/* DMA the static floor/ceiling RLE stream from the CD into KRAM page 1, once
+ * at boot -- mirrors doom-pcfx's rainbow_load_cd(). */
+static void rainbow_load_floor_cd(void)
+{
+    unsigned bytes = (WOLF_RAINBOW_FLOOR_BYTES + 2047u) & ~2047u;  /* whole CD sectors */
+    king_set_page_setting_raw(KPS_SCSI1 | KPS_RAINBOW1);   /* SCSI DMA -> page 1 */
+    eris_cd_read_kram(BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN,
+                       WOLF_RAINBOW_FLOOR_KRAM_WORD, bytes);
+    eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine */
+    king_set_page_setting_raw(KPS_RAINBOW1);   /* framebuffer back to page 0, rainbow stays page 1 */
+}
+
+/* Arm the RAINBOW decode for one field (KING regs 0x40..0x44). Must be
+ * called every field or the transfer state can drift (mirrors doom-pcfx's
+ * rainbow_rearm() / "start_rainbow_frame"); cheap -- six register writes,
+ * not per-pixel. */
+static void rainbow_rearm(void)
+{
+    king_reg16(0x40, 0x0000);
+    king_reg32(0x41, (uint32_t)WOLF_RAINBOW_FLOOR_KRAM_WORD);
+    king_reg16(0x42, (uint16_t)WOLF_RAINBOW_FLOOR_TRANSFER_START);
+    king_reg16(0x43, (uint16_t)WOLF_RAINBOW_FLOOR_BLOCK_COUNT);
+    king_reg16(0x44, 0x0000);
+    king_reg16(0x40, 0x0001);
+}
+
+/* Program RAINBOW's ceiling/floor colors for the current level. Cheap (two
+ * VCE palette writes) -- call whenever the ceiling color changes, not
+ * per-frame. `ceil_idx`/`floor_idx` are indices into the normal 0..255 game
+ * palette (wolf_palette_yuv[]), same as the old flat-fill colors. */
+void WV_RainbowSetCeiling(int ceil_idx, int floor_idx)
+{
+    if (ceil_idx == s_rainbow_ceil_color)
+        return;
+    s_rainbow_ceil_color = ceil_idx;
+    tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_CEIL_INDEX), wolf_palette_yuv[ceil_idx]);
+    tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_FLOOR_INDEX), wolf_palette_yuv[floor_idx]);
+}
+
+static void rainbow_init(void)
+{
+    king_set_page_setting_raw(KPS_RAINBOW1);   /* route RAINBOW to KRAM page 1 up front */
+    rainbow_hw_setup();
+    rainbow_load_floor_cd();
+    tetsu_set_rainbow_palette((uint16_t)RB_PALETTE_OFFSET);
+    tetsu_set_palette(RB_PAL(0), 0x0088);   /* index 0 = RAINBOW's own transparent key; neutral */
+    rainbow_rearm();   /* arm the first field; pcfx_present_poll() re-arms every field after */
 }
 
 /* ------------------------------------------------- deferred presentation --
@@ -106,6 +261,7 @@ void pcfx_present_poll(void)
     g_pcfx_present_pend = 0;
 
     present_spin_to(240u);   /* past the VDCs' common SATB-latch boundary */
+    rainbow_rearm();         /* re-arm RAINBOW's floor/ceiling decode for the next field */
 
     pcfx_weapon_present();
     pcfx_text_flush();
@@ -190,11 +346,6 @@ static void king_video_init(void)
     king_init();
     tetsu_init();
 
-    /* BG0 farthest-back and shown; BG1..3 hidden. Last arg (bgrot=1) sets the
-     * KING affine/rotation master-enable bit (priority reg bit 0x1000) so the
-     * BG0 affine matrix below actually transforms the plane. */
-    king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
-                          KING_BGPRIO_HIDE, 1);
     king_set_bg_mode(KING_BGMODE_256_PAL, 0, 0, 0); /* 8bpp BG0 */
     /* BG0 source is 512px wide x 256 tall; the affine matrix scales it 2:1
      * horizontally to the 256px display (maka_apple technique). */
@@ -203,32 +354,35 @@ static void king_video_init(void)
     king_set_scroll(KING_BG0, 0, 0);
     king_set_scroll(KING_BG0SUB, 0, 0);
 
-    /* No RAINBOW/ADPCM in this port; everything stays on KRAM page 0. */
+    /* Page routing: framebuffer on page 0. RAINBOW is routed to page 1 by
+     * rainbow_init() (called from WV_Init(), after this) -- no ADPCM. */
     king_set_kram_pages(0, 0, 0, 0);
 
-    /* Microprogram: BG0 CG fetch (4 words, 8bpp linear) with the ROTATE opcode
-     * so KING routes BG0 through the affine unit rather than plain scrolled
-     * fetch. */
+    /* Microprogram: the KING "Plane rotation microprogram" per the hardware
+     * spec (king.txt) is EIGHT 0x0020 ("process rotation", offset 0) opcodes
+     * filling bank A (slots 0-7) -- NOT `ROTATE | BG0_CG_offset` (which was
+     * this file's previous program: 0x20,0x21,0x22,0x23). That OR'd form only
+     * "worked" under pcfxemu, which keys affine purely off the priority-reg
+     * rotate bit and ignores the microprogram opcodes; real silicon's KING
+     * fetch engine is microcoded and needs the exact rotation program, or BG0
+     * comes out zoomed/scrambled (confirmed on real PC-FXGA hardware by the
+     * maka_apple_pcfx_project tank3d renderer -- see
+     * hardware_bringup/PCFXEMU_ACCURACY_FIXES.md item 2 in that project).
+     * Bank B (slots 8-15) is left NOP: king_set_display_page() keeps every
+     * buffer's CG base below word 0x20000 (bit 17 clear), so only bank A is
+     * ever selected. */
     static uint16_t microprog[16];
-    for (int i = 0; i < 16; i++) microprog[i] = 0;
-    microprog[0] = KING_CODE_ROTATE | KING_CODE_BG0_CG_0;
-    microprog[1] = KING_CODE_ROTATE | KING_CODE_BG0_CG_1;
-    microprog[2] = KING_CODE_ROTATE | KING_CODE_BG0_CG_2;
-    microprog[3] = KING_CODE_ROTATE | KING_CODE_BG0_CG_3;
+    for (int i = 0; i < 8; i++) microprog[i] = KING_CODE_ROTATE;
+    for (int i = 8; i < 16; i++) microprog[i] = 0;
     king_disable_microprogram();
     king_write_microprogram(microprog, 0, 16);
     king_enable_microprogram();
 
-    /* BG0 affine matrix (signed Q8): A=2.0 (0x0200) steps 2 source texels per
-     * display dot -> horizontal 2:1 downscale sampling only even source columns;
-     * D=1.0 (0x0100) keeps scanlines 1:1; B/C shear and the center offsets are
-     * zero (pure axis-aligned scale, no rotation). Regs 0x38..0x3d. */
-    king_reg16(0x38, 0x0200);   /* A */
-    king_reg16(0x39, 0x0000);   /* B */
-    king_reg16(0x3a, 0x0000);   /* C */
-    king_reg16(0x3b, 0x0100);   /* D */
-    king_reg16(0x3c, 0x0000);   /* center X */
-    king_reg16(0x3d, 0x0000);   /* center Y */
+    /* BG0 priority/rotate-enable + the A/B/C/D/center affine coefficients
+     * (regs 0x38-0x3d). This must also be reasserted every displayed frame,
+     * not just here at init -- see king_bg0_affine_apply()'s comment; init
+     * still calls it so the very first frame (before any flip) is correct. */
+    king_bg0_affine_apply();
 
     /* KING BG palette bank 0. */
     tetsu_set_king_palette(0, 0, 0, 0);
@@ -268,14 +422,18 @@ void WV_Init(void)
     pcfx_text_init();      /* two-VDC 256-colour BG font/HUD tiles (over the scene) */
 
     /* Layer order (high wins): VDC BG font+HUD tiles(7) > VDC weapon sprites(6)
-     * > KING scene BG0(5). No RAINBOW in this port (priority 0 = unused/hidden).
-     * bg_depth = spr_depth = 256 puts picture_mode in both-combine mode: both
-     * VDCs combine into 8bpp BG font/HUD tiles (pcfx_text.c) AND 8bpp weapon
-     * sprites (pcfx_weapon.c). */
-    tetsu_set_priorities(7, 6, 5, 0, 0, 0, 0);
+     * > KING scene BG0(5) > RAINBOW floor/ceiling(4). BG0's palette index 0 is
+     * the color-key: wherever the wall renderer leaves a column's floor/
+     * ceiling rows untouched (see KingClear() in src/wl_draw.c), RAINBOW shows
+     * through instead of costing a KRAM write. bg_depth = spr_depth = 256 puts
+     * picture_mode in both-combine mode: both VDCs combine into 8bpp BG font/
+     * HUD tiles (pcfx_text.c) AND 8bpp weapon sprites (pcfx_weapon.c). */
+    tetsu_set_priorities(7, 6, 5, 0, 0, 0, 4);
     tetsu_set_video_mode(TETSU_LINES_262, 0, TETSU_DOTCLOCK_5MHz,
                               TETSU_COLORS_256, TETSU_COLORS_256,
-                              1, 1, 1, 0, 0, 0, 0);  /* bg7up + spr7up on, rainbow off */
+                              1, 1, 1, 0, 0, 0, 1);  /* bg7up + spr7up + rainbow on */
+
+    rainbow_init();
 
     WV_SetPaletteFade(0);  /* start black; caller fades in explicitly via WV_FadeTo */
 }

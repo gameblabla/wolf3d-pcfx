@@ -13,3 +13,4 @@ country JP
 version 01
 append src/generated/wolf_bootpack.bin
 append src/generated/wolf_mappacks.bin
+append src/generated/wolf_rainbow_floor.bin

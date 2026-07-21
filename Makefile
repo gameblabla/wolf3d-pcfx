@@ -81,6 +81,20 @@ $(OBJDIR)/platform/pcfx_mappack.o: $(PALETTE_H)
 $(OBJDIR)/src/id_ca.o: $(VSWAP_LAYOUT_H)
 $(OBJDIR)/src/id_pm.o: $(VSWAP_LAYOUT_H)
 
+# RAINBOW floor/ceiling asset: a tiny static palettized-RLE stream, CD-DMA'd
+# into KRAM once at boot so the 3D renderer's floor/ceiling stop costing
+# per-column KING KRAM writes (see tools/gen_rainbow_floor.py, platform/
+# wolf_video.c's rainbow_* functions, src/wl_draw.c's KingClear()). Not
+# linked into the program -- like wolf_bootpack.bin/wolf_mappacks.bin, it's a
+# CD `append` asset read by LBA (src/generated/lbas.h).
+RAINBOW_FLOOR_BIN := src/generated/wolf_rainbow_floor.bin
+RAINBOW_FLOOR_H   := src/generated/wolf_rainbow_floor.h
+$(RAINBOW_FLOOR_BIN) $(RAINBOW_FLOOR_H): tools/gen_rainbow_floor.py
+	@mkdir -p src/generated
+	python3 tools/gen_rainbow_floor.py --out-bin $(RAINBOW_FLOOR_BIN) --out-h $(RAINBOW_FLOOR_H)
+
+$(OBJDIR)/platform/wolf_video.o: $(RAINBOW_FLOOR_H)
+
 # VDC weapon sprite tables (from VSWAP sprite chunks) and VDC BG font tiles
 # (from VGAGRAPH font chunks) — same combined-nibble format as doom-pcfx.
 WEP_H := src/generated/pcfx_weapons.h
@@ -119,9 +133,9 @@ out.bin: $(BIN)
 # LBA-dependent object (and the binary/link steps downstream of it) so the
 # final disc image actually reads the map packs from the right sector
 # (mirrors doom-pcfx's Makefile `cd` target, see its two-pass comment).
-cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN)
+cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR_BIN)
 	$(CDLINK) cdlink.txt $(TARGET)
-	rm -f $(OBJDIR)/platform/pcfx_mappack.o out.bin $(BIN)
+	rm -f $(OBJDIR)/platform/pcfx_mappack.o $(OBJDIR)/platform/wolf_video.o out.bin $(BIN)
 	$(MAKE) out.bin
 	$(CDLINK) cdlink.txt $(TARGET)
 	@echo "built $(TARGET).cue / $(TARGET).bin  (program $$(stat -c%s $(BIN)) bytes)"
