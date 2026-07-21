@@ -290,7 +290,9 @@ void StatusDrawPic (unsigned x, unsigned y, unsigned picnum)
 #define HUD_AMMO_H    32      /* top band: ammo icon + count                     */
 #define HUD_ICON_GAP   4      /* space between ammo icon and the count           */
 
-static byte s_hud_strip[HUD_STRIP_W * HUD_STRIP_H];
+/* Word-aligned so mem_zero_words_fast() (platform/wolf_memclear.S) can clear
+ * it with ST.W instead of a byte loop -- see DrawHUD() below. */
+static byte s_hud_strip[HUD_STRIP_W * HUD_STRIP_H] __attribute__((aligned(4)));
 
 static int HUD_FacePic (void)
 {
@@ -340,6 +342,12 @@ static int hud_strip_blit (int chunknum, int dx, int dy)
     return w;
 }
 
+/* platform/wolf_memclear.S: hand-scheduled V810 word-store zero-fill,
+ * replacing gcc/libc's generic (byte-loop) memset for this recurring
+ * per-frame clear -- twice the size of ThreeDRefresh's spotvis clear (see
+ * that call site in wl_draw.c), so worth the same treatment. */
+extern void mem_zero_words_fast (void *dst, int nwords);
+
 void DrawHUD (void)
 {
     int face = HUD_FacePic();
@@ -347,7 +355,7 @@ void DrawHUD (void)
     char str[8];
     int  len, i;
 
-    memset (s_hud_strip, 0, sizeof(s_hud_strip));   /* all transparent */
+    mem_zero_words_fast (s_hud_strip, sizeof(s_hud_strip) / sizeof(int32_t));   /* all transparent */
 
     /* Top band: ammo bullet icon + count, left-aligned above the face. */
     ih = pictable[GUNPIC - STARTPICS].height;

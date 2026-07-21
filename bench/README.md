@@ -181,3 +181,29 @@ the remaining ~2.2x would need either a resolution/overdraw reduction (a
 visible-quality tradeoff, not attempted here) or a much broader sweep
 across the game-logic C code the profile shows is NOT concentrated in any
 one hot spot.
+
+## mem_zero_words_fast, part 2: DrawHUD's s_hud_strip clear (this pass)
+
+Same pattern as spotvis, applied to the other per-frame full-buffer
+memset found by inspection (grepping every memset/memcpy/memmove call
+site for ones reachable from the per-frame render path): `DrawHUD()`
+(src/wl_agent.c), called once per frame from ThreeDRefresh, cleared its
+128x64 = 8192-byte `s_hud_strip` composition buffer with libc memset --
+twice the byte count of the spotvis clear this same pass already fixed.
+Replaced with the same `mem_zero_words_fast` (s_hud_strip is now also
+`__attribute__((aligned(4)))`, confirmed word-aligned via v810-nm).
+
+Verified via --screenshot: all pixel diffs against the pre-this-pass
+baseline are 1-4 px, confined to HUD strip rows (208-239) at
+1400/2000/3000, i.e. the same benign blink-cycle-phase artifact already
+documented -- no diffs in the 3D view (rows 0-207) at any checked field.
+
+Measured: instructions/field dropped further (121900 -> 121450 in the
+same static 3000-field run) -- a real, verified reduction -- but the
+`g_bench_present_count` reading over that same fixed 3000-field window
+stayed at 488 (unchanged from the spotvis-only build). Present count is a
+discrete/quantized signal (whole frames within a fixed field window); a
+change this small doesn't reliably tip an extra frame boundary in any one
+window, so treat this as a verified-correct, verified-cheaper change
+whose fps effect is real but too small to resolve at this measurement
+granularity, not a discrepancy to chase further.
