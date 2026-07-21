@@ -828,6 +828,20 @@ void DrawScaleds (void)
                 farthest = visstep;
             }
         }
+
+        //
+        // If no visible object was found this pass, every remaining vislist
+        // slot already holds the 32000 "drawn" sentinel, so there is nothing
+        // left to draw.  Without this guard the loop re-draws the previous
+        // `farthest` (whose viewheight is now 32000) at scale 4000 -- a single
+        // sprite blown up to fill the whole screen.  This showed up as a
+        // German guard "distorting fullscreen" once enough sprites were on
+        // screen (a stale slot can be counted in numvisable but never receive
+        // a fresh viewheight during vislist population).
+        //
+        if (least == 32000)
+            break;
+
         //
         // draw farthest
         //
