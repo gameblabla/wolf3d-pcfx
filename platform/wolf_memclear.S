@@ -42,7 +42,22 @@ _mem_zero_words_fast:
 	st.w	r0, 20[r6]
 	st.w	r0, 24[r6]
 	st.w	r0, 28[r6]
-	add	32, r6
+	addi	32, r6, r6		/* NOT `add 32, r6`: V810's short ADD reg,imm
+					 * is a 5-bit SIGNED immediate (-16..15) --
+					 * 32 silently encodes as 0 (32 mod 32), so
+					 * r6 never advanced and every "bulk" pass
+					 * re-zeroed the SAME first 32 bytes forever
+					 * (v810-as accepted it with no range error).
+					 * addi's 16-bit immediate actually fits 32.
+					 * Confirmed via v810-objdump on the broken
+					 * build: `add 32, r6` disassembled back as
+					 * `add 0, r6` -- caught because it left the
+					 * DrawHUD ammo-digit tile-CG un-cleared past
+					 * its first tile, so every changed digit got
+					 * blitted on top of every previous one
+					 * instead of onto a blank strip (hud_strip_
+					 * blit only writes non-transparent source
+					 * pixels, never clears -- see wl_agent.c). */
 	add	-8, r7
 	br	.Lmz_bulk
 

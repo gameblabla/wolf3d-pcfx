@@ -300,9 +300,29 @@ void StatusDrawPic (unsigned x, unsigned y, unsigned picnum)
 #define HUD_OVERSCAN   8      /* inset from the strip's left/right edge          */
 #define HUD_ICON_GAP   4      /* space between an icon and its adjoining number  */
 
-/* Word-aligned so mem_zero_words_fast() (platform/wolf_memclear.S) can clear
- * it with ST.W instead of a byte loop -- see DrawHUD() below. */
-static byte s_hud_strip[HUD_STRIP_W * HUD_STRIP_H] __attribute__((aligned(4)));
+/* Double-buffered as a hardening measure, not the fix for the ammo-digit
+ * ghosting bug itself (that was platform/wolf_memclear.S's `add 32, r6`
+ * encoding overflow -- see that file's comment; mem_zero_words_fast was
+ * only ever actually clearing the first 32 bytes of whatever buffer it was
+ * given, letting every digit change blit on top of every previous one).
+ * But the underlying design IS still worth hardening independent of that:
+ * platform/pcfx_text.c's HUD tile-CG upload is DEFERRED (pcfx_hud_submit
+ * here only stores a pointer; the actual VRAM read/write happens later, in
+ * pcfx_text_flush(), which can run as late as the START of the *next* game
+ * frame -- see that file's pcfx_hud_frame()/pcfx_text_flush() comments on
+ * why it's deferred to vblank). A single shared buffer means a sufficiently
+ * fast DrawHUD() could in principle start recompositing frame N+1's content
+ * before frame N's deferred upload has read frame N's content out of it.
+ * Each DrawHUD call that actually recomposites (see the change check below)
+ * now alternates which of the two buffers it writes, so the one just
+ * submitted is never the one still-pending upload -- removing that
+ * possibility outright rather than relying on the present pipeline's timing
+ * guarantees holding for every future speedup. Word-aligned so
+ * mem_zero_words_fast() (platform/wolf_memclear.S) can clear either half
+ * with ST.W instead of a byte loop. */
+static byte s_hud_strip[2][HUD_STRIP_W * HUD_STRIP_H] __attribute__((aligned(4)));
+static int  s_hud_strip_idx;
+static byte *s_hud_cur = s_hud_strip[0];   /* buffer hud_strip_blit writes into this call */
 
 static int HUD_FacePic (void)
 {
@@ -346,7 +366,7 @@ static int hud_strip_blit (int chunknum, int dx, int dy)
             if (tx < 0 || tx >= HUD_STRIP_W) continue;
             v = src[y * w + x];
             if (v)
-                s_hud_strip[ty * HUD_STRIP_W + tx] = v;
+                s_hud_cur[ty * HUD_STRIP_W + tx] = v;
         }
     }
     return w;
@@ -402,14 +422,20 @@ void DrawHUD (void)
     if (face == s_last_face && gamestate.health == s_last_health &&
         gamestate.ammo == s_last_ammo)
     {
-        pcfx_hud_submit (s_hud_strip);
+        pcfx_hud_submit (s_hud_cur);   /* still-valid, already-submitted-once buffer */
         return;
     }
     s_last_face = face;
     s_last_health = gamestate.health;
     s_last_ammo = gamestate.ammo;
 
-    mem_zero_words_fast (s_hud_strip, sizeof(s_hud_strip) / sizeof(int32_t));   /* all transparent */
+    /* Recomposite into the OTHER buffer -- never the one just handed to
+     * pcfx_hud_submit, which platform/pcfx_text.c may not have finished
+     * reading yet (see the double-buffering comment on s_hud_strip above). */
+    s_hud_strip_idx ^= 1;
+    s_hud_cur = s_hud_strip[s_hud_strip_idx];
+
+    mem_zero_words_fast (s_hud_cur, sizeof(s_hud_strip[0]) / sizeof(int32_t));   /* all transparent */
 
     /* Bottom-left: BJ face, then its health number to the right. */
     {
@@ -447,7 +473,7 @@ void DrawHUD (void)
         blit_digit_string (str, len, x, HUD_STRIP_H / 2);
     }
 
-    pcfx_hud_submit (s_hud_strip);
+    pcfx_hud_submit (s_hud_cur);
 }
 
 void StatusDrawFace(unsigned picnum)
