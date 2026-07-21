@@ -850,25 +850,37 @@ void DrawScaleds (void)
 //
     for (statptr = &statobjlist[0] ; statptr !=laststatobj ; statptr++)
     {
+        short tviewx, tviewheight;
+
         if ((visptr->shapenum = statptr->shapenum) == -1)
             continue;                                               // object has been deleted
 
         if (!spotvis[statptr->tilex][statptr->tiley])
             continue;                                               // not visable
 
+        /* Write through locals, not &visptr->viewx/&visptr->viewheight directly:
+         * those pointers alias vislist[], which the farthest-draw loop below
+         * also reads/writes (visstep->viewheight, farthest->viewheight = 32000)
+         * within the same function -- writing straight into the array through
+         * an aliasing short* let a later read of the same slot pick up a stale
+         * value instead of what TransformTile just computed (statics rendered
+         * as invisible/degenerate while actors, which copy via a local object
+         * field the same way TransformActor does, were unaffected). */
         if (TransformTile (statptr->tilex,statptr->tiley,
-            &visptr->viewx,&visptr->viewheight) && statptr->flags & FL_BONUS)
+            &tviewx,&tviewheight) && statptr->flags & FL_BONUS)
         {
             GetBonus (statptr);
             if(statptr->shapenum == -1)
                 continue;                                           // object has been taken
         }
 
-        if (!visptr->viewheight)
+        if (!tviewheight)
             continue;                                               // to close to the object
 
         if (visptr < &vislist[MAXVISABLE-1])    // don't let it overflow
         {
+            visptr->viewx = tviewx;
+            visptr->viewheight = tviewheight;
             visptr->tilex = statptr->tilex;
             visptr->tiley = statptr->tiley;
             visptr->flags = statptr->flags;
