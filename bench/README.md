@@ -847,3 +847,31 @@ reclaimed; next known candidates: the ScalePost_Column icache aliasing
 (its sets 0x26c-0x360 mod 0x400 collide with HitHorizWall's 0x234-0x368,
 ~250 misses/field concentrated in the hottest loop) and the diffuse
 LD_H/LD_W + flag-stall tail.
+
+## 2026-07-21 investigation: ScalePost_Column icache placement (measured, NOT adopted)
+
+The natural follow-up to the entry above: ScalePost_Column (sets 0x26c-0x360
+of the 1KB direct-mapped icache) aliases HitHorizWall (0x234-0x366), and one
+of HitVertWall/HitHorizWall runs every column right before it -- ~250
+misses/field concentrated in the hottest loop. Four placement attempts via a
+real `.pcfx_hot` section in platform/pcfx_hot.ld (contiguous 5-function hot
+cluster; CalcHeight+ScalePost_Column alone; twice with address-ripple
+control, the last verified zero-ripple via readelf) all failed to produce a
+reproducible win: best static +4 presents with movement WORSE (597 -> 583);
+the cleanest isolation was a net regression (miss-rate 9.945% -> 10.074%,
+movement 597 -> 586).
+
+**Why it can't work by rearrangement alone:** the per-column C cluster
+{ScalePost, HitVertWall, HitHorizWall} spans 846 of 1024 cache sets, so only
+~178 bytes of sets are free -- CalcHeight+ScalePost_Column (376 B) cannot
+fit outside the cluster, and the spill always lands on a same-column-hot
+neighbor (attempt 4's profile grew a new maximal-miss bucket exactly where
+ScalePost_Column's wrapped tail met ScalePost, its own immediate caller).
+Shrinking the cluster itself (HitVertWall/HitHorizWall are ~300 B each of
+gcc 4.9.4 output) would have to come first; until then this is a dead end --
+don't re-derive it.
+
+Toolchain note for whoever tries next: `--gc-sections` silently discards an
+unreferenced `.skip` filler block left in .text (readelf-verified), so
+padding-based address freezing needs an explicit reachability edge (e.g. a
+dead `jr` from a kept section) to survive the link.
