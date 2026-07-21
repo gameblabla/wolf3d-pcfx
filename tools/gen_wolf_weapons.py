@@ -1,45 +1,50 @@
 #!/usr/bin/env python3
-"""gen_wolf_weapons.py -- convert Wolf3D's first-person weapon VSWAP sprites
-(compiled compshape_t chunks) into PC-FX HuC6270 VDC hardware sprites in
-256-COLOUR combined-VDC mode, matching platform/pcfx_weapon.c's exact struct
-contract (src/generated/pcfx_weapons.h, currently a throwaway stub this
-generator replaces).
+"""gen_wolf_weapons.py -- convert the ATARI JAGUAR Wolfenstein 3-D first-person
+weapon artwork (assets/jaguar/weapons.png) into PC-FX HuC6270 VDC hardware
+sprites in 256-COLOUR combined-VDC mode, matching platform/pcfx_weapon.c's exact
+struct contract (src/generated/pcfx_weapons.h).
 
-WEAPON FRAMES (Wolf4SDL wl_draw.c weaponscale[]/DrawPlayerWeapon, wl_def.h
-SPR_* enum): each of the 4 shareware weapons has 5 frames (ready, atk1..atk4),
-enumerated SPR_<WEAPON>READY..ATK4 -- these are VSWAP SPRITE PAGE numbers
-directly (shapenum = weaponscale[gamestate.weapon] + gamestate.weaponframe,
-and PM_GetSpritePage(shapenum) indexes the VSWAP sprite region 0-based). The
-weaponscale[] bases were hand-verified against wl_def.h's enum ordering
-(player attack frames are the LAST block before the enum closes -- see
-WEAPON_BASE below and the assertion in main()).
+WHY JAGUAR ART (not the PC VSWAP compshapes): the Jaguar port re-drew the
+weapons at a much higher fidelity (full 128px, shaded barrels, big muzzle
+flames). This generator replaces the old VSWAP.WL6-sourced weapon sprites with
+that Jaguar art, cut straight from the ripped sprite sheet.
 
-NO RESCALING: unlike doom-pcfx's Doom-patch-sourced weapon generator (which
-prescales 320x200 patches to 256x240 physical px), Wolf3D's compiled sprite
-is already a fixed 64x64 grid (TEXTURESIZE), and per the port's own asset
-convention (wolf_assets.py 1d: "sprite textures stay at their native
-resolution... do NOT scale") that native 64x64 grid is used AS-IS.  It fits
-exactly 4 HuC6270 16x64 cells side by side (4 cols x 1 row) -- no partial
-cells, no scale math, no lx/ty offset needed (hence pcfx_wep_frame_t here has
-no lx/ty/ncols/nrows fields, unlike doom-pcfx's version -- the platform side
-centers the fixed 64px-wide sprite itself via x_left/y_top in
-pcfx_weapon_add()).
+SHEET LAYOUT (assets/jaguar/weapons.png, 769x516 RGBA):
+    6 columns x 4 rows of 127x128 cells on a 1px grid.
+      column pitch 128 (content x = col*128+1 .. col*128+127),
+      row    pitch 129 (content y = row*129+1 .. row*129+128).
+    columns:  0 knife  1 pistol  2 SMG(machinegun)  3 chaingun
+              4 flamethrower  5 rocket  -- 4 and 5 are IGNORED (no Wolf3D
+              shareware weapon uses them).
+    rows are the 4 Jaguar animation poses: 0 ready, 1 raise, 2 fire, 3 recoil.
+Transparency is the two flat backdrop greys (and the cell border grey); it is
+lifted by a FLOOD FILL inward from each cell's border so weapon pixels that
+happen to match a backdrop grey are never punched out.
 
-256-COLOUR SPRITES combine BOTH HuC6270 VDCs (mednafen/king.c mixer contract,
-same as gen_wolf_font.py and doom-pcfx's gen_pcfx_weapons.py):
+FRAME MAPPING (Wolf4SDL DrawPlayerWeapon: weaponframe 0..4 = READY,ATK1..ATK4):
+the engine animates 5 frames but the Jaguar sheet has 4 poses, so frame 4
+(ATK4, the weapon settling back down) reuses pose 3.  frame -> jaguar row =
+min(frame, 3).
+
+256-COLOUR SPRITES combine BOTH HuC6270 VDCs (mednafen/king.c mixer contract):
     combined_index = (VDC0.pixel4bpp << 4) | VDC1.pixel4bpp     (chip0=high, chip1=low)
     the pixel is TRANSPARENT iff VDC1's low nibble is 0
     every OPAQUE colour must land in a palette slot whose LOW NIBBLE is
-    non-zero (slot 0 is the sole transparent slot) -- unsafe source indices
-    are remapped to the nearest safe wolfpal.inc entry.
+    non-zero (slot 0 is the sole transparent slot).
+The weapon sprite reads the SAME shared VCE 0..255 palette as the KING scene
+(pcfx_weapon.c), so each truecolour Jaguar pixel is quantised to the nearest
+Wolf gamepal (wolfpal.inc) entry that satisfies the safe-slot rule -- that way
+palette fades tint the weapon together with the world.
 
-Usage: tools/gen_wolf_weapons.py --wl6dir DIR --out src/generated
+Usage: tools/gen_wolf_weapons.py --sheet assets/jaguar/weapons.png
+                                  --wl6dir DIR [--out src/generated]
                                   [--png assets/weapons] [--wolf4sdl DIR]
 """
 import argparse
 import os
 import struct
 import sys
+from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wolf_formats as wf
@@ -48,74 +53,109 @@ import lz4_block
 CELL_W = 16
 CELL_H = 64
 CELL_WORDS = 256           # per VDC: 4 vblocks * 4 planes * 16 rows
-NATIVE_GRID = 64           # native compshape_t grid (TEXTURESIZE)
-# The native 64x64 weapon is far too small at 1:1 on the 256px display, so it is
-# PRESCALED 2x (nearest-neighbour) to 128x128 before being cut into VDC sprite
-# cells (HuC6270 sprites are fixed-size; there is no hardware zoom). 128x128 =
-# 8 cells wide x 2 cells tall of 16x64 each -> up to 16 cells/frame.
-WEP_SCALE = 2
-SPRITE_GRID = NATIVE_GRID * WEP_SCALE   # 128
+
+# The Jaguar art is already full-size (128px tall), so -- unlike the old
+# 2x-prescaled 64px VSWAP path -- it is cut into VDC sprite cells AS-IS.
+# 128x128 = 8 cells wide x 2 cells tall of 16x64 each -> up to 16 cells/frame.
+SPRITE_GRID = 128
 NCOLS = SPRITE_GRID // CELL_W           # 8 cells wide
 NROWS = SPRITE_GRID // CELL_H           # 2 cells tall
 
-# WEP_* enum, include/wolf_weapons.h.
-WEP_KNIFE, WEP_PISTOL, WEP_MACHINEGUN, WEP_CHAINGUN = range(4)
+# Jaguar sheet geometry.
+SHEET_CELL_W = 127
+SHEET_CELL_H = 128
+SHEET_COL_PITCH = 128
+SHEET_ROW_PITCH = 129
+# Flat backdrop / grid-border greys that mark transparency on the ripped sheet.
+BACKDROP = {(125, 146, 158), (102, 119, 129), (99, 116, 125)}
 
-# wl_def.h "player attack frames" block: 5 consecutive shapenums per weapon,
-# in enum declaration order (SPR_KNIFEREADY..ATK4, SPR_PISTOLREADY..ATK4,
-# SPR_MACHINEGUNREADY..ATK4, SPR_CHAINREADY..ATK4), immediately preceding the
-# enum's closing brace -- i.e. they are the LAST 20 entries of the whole
-# sprite enum, so WEAPON_BASE = num_sprites - 20.
+# WEP_* enum, include/wolf_weapons.h -- paired with its Jaguar sheet column.
+WEP_KNIFE, WEP_PISTOL, WEP_MACHINEGUN, WEP_CHAINGUN = range(4)
 WEAPONS = [
-    (WEP_KNIFE, 'KNIFE'),
-    (WEP_PISTOL, 'PISTOL'),
-    (WEP_MACHINEGUN, 'MACHINEGUN'),
-    (WEP_CHAINGUN, 'CHAIN'),
+    (WEP_KNIFE,      'KNIFE',      0),
+    (WEP_PISTOL,     'PISTOL',     1),
+    (WEP_MACHINEGUN, 'MACHINEGUN', 2),
+    (WEP_CHAINGUN,   'CHAIN',      3),
 ]
-FRAMES_PER_WEAPON = 5
+FRAMES_PER_WEAPON = 5          # engine frames 0..4 (ATK4 reuses pose 3)
+JAG_ROWS = 4
 
 
 def safe_slots():
     return [s for s in range(1, 256) if (s & 0x0F) != 0]
 
 
-def build_palette_remap(pal, used_indices):
+def build_quantizer(pal):
+    """RGB -> nearest safe gamepal index (low nibble != 0, never slot 0),
+    memoised. Same perceptual weighting as the old build_palette_remap."""
     slots = safe_slots()
-    index_map = list(range(256))
-    remapped = 0
-    max_error = 0
-    for source in sorted(used_indices):
-        if source & 0x0F:
-            continue
-        c = pal[source]
+    cache = {}
+
+    def q(rgb):
+        v = cache.get(rgb)
+        if v is not None:
+            return v
+        r, g, b = rgb
         best, bd = slots[0], 1 << 30
         for s in slots:
-            cc = pal[s]
-            dr, dg, db = cc[0] - c[0], cc[1] - c[1], cc[2] - c[2]
+            cr, cg, cb = pal[s]
+            dr, dg, db = cr - r, cg - g, cb - b
             d = 2 * dr * dr + 4 * dg * dg + db * db
             if d < bd:
                 best, bd = s, d
-        index_map[source] = best
-        remapped += 1
-        max_error = max(max_error, bd)
-    return index_map, remapped, max_error
+        cache[rgb] = best
+        return best
+    return q, cache
 
 
-def scale_bmp(bmp, factor):
-    """Nearest-neighbour NxN upscale of an indexed bitmap (rows of ints, with
-    negative = transparent). Scaling the raw compshape indices keeps transparency
-    (values stay <0) so the later remap/emit sees a clean 128x128 sprite."""
-    if factor == 1:
-        return bmp
-    return [[bmp[y // factor][x // factor]
-             for x in range(len(bmp[0]) * factor)]
-            for y in range(len(bmp) * factor)]
+def extract_cell(px, col, row):
+    """Cut one Jaguar weapon cell into a 128x128 indexed bitmap (row-major),
+    -1 = transparent. The 127px-wide source is left-aligned in the 128px cell
+    (rightmost column stays transparent). Transparency is flood-filled inward
+    from the cell border so interior weapon pixels never leak out."""
+    x0 = col * SHEET_COL_PITCH + 1
+    y0 = row * SHEET_ROW_PITCH + 1
+    w, h = SHEET_CELL_W, SHEET_CELL_H
+
+    def is_bg(x, y):
+        r, g, b, a = px[x0 + x, y0 + y]
+        return a < 128 or (r, g, b) in BACKDROP
+
+    # Flood the backdrop from every border pixel.
+    transp = [[False] * w for _ in range(h)]
+    dq = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if is_bg(x, y) and not transp[y][x]:
+                transp[y][x] = True
+                dq.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            if is_bg(x, y) and not transp[y][x]:
+                transp[y][x] = True
+                dq.append((x, y))
+    while dq:
+        x, y = dq.popleft()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < w and 0 <= ny < h and not transp[ny][nx] and is_bg(nx, ny):
+                transp[ny][nx] = True
+                dq.append((nx, ny))
+
+    bmp = [[-1] * SPRITE_GRID for _ in range(SPRITE_GRID)]
+    for y in range(h):
+        for x in range(w):
+            if transp[y][x]:
+                continue
+            r, g, b, a = px[x0 + x, y0 + y]
+            bmp[y][x] = (r, g, b)      # truecolour; quantised in pass 2
+    return bmp
 
 
 def cell_patterns(bmp, cc, cr):
     """One 16x64 cell at cell-column cc, cell-row cr -> VDC0/VDC1 pattern words.
-    Same word layout as doom-pcfx's gen_pcfx_weapons.py: 4 vertical 16x16 blocks,
-    each 4 bitplanes x 16 rows; plane word bit (15-x) is screen column x."""
+    4 vertical 16x16 blocks, each 4 bitplanes x 16 rows; plane word bit (15-x)
+    is screen column x."""
     pat0 = [0] * CELL_WORDS
     pat1 = [0] * CELL_WORDS
     nonempty = False
@@ -127,8 +167,7 @@ def cell_patterns(bmp, cc, cr):
             p0 = [0, 0, 0, 0]
             p1 = [0, 0, 0, 0]
             for x in range(16):
-                xx = x0 + x
-                v = bmp[yy][xx]
+                v = bmp[yy][x0 + x]
                 if v <= 0:
                     continue
                 nonempty = True
@@ -157,46 +196,40 @@ def words_to_lz4(words):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--sheet', default='assets/jaguar/weapons.png')
     ap.add_argument('--wl6dir', required=True)
     ap.add_argument('--out', default='src/generated')
     ap.add_argument('--png', default='assets/weapons')
     ap.add_argument('--wolf4sdl', default=None)
     args = ap.parse_args()
 
+    from PIL import Image
+
     wolf4sdl = args.wolf4sdl or os.path.join(args.wl6dir, 'Wolf4SDL')
     if not os.path.isdir(wolf4sdl):
         wolf4sdl = os.path.join(os.path.dirname(os.path.abspath(args.wl6dir)), 'Wolf4SDL')
     pal = wf.read_gamepal(wolf4sdl)
+    quant, qcache = build_quantizer(pal)
 
-    vs = wf.VSwap(os.path.join(args.wl6dir, 'VSWAP.WL6'))
-    weapon_base = vs.num_sprites - len(WEAPONS) * FRAMES_PER_WEAPON
-    if weapon_base < 0:
-        raise SystemExit('VSWAP has only %d sprites, too few for the weapon block' % vs.num_sprites)
-    print('weapon sprite block: pages %d..%d (of %d total sprites)'
-          % (weapon_base, vs.num_sprites - 1, vs.num_sprites))
+    sheet = Image.open(args.sheet).convert('RGBA')
+    px = sheet.load()
+    print('Jaguar weapon sheet: %s %dx%d' % (args.sheet, sheet.width, sheet.height))
 
-    # Pass 1: decode all 20 frames, collect used palette indices.
-    frames = []   # dict(spr, frame, page, bmp)
-    used = set()
-    for wi, (spr, name) in enumerate(WEAPONS):
+    # Pass 1: cut each weapon's 4 poses out of the sheet (truecolour).
+    poses = {}   # (name, jag_row) -> 128x128 truecolour bitmap
+    for (spr, name, scol) in WEAPONS:
+        for jr in range(JAG_ROWS):
+            poses[(name, jr)] = extract_cell(px, scol, jr)
+        print('  %-10s column %d: 4 poses cut' % (name, scol))
+
+    # Expand to the engine's 5 frames per weapon (frame 4 reuses pose 3).
+    frames = []
+    for (spr, name, scol) in WEAPONS:
         for fi in range(FRAMES_PER_WEAPON):
-            page = weapon_base + wi * FRAMES_PER_WEAPON + fi
-            chunk = vs.sprite_chunk(page)
-            leftpix, rightpix, bmp = wf.decode_compshape(chunk)
-            for row in bmp:
-                for v in row:
-                    if v >= 0:
-                        used.add(v)
-            frames.append(dict(spr=spr, name=name, frame=fi, page=page,
-                                leftpix=leftpix, rightpix=rightpix, bmp=bmp))
-            print('  %-10s frame %d: VSWAP page %d, columns %d..%d'
-                  % (name, fi, page, leftpix, rightpix))
+            jr = min(fi, JAG_ROWS - 1)
+            frames.append(dict(spr=spr, name=name, frame=fi, bmp=poses[(name, jr)]))
 
-    index_map, remapped, max_error = build_palette_remap(pal, used)
-    print('weapon palette: %d used indices (%d unsafe remapped, max weighted error %d)'
-          % (len(used), remapped, max_error))
-
-    # Pass 2: build cells + per-frame LZ4 pattern blocks.
+    # Pass 2: quantise + build cells + per-frame LZ4 pattern blocks.
     cells = []          # (col, row, in-frame word offset)
     frame_recs = []      # (spr, frame, ncells, cell_start, c0_off, c1_off)
     frame_raw = []        # (fp0, fp1) uncompressed words, for the self-check
@@ -204,10 +237,7 @@ def main():
     pat1c = bytearray()
     raw_words = 0
     for f in frames:
-        # Prescale the native 64x64 sprite to 128x128, then remap to VDC-safe
-        # indices; -1 (transparent) stays 0.
-        src = scale_bmp(f['bmp'], WEP_SCALE)
-        bmp = [[0 if v < 0 else index_map[v] for v in row] for row in src]
+        bmp = [[0 if v == -1 else quant(v) for v in row] for row in f['bmp']]
         cell_start = len(cells)
         fp0 = []; fp1 = []
         for cr in range(NROWS):
@@ -228,6 +258,7 @@ def main():
     max_ncells = max((r[2] for r in frame_recs), default=1)
     raw_kb = raw_words * 2 * 2 / 1024
     comp_kb = (len(pat0c) + len(pat1c)) / 1024
+    print('quantised palette: %d unique source colours' % len(qcache))
     print('total: %d frames, %d cells (max %d/frame), %d pattern words/VDC -> LZ4 %.1f KB (raw %.1f KB)'
           % (len(frame_recs), total_cells, max_ncells, raw_words, comp_kb, raw_kb))
 
@@ -286,17 +317,12 @@ def main():
     print('wrote %s and %s' % (hpath, cpath))
 
     # ------------------------------------------------------- self-check ------
-    try:
-        from PIL import Image
-    except ImportError:
-        return
     os.makedirs(args.png, exist_ok=True)
-    max_err = 0
     for fi, (rec, f) in enumerate(zip(frame_recs, frames)):
         spr, frame, nc, cs, c0, c1 = rec
         fp0, fp1 = frame_raw[fi]
         im = Image.new('RGBA', (SPRITE_GRID, SPRITE_GRID), (0, 0, 0, 0))
-        px = im.load()
+        ipx = im.load()
         for ci in range(cs, cs + nc):
             cc, cr, ofs = cells[ci]
             for b in range(4):
@@ -312,12 +338,9 @@ def main():
                             continue
                         idx = (hi << 4) | lo
                         r, g, b2 = pal[idx]
-                        px[cc * CELL_W + x, yy] = (r, g, b2, 255)
+                        ipx[cc * CELL_W + x, yy] = (r, g, b2, 255)
         im.save(os.path.join(args.png, '%s_%d_recon.png' % (f['name'], f['frame'])))
-        so = sum(1 for row in scale_bmp(f['bmp'], WEP_SCALE) for v in row if v >= 0)
-        ro = sum(1 for yy in range(SPRITE_GRID) for xx in range(SPRITE_GRID) if px[xx, yy][3] >= 128)
-        max_err = max(max_err, abs(so - ro))
-    print('self-check: recon PNGs in %s (max opaque-pixel delta vs source: %d)' % (args.png, max_err))
+    print('self-check: recon PNGs in %s' % args.png)
 
 
 if __name__ == '__main__':

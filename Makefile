@@ -68,10 +68,14 @@ MAPPACKS_BIN     := src/generated/wolf_mappacks.bin
 PALETTE_H        := src/generated/wolf_palette.h
 VSWAP_LAYOUT_H   := src/generated/wolf_vswap_layout.h
 
-$(BOOTPACK_BIN) $(MAPPACKS_BIN) $(PALETTE_H) $(VSWAP_LAYOUT_H): tools/wolf_assets.py
+JAG_HUD_PNG      := assets/jaguar/HUD.png
+JAG_WEAPONS_PNG  := assets/jaguar/weapons.png
+
+$(BOOTPACK_BIN) $(MAPPACKS_BIN) $(PALETTE_H) $(VSWAP_LAYOUT_H): tools/wolf_assets.py tools/wolf_jag_hud.py $(JAG_HUD_PNG)
 	@mkdir -p src/generated generated
 	python3 tools/wolf_assets.py --wl6dir $(WL6_DIR) \
-	  --bootpack $(BOOTPACK_BIN) --mappacks $(MAPPACKS_BIN) --palette $(PALETTE_H)
+	  --bootpack $(BOOTPACK_BIN) --mappacks $(MAPPACKS_BIN) --palette $(PALETTE_H) \
+	  --hud-png $(JAG_HUD_PNG)
 
 $(OBJDIR)/platform/pcfx_mappack.o: $(PALETTE_H)
 $(OBJDIR)/src/id_ca.o: $(VSWAP_LAYOUT_H)
@@ -80,9 +84,10 @@ $(OBJDIR)/src/id_pm.o: $(VSWAP_LAYOUT_H)
 # VDC weapon sprite tables (from VSWAP sprite chunks) and VDC BG font tiles
 # (from VGAGRAPH font chunks) — same combined-nibble format as doom-pcfx.
 WEP_H := src/generated/pcfx_weapons.h
-$(WEP_C) $(WEP_H): tools/gen_wolf_weapons.py
+$(WEP_C) $(WEP_H): tools/gen_wolf_weapons.py $(JAG_WEAPONS_PNG)
 	@mkdir -p src/generated
-	python3 tools/gen_wolf_weapons.py --wl6dir $(WL6_DIR) --out src/generated
+	python3 tools/gen_wolf_weapons.py --sheet $(JAG_WEAPONS_PNG) \
+	  --wl6dir $(WL6_DIR) --out src/generated
 
 FONT_H := src/generated/pcfx_font.h
 $(FONT_C) $(FONT_H): tools/gen_wolf_font.py

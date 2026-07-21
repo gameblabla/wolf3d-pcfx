@@ -281,9 +281,9 @@ void StatusDrawPic (unsigned x, unsigned y, unsigned picnum)
  * the readout clear of CRT overscan. */
 #define HUD_SAFE_L    16      /* left inset  (multiple of 8 for VWB_DrawPic)  */
 #define HUD_SAFE_B    16      /* bottom inset                                 */
-#define HUD_FACE_H    32      /* BJ face pic height                           */
-#define HUD_DIGIT_W    8      /* status number pic advance                    */
-#define HUD_DIGIT_H   16      /* status number pic height                     */
+#define HUD_FACE_H    32      /* Jaguar BJ face pic height (wolf_jag_hud.py FACE_H) */
+#define HUD_DIGIT_W   16      /* Jaguar status-number advance (wolf_jag_hud.py DIGIT_W) */
+#define HUD_DIGIT_H   18      /* Jaguar status-number height  (wolf_jag_hud.py DIGIT_H) */
 
 static int HUD_FacePic (void)
 {

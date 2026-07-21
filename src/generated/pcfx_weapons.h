@@ -7,7 +7,7 @@
 #define PCFX_WEP_CELL_W     16
 #define PCFX_WEP_CELL_H     64
 #define PCFX_WEP_CELL_WORDS 256   /* 4 x 16x16 blocks x 4bpp = 256 words per plane */
-#define PCFX_WEP_MAX_CELLS  10
+#define PCFX_WEP_MAX_CELLS  16
 
 typedef struct {
     int spr;          /* WEP_* enum, include/wolf_weapons.h */
@@ -26,8 +26,8 @@ typedef struct {
 #define PCFX_WEP_NUM_FRAMES 20
 
 extern const pcfx_wep_frame_t pcfx_weapon_frames[PCFX_WEP_NUM_FRAMES];
-extern const pcfx_wep_cell_t  pcfx_weapon_cells[85];
-extern const unsigned char    pcfx_weapon_pat0c[6618];
-extern const unsigned char    pcfx_weapon_pat1c[11707];
+extern const pcfx_wep_cell_t  pcfx_weapon_cells[170];
+extern const unsigned char    pcfx_weapon_pat0c[23569];
+extern const unsigned char    pcfx_weapon_pat1c[38912];
 
 #endif

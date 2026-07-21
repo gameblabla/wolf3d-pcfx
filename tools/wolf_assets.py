@@ -53,6 +53,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wolf_formats as wf
 import lz4_block
+import wolf_jag_hud
 
 KIND_MAPPLANE0 = 0
 KIND_MAPPLANE1 = 1
@@ -260,8 +261,17 @@ def scale_image(w, h, pixels, out_w, out_h):
         return bytes(out)
 
 
-def build_bootpack(wl6dir, vg, pt, out_path):
+def build_bootpack(wl6dir, vg, pt, out_path, pal=None, hud_png=None):
     lumps = []
+
+    # Jaguar HUD art (assets/jaguar/HUD.png) overriding the PC face/digit pics
+    # the in-game HUD draws (DrawHUD). Each entry is (stored_w, height,
+    # indexed8 bytes); stored_w is pre-doubled for id_ca's /2 icon decimation.
+    hud_ov = {}
+    if pal is not None and hud_png and os.path.isfile(hud_png):
+        q = wolf_jag_hud.make_gamepal_quantizer(pal)
+        hud_ov = wolf_jag_hud.build_hud_overrides(hud_png, q)
+        print('  Jaguar HUD overrides: %d pics from %s' % (len(hud_ov), hud_png))
 
     # kind 5: title screen, rescaled 320x200 -> 256x240 (aspect-distorting
     # stretch, matching doom-pcfx's TITLEPIC precedent), stored RAW so it can
@@ -276,18 +286,23 @@ def build_bootpack(wl6dir, vg, pt, out_path):
     # Any other pic >320px wide gets scaled to 256 wide (generic safety net;
     # no-op for this WL6 shareware set, nothing else is that wide).
     for chunk in ICON_PICS:
-        r = wf.get_pic(vg, pt, STARTPICS, chunk)
-        if r is None:
-            continue
-        w, h, px = r
-        if w > 320:
-            nw = 256
-            nh = max(1, round(h * 256 / w))
-            px = scale_image(w, h, px, nw, nh)
-            w, h = nw, nh
+        if chunk in hud_ov:
+            # Jaguar art replaces the PC pic for this chunk.
+            w, h, px = hud_ov[chunk]
+        else:
+            r = wf.get_pic(vg, pt, STARTPICS, chunk)
+            if r is None:
+                continue
+            w, h, px = r
+            if w > 320:
+                nw = 256
+                nh = max(1, round(h * 256 / w))
+                px = scale_image(w, h, px, nw, nh)
+                w, h = nw, nh
         payload = struct.pack('<HH', w, h) + bytes(px)
         lumps.append(Lump(KIND_ICONPIC, payload, vswap_page=chunk, lz4=True))
-    print('  boot ICONPIC: %d pics (chunks %d..%d)' % (len(ICON_PICS), ICON_PICS[0], ICON_PICS[-1]))
+    print('  boot ICONPIC: %d pics (chunks %d..%d, %d Jaguar-overridden)'
+          % (len(ICON_PICS), ICON_PICS[0], ICON_PICS[-1], len(hud_ov)))
 
     # kind 6: font glyphs -- BOTH proportional fonts (STARTFONT+0 = small
     # font, STARTFONT+1 = bold menu-item font; wl_menu.c/wl_text.c/wl_inter.c
@@ -405,6 +420,9 @@ def main():
     ap.add_argument('--wolf4sdl', default=None,
                      help='Wolf4SDL reference source dir (for wolfpal.inc); '
                           'defaults to ../Wolf4SDL next to --wl6dir')
+    ap.add_argument('--hud-png', default='assets/jaguar/HUD.png',
+                     help='Atari Jaguar HUD sheet; overrides the PC face/digit '
+                          'pics with Jaguar art when present')
     args = ap.parse_args()
 
     wl6dir = args.wl6dir
@@ -435,7 +453,8 @@ def main():
 
     print('== boot pack ==')
     os.makedirs(os.path.dirname(os.path.abspath(args.bootpack)) or '.', exist_ok=True)
-    boot_data, boot_lumps = build_bootpack(wl6dir, vg, pt, args.bootpack)
+    boot_data, boot_lumps = build_bootpack(wl6dir, vg, pt, args.bootpack,
+                                            pal=pal, hud_png=args.hud_png)
     print('  wrote %s (%d bytes)' % (args.bootpack, len(boot_data)))
 
     print('== map packs ==')

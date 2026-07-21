@@ -16,3 +16,7 @@ src/generated/*.bin
 
 # Session/conversation logs
 *local-command-caveat*.txt
+
+# Python bytecode
+__pycache__/
+*.pyc
