@@ -11,11 +11,15 @@ int	    fontnumber;
 
 //==========================================================================
 
-/* PC-FX: writes straight into KRAM through FB_col/FB_puti -- no CPU
- * framebuffer to point a dest pointer at (see id_vl.c). The glyph test math
- * (source[i*step]) is unchanged from Wolf4SDL; only the pixel-store sink
- * changed. scaleFactor is always 1 on this fixed-geometry target (see
- * id_vl.c), so the original's nested sy/sx upscale loops collapse away. */
+/* PC-FX: writes straight into KRAM -- no CPU framebuffer to point a dest
+ * pointer at (see id_vl.c). The glyph test math (source[i*step]) is
+ * unchanged from Wolf4SDL; only the pixel-store sink changed: under the
+ * PACKED pair-word layout (pcfx_kram.h) a glyph's set pixels are sparse
+ * (background must show through the unset ones), so each set pixel is a
+ * cold FB_plot read-merge-write. Menu/text screens only -- never a
+ * per-frame path, so the per-pixel merge cost is irrelevant here.
+ * scaleFactor is always 1 on this fixed-geometry target (see id_vl.c), so
+ * the original's nested sy/sx upscale loops collapse away. */
 void VWB_DrawPropString(const char* string)
 {
 	fontstruct  *font;
@@ -46,10 +50,7 @@ void VWB_DrawPropString(const char* string)
 			for(i=0; i<height; i++)
 			{
 				if(source[i*step])
-				{
-					FB_col(x, py+i);
-					FB_puti(fontcolor);
-				}
+					FB_plot(x, py+i, fontcolor);
 			}
 
 			source++;
@@ -96,7 +97,7 @@ void VW_MeasurePropString (const char *string, word *width, word *height)
 */
 
 /* PC-FX: pixels are already live in KRAM (every VL_ and VWB_ primitive
- * writes straight through FB_col/FB_put), so "updating the screen" is just
+ * writes straight through the pcfx_kram.h pair-word API), so "updating the screen" is just
  * handing the finished frame to the presenter for the vsync page flip.
  * GetTicks() no longer advances here -- it reads a free-running hardware
  * clock (platform/pcfx_time.c) so game time stays real even when a frame

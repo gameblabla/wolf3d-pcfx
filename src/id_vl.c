@@ -1,8 +1,9 @@
 // ID_VL.C
 //
 // PC-FX port: no SDL, no CPU-RAM backbuffer. Every pixel primitive below
-// writes straight into KING KRAM through platform/pcfx_kram.h's FB_col/
-// FB_span/FB_put/FB_puti cursor API (see that header for the hardware
+// writes straight into KING KRAM through platform/pcfx_kram.h's packed
+// pair-word API (FB_at/FB_put streaming down columns, FB_plot/FB_peek
+// cold per-pixel merges -- see that header for the layout/hardware
 // model). The one exception is the small debug/automap scratch buffer
 // (screenBuffer, see id_vl.h) used only by wl_debug.c's non-hot-path
 // automap/screenshot code.
@@ -363,6 +364,77 @@ void VL_UnlockSurface(void *surface)
     (void)surface;
 }
 
+/* ---- packed-column helpers (see pcfx_kram.h's layout comment) -------------
+ * Under the packed transposed layout the cheap KRAM direction is the
+ * VERTICAL one (a column's rows are consecutive bytes, two to a word), so
+ * every rectangular primitive below iterates per COLUMN and streams pair
+ * words, paying a partner-byte merge only at an odd top edge / odd bottom
+ * edge (via the cold FB_plot-style read-merge-write). These are the
+ * menu/static-screen paths -- never per-frame hot. */
+
+/* Fill rows [y, y+h) of column x with a solid color. */
+static void VL_FillCol (int x, int y, int h, int color)
+{
+    uint32_t base = g_pcfx_fb_base + FB_XOFFSET(x);
+    int y1 = y + h;
+
+    if (h <= 0)
+        return;
+
+    if (y & 1)                     /* odd top edge: single-pixel merge */
+    {
+        FB_plot(x, y, color);
+        if (++y >= y1)
+            return;
+    }
+
+    if (y + 1 < y1)                /* whole pairs: rows y..(y1 rounded down) */
+    {
+        uint16_t cc = FB_PACK(color, color);
+        int n = (y1 - y) >> 1;
+        FB_at(base + ((unsigned)y >> 1), 1);
+        y += n * 2;
+        while (n--)
+            FB_put(cc);
+    }
+
+    if (y < y1)                    /* odd height left a trailing even single */
+        FB_plot(x, y, color);
+}
+
+/* Copy h rows starting at row y of column x from a CPU byte source that
+ * advances `srcstep` bytes per row. */
+static void VL_ColFromMem (int x, int y, int h, const byte *src, int srcstep)
+{
+    uint32_t base = g_pcfx_fb_base + FB_XOFFSET(x);
+    int y1 = y + h;
+
+    if (h <= 0)
+        return;
+
+    if (y & 1)
+    {
+        FB_plot(x, y, src[0]);
+        src += srcstep;
+        if (++y >= y1)
+            return;
+    }
+
+    if (y + 1 < y1)                /* at least one whole pair */
+    {
+        FB_at(base + ((unsigned)y >> 1), 1);
+        do
+        {
+            FB_put(FB_PACK(src[0], src[srcstep]));
+            src += 2 * srcstep;
+            y += 2;
+        } while (y + 1 < y1);
+    }
+
+    if (y < y1)                    /* trailing even single */
+        FB_plot(x, y, src[0]);
+}
+
 /*
 =================
 =
@@ -377,8 +449,7 @@ void VL_Plot (int x, int y, int color)
             && y >= 0 && y < screenHeight
             && "VL_Plot: Pixel out of bounds!");
 
-    FB_col(x, y);
-    FB_puti(color);
+    FB_plot(x, y, color);   /* cold read-merge-write, see pcfx_kram.h */
 }
 
 /*
@@ -391,16 +462,11 @@ void VL_Plot (int x, int y, int color)
 
 byte VL_GetPixel (int x, int y)
 {
-    uint16_t w;
-
     assert_ret(x >= 0 && x < screenWidth
             && y >= 0 && y < screenHeight
             && "VL_GetPixel: Pixel out of bounds!");
 
-    king_kram_set_read (g_pcfx_fb_base + FB_XOFFSET(x) + y, 1);
-    w = read_kram ();
-
-    return (byte)(w & 0xff);
+    return (byte)FB_peek(x, y);   /* parity-aware packed read, see pcfx_kram.h */
 }
 
 
@@ -430,9 +496,12 @@ void VL_Hlin (int x, int y, int width, int color)
     if (width <= 0)
         return;
 
-    FB_span(x, y);
+    /* PACKED layout: a display row crosses a different KRAM word (a
+     * different physical row, even) at every x, and each pixel is half a
+     * word -- so a horizontal line is the worst-case direction: one cold
+     * merge per pixel. Menu/border chrome only; runs at human rate. */
     for (i = 0; i < width; i++)
-        FB_puti(color);
+        FB_plot(x + i, y, color);
 }
 
 
@@ -455,9 +524,7 @@ void VL_Vlin (int x, int y, int height, int color)
 	if (height <= 0)
 		return;
 
-	FB_col(x, y);
-	while (height--)
-		FB_puti(color);
+	VL_FillCol(x, y, height, color);   /* the cheap packed direction */
 }
 
 
@@ -476,7 +543,7 @@ void VL_Bar (int x, int y, int width, int height, int color)
 
 void VL_BarScaledCoord (int scx, int scy, int scwidth, int scheight, int color)
 {
-    int row;
+    int col;
 
     /* PC-FX: several DOS-era border/status-bar layout calculations (e.g.
      * DrawStatusBorder's "(screenWidth-scaleFactor*320)/2") assume this
@@ -512,13 +579,10 @@ void VL_BarScaledCoord (int scx, int scy, int scwidth, int scheight, int color)
 			&& scy >= 0 && scy + scheight <= screenHeight
 			&& "VL_BarScaledCoord: Destination rectangle out of bounds!");
 
-	for (row = 0; row < scheight; row++)
-	{
-	    int col;
-	    FB_span(scx, scy + row);
-	    for (col = 0; col < scwidth; col++)
-	        FB_puti(color);
-	}
+	/* PACKED layout: iterate per column (the contiguous KRAM direction);
+	 * at most two partner-byte merges per column at odd top/bottom edges. */
+	for (col = 0; col < scwidth; col++)
+	    VL_FillCol(scx + col, scy, scheight, color);
 }
 
 /*
@@ -599,7 +663,7 @@ void VL_MemToScreen (byte *source, int width, int height, int x, int y)
 
 void VL_MemToScreenScaledCoord (byte *source, int width, int height, int destx, int desty)
 {
-    int i, j;
+    int i;
     int stride = width;      /* source row stride never changes -- only the visible column range does */
     int startcol = 0;        /* first source column actually drawn (>0 when clipped off the left edge) */
     int drawwidth = width;
@@ -638,12 +702,10 @@ void VL_MemToScreenScaledCoord (byte *source, int width, int height, int destx, 
             && desty >= 0 && desty + height <= screenHeight
             && "VL_MemToScreenScaledCoord: Destination rectangle out of bounds!");
 
-    for (j = 0; j < height; j++)
-    {
-        FB_span(destx, desty + j);
-        for (i = 0; i < drawwidth; i++)
-            FB_puti(source[(j * stride) + startcol + i]);
-    }
+    /* PACKED layout: per destination COLUMN, stream the source's column
+     * (stride bytes apart per row) as pair words -- see VL_ColFromMem. */
+    for (i = 0; i < drawwidth; i++)
+        VL_ColFromMem(destx + i, desty, height, source + startcol + i, stride);
 }
 
 /*
@@ -662,7 +724,7 @@ void VL_MemToScreenScaledCoord (byte *source, int width, int height, int destx, 
 void VL_MemToScreenScaledCoord2 (byte *source, int origwidth, int srcx, int srcy,
                                 int destx, int desty, int width, int height)
 {
-    int i, j;
+    int i;
 
     /* PC-FX: see the same-named guards in VL_MemToScreenScaledCoord just
      * above -- an un-baked chunk's phantom 0-size draw shouldn't trip the
@@ -680,12 +742,10 @@ void VL_MemToScreenScaledCoord2 (byte *source, int origwidth, int srcx, int srcy
             && desty >= 0 && desty + height <= screenHeight
             && "VL_MemToScreenScaledCoord2: Destination rectangle out of bounds!");
 
-    for (j = 0; j < height; j++)
-    {
-        FB_span(destx, desty + j);
-        for (i = 0; i < width; i++)
-            FB_puti(source[((j + srcy) * origwidth) + (i + srcx)]);
-    }
+    /* PACKED layout: per destination column, same as VL_MemToScreenScaledCoord. */
+    for (i = 0; i < width; i++)
+        VL_ColFromMem(destx + i, desty, height,
+                      source + (srcy * origwidth) + srcx + i, origwidth);
 }
 
 /*

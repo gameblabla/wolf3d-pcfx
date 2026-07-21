@@ -711,3 +711,92 @@ has no basis to expect a different verdict.
 **Still no verified path to 20 fps without a resolution/overdraw cut.** The
 OUT_H hardware floor conclusion from every prior pass in this file stands
 unchanged.
+
+## 2026-07-21 pass, final: the sideways renderer proper -- PACKED pair-word KRAM writes (landed, real fps win)
+
+The KRAM-transpose pass above moved the column writes to stride +-1 but
+kept one whole 16-bit KRAM word per pixel ("fat pixel", `idx|idx<<8`, the
+affine B=2.0 skipping every other byte on display) -- so it transposed the
+writes without reducing their NUMBER, and the OUT_H cost it was chasing
+never moved. This pass finishes the design the transpose was always the
+precondition for: BGMODE_256 KRAM holds TWO 8bpp pixels per word, and
+under the transposed layout the two bytes of a word are two vertically-
+adjacent rows of the SAME column -- exactly the pairs the raycaster
+produces back-to-back. Packing them halves the OUT_H count of the wall
+loop, its floor/ceiling zero-fill, and the sprite writer in one move.
+
+**Layout/affine** (full derivation in platform/pcfx_kram.h): pixel (x,y)
+lives in KRAM word `base + x*256 + (y>>1)`; y even = HIGH byte, y odd =
+LOW byte -- byte order read directly from the emulator's BGMODE_256
+rotate-mode sampler (pcfxemu/mednafen/pcfx/king.c ~line 2814:
+`cgptr[(new_x>>1)&3] >> (((new_x&1)^1)<<3)`, even src_x = high byte).
+Affine coefficients (king_bg0_affine_apply, platform/wolf_video.c) become
+A=0, **B=0x0100**, C=0x0100, D=0: src_x = dst_y samples EVERY byte -- the
+old 2.0 factor existed only to skip fat-pixel duplicate bytes. BG0 size
+registers, page layout, CG bases, microprogram: all untouched.
+
+**What changed where:**
+- `platform/wolf_scalepost.S`: rewritten as a packed byte-emitter over the
+  same three phases (bottom zero-fill / texel stepper / top zero-fill),
+  with the texel loop unrolled 2x BY ROW PARITY (odd row stashes the low
+  byte in a register, even row packs and writes) so there's no per-row
+  parity test. One out.h per TWO rows everywhere, exactly viewheight/2
+  words per column. Visible-pixel-exact vs. the old semantics including
+  the texture-exhausted-break quirk (the old version's single invisible
+  padding write at word offset -1 is not reproduced -- see the file
+  header).
+- `src/wl_scale.c` ScaleLine: streams a whole sprite segment as one
+  cursor run of pair words (one seek per SEGMENT, was one per texel
+  sub-run), with at most 2 partner-byte merges per segment at odd edges
+  via the new hot `FB_read_pair_at` -- a READ-cursor-only primitive, so
+  the open write run is undisturbed and a boundary merge costs ~2 IO
+  transfers, not a full RMW reseek.
+- Cold VGA-compat layer (src/id_vl.c, src/id_vh.c): all rectangular
+  primitives now iterate per COLUMN (the contiguous packed direction)
+  streaming pair words (VL_FillCol / VL_ColFromMem); single pixels
+  (VL_Plot, font glyphs, VL_Hlin's per-pixel worst case) use the cold
+  self-contained FB_plot read-merge-write. Per the hot/cold split now
+  documented in pcfx_kram.h, FB_plot is banned from per-frame paths.
+- KingClear is unchanged (whole-page zero fill; zero words are zero
+  pixel-pairs).
+
+**Verification.**
+- BENCH=1 static screenshots at fields 1400/2000/3000 vs. a freshly
+  rebuilt HEAD baseline: 3D view (rows 0-207) **byte-identical at all
+  three**; only diffs are 158-223 px inside the HUD face portrait (rows
+  217-239), the documented benign blink-cycle-phase artifact of a faster
+  build.
+- NORMAL-build title/menu flow (the packed cold paths BENCH never
+  exercises): title screen at fields 1100/1400/2300 and a
+  START-opened-menu run at field 1900, vs. a clean-worktree HEAD build:
+  **byte-identical, 0 diff pixels, all four screens**.
+- Build-hygiene pitfall hit and worth recording: `make cd` after `make
+  BENCH=1 cd` silently reuses the BENCH-compiled objects (CFLAGS aren't
+  in the dependency graph), producing a "normal" image that still boots
+  straight into E1M1. The first menu-flow A/B compared a stale-object
+  BENCH build against a real normal build and looked catastrophically
+  divergent until that was spotted. `rm -rf build` before switching
+  BENCH= values.
+
+**Measured** (same methodology as every entry above; baseline = HEAD
+`5c363d8` re-measured fresh):
+
+| metric | before | after |
+|---|---|---|
+| `g_bench_present_count`, static 0-3000 fields | 529 | **579 (+9.5%)** |
+| movement run 1300-4350 (3050 fields) | 486 = 9.55 fps | **524 = 10.30 fps (+7.9%)** |
+| OUT_H, % of attributed cycles (static 3000-field profile) | 21.7% (8.62 CPI) | **12.0% (7.65 CPI)** |
+| OUT_H count over that run | 39,185,424 | 16,881,597 |
+
+(The OUT_H count more than halves per presented frame: the after-run
+presents ~9.5% MORE frames yet issues 57% fewer OUT_H total.) IN_H rose
+slightly (sprite boundary merges + cold-path reads) -- included in the
+net numbers above.
+
+**Where this leaves the 20 fps goal:** 10.30 fps movement, from 8.53 at
+this whole effort's start (+21% cumulative). The OUT_H floor argument
+from earlier entries is now half its former size (~0.6 fields/frame of
+pure pixel-store cost). The remaining gap is no longer dominated by one
+hardware-fixed cost; the next candidates by profile share are BE (branch
+stalls, 16%), LD_H/LD_W data traffic, and the renderer's C-level column
+setup -- diffuse costs, no single 2x lever visible.

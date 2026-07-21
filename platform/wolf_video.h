@@ -5,14 +5,14 @@
  * palette upload + fade, and FX-Pad polling. NOT ported: the RAINBOW/HuC6271
  * sky layer and all ADPCM/CD-DA sound (this port is silent for now; audio is a
  * separate task). See platform/pcfx_kram.h for the KRAM cursor/draw primitives
- * (FB_col/FB_span/FB_put/FB_puti) the renderer calls directly, and
+ * (FB_at/FB_put pair-word streaming, FB_plot cold merges) the renderer calls directly, and
  * platform/pcfx_text.h / platform/pcfx_weapon.h for the VDC HUD-text and
  * weapon-sprite overlays this module drives from its presenter.
  */
 #ifndef WOLF_VIDEO_H
 #define WOLF_VIDEO_H
 
-#include "pcfx_kram.h"   /* FB_col/FB_span/FB_put/FB_puti, g_pcfx_fb_base, KFB_*,
+#include "pcfx_kram.h"   /* FB_at/FB_put/FB_plot, g_pcfx_fb_base, KFB_*,
                            * WV_VIEW_HEIGHT/WV_HUD_HEIGHT/WV_SCREEN_HEIGHT */
 
 #define WV_SCREEN_WIDTH  256u   /* physical px; 128 KRAM-word columns, see pcfx_kram.h */
@@ -25,7 +25,7 @@
 void WV_Init(void);
 
 /* Call at the top of each rendered frame, before the renderer starts writing
- * into KRAM via FB_col/FB_span. Currently just a cheap deferred-present poll
+ * into KRAM via the pcfx_kram.h cursor API. Currently just a cheap deferred-present poll
  * hook (see platform/pcfx_present.h); the renderer should draw into
  * g_pcfx_fb_base as soon as this returns. */
 void WV_BeginFrame(void);

@@ -2,77 +2,68 @@
  * code (src/wl_draw.c): the per-column zero-fill / wall-texel-stepper / zero-
  * fill sequence, as ONE leaf routine, ONE call, ONE return, per column.
  *
- * Profiler evidence (bench/baseline_profile.txt, BENCH=1 headless run): the
- * texture-stepper loop's two hottest 32-byte PC buckets alone cost ~38% of
- * all attributed cycles -- by far the single biggest cost in the renderer.
- * Two real codegen gaps vs. what gcc 4.9.4 (v810 backend) emitted for the
- * equivalent C (confirmed via `v810-objdump -d`):
+ * 2026-07-21, PACKED-PAIR rewrite (the "sideways renderer" second step --
+ * see platform/pcfx_kram.h's top comment for the layout/affine derivation):
+ * KRAM BGMODE_256 holds TWO 8bpp pixels per 16-bit word, and under the
+ * transposed layout the two bytes of a word are two vertically-adjacent
+ * rows of the SAME column -- exactly the bytes this routine produces
+ * back-to-back. This routine therefore emits ONE out.h per TWO rows
+ * (high byte = even row, low byte = odd row), instead of the previous
+ * one-fat-pixel-word-per-row: the OUT_H count of the single biggest
+ * per-frame cost in the whole program (every row of every column, every
+ * frame -- ~19% of a field, bench/README.md) is halved outright. The
+ * caller pre-seeks the KRAM cursor to PAIR word (row_start>>1) of the
+ * column with auto-increment -1 and the routine walks words downward.
  *
- *   1. gcc re-derives the texel address (postsource+yw) with a mov+add pair
- *      every time a new texel is fetched. Carrying it as a moving pointer
- *      (decremented alongside a "yw+1" counter) removes that pair entirely.
+ * The routine is a straight byte-emitter over three phases -- bottom
+ * zero-fill (rows row_start..botrow+1), wall texels (rows botrow..R),
+ * top zero-fill (rows R-1..0) -- with pairs closed at phase boundaries:
+ *   - row_start (= viewheight-1 = 207) is ODD, so the column's first byte
+ *     opens a fresh word; total bytes are always viewheight (even), so
+ *     exactly viewheight/2 words are written per column, no partial word
+ *     ever left dangling.
+ *   - a phase boundary at an odd row leaves a "pending" low byte (r18);
+ *     the next phase's first byte (even row) completes that word.
+ * The texel stepper is unrolled 2x by row parity (.Lt_odd stashes the low
+ * byte, .Lt_even packs and writes), so there is no per-row parity test --
+ * the parity is the loop structure itself. The zero fills write zero WORDS
+ * (0x0000 = two index-0 pixels), so their OUT_H count is halved too.
  *
- *   2. gcc emits a redundant `cmp 0,rN` after `addi -32,rN,rN` / the yd
- *      accumulate -- but ADD/ADDI already set Z/S/OV/CY from the actual
- *      result, identical to what a follow-up `cmp 0,rN` would produce for a
- *      signed compare against zero. Branching directly off the ADD's own
- *      flags drops that CMP.
+ * Semantics vs. the pre-packed version: visible-pixel-exact. The one
+ * deliberate difference: the old code's texture-exhausted break wrote its
+ * trailing fill from the un-decremented row (n2 = row+1), whose final
+ * write landed at word offset -1 -- i.e. in the adjacent KRAM row's
+ * 208..255 padding tail, sampled by no display pixel (dst_y <= 239 only
+ * reaches pair words 0..119). This version emits exactly rows R-1..0 and
+ * never underruns word 0; the invisible padding write is not reproduced.
  *
- *   3. V810 stalls 2 cycles when a Bcc reads flags written by the *previous*
- *      instruction (see bench/baseline_profile.txt: "flag-readers/field"
- *      section). gcc's cmp-then-immediately-bcc idiom hits this on nearly
- *      every branch in the loop. Scheduling one independent instruction
- *      between every flag-writer and its dependent Bcc dodges it; each
- *      filler here does real (if redundant-this-iteration) work rather than
- *      wasting a slot.
+ * Scheduling notes carried over from the previous version (see git
+ * history for the measured evidence): branch directly off ADD/ADDI's own
+ * flags instead of a redundant CMP where possible, and put one
+ * independent filler instruction between each flag-writer and its
+ * dependent Bcc to dodge the V810's 2-cycle flag-forwarding stall. The
+ * two zero-fill phases share ONE copy of the unrolled 8x fill body
+ * (reached by plain branches, phase-flagged in r20) -- duplicating it
+ * inline measurably regressed icache miss-rate when tried (6.92% ->
+ * 7.35%, see bench/README.md's ScalePost_Column section).
  *
- * ScalePost_Column replaces what used to be THREE separate call/return pairs
- * per column (two kram_fill_zero_fast calls bracketing one
- * ScalePost_TextureRun call -- see git history for those standalone
- * versions) with a single leaf function: one jal/jmp[r31] from the C caller,
- * period. Per the goal driving this pass ("avoid jmp/ret call overhead ...
- * leverage the instruction cache"): JAL/JMP is itself a real, measured cost
- * in the profile (~1.4% of a field EACH, bench/baseline_profile.txt's
- * "opcodes by cycles" table), paid three times per column (up to 256
- * columns/frame) for what is, from the caller's perspective, one logical
- * operation ("paint this column").
- *
- * IMPORTANT: the two zero-fill runs (bottom, then top) share ONE copy of the
- * unrolled 8x fill loop, reached by a plain branch (not a call) both times,
- * with a one-word "phase" flag (r20) distinguishing "just did the bottom
- * fill, still need the texture run + top fill" from "just did the top fill,
- * done" at the loop's single exit point. An earlier version of this routine
- * instead duplicated the fill loop's body inline at both spots to avoid
- * *any* internal control transfer -- that measurably REGRESSED the icache
- * miss rate (confirmed via a static-scene headless profile A/B: miss-rate
- * 6.92% -> 7.35%, instructions/field 121942 -> 122414) by bloating this
- * function's code size, the exact hazard the original (pre-merge)
- * kram_fill_zero_fast comment already warned about for its own call sites.
- * The branch-based shared-loop version below has ONE copy of the fill body
- * (same as before the merge) and reduces external call overhead from 3
- * jal+jmp[r31] pairs to 1, with zero *internal* jal/jmp (a plain `br`/`bne`
- * loops back into the shared fill code, not a call) -- verified via the same
- * static-scene profile to raise neither instruction count nor icache
- * miss-rate versus the pre-merge baseline.
- *
- * Semantics are bit-for-bit identical to the three C/asm pieces this
- * replaces, INCLUDING ScalePost_TextureRun's existing quirk that `row` is
- * not decremented on the "ran out of texture" break -- the trailing
- * zero-fill depends on that exact row value, so any behavioral drift here
- * would shift the picture by a row. Verified via byte-identical --screenshot
- * output before/after (see this pass's commit message for the diff run).
- *
- * C signature:
+ * C signature (unchanged):
  *   int ScalePost_Column(int botrow, int toprow, int ywcount, int yd,
  *                         const unsigned char *texptr, int remaining,
  *                         int row_start);
+ * row_start MUST be odd (it is viewheight-1; viewheight is even).
  * v810-gcc ABI: first 4 int args in r6-r9, remaining args on the stack
- * (0[sp], 4[sp], 8[sp] -- same convention documented/verified in the
- * previous version of this file). Return value (final row, unused by the
- * caller) in r10. Leaf function, no frame, no jal used (so r31/lp is never
- * touched -- the single `jmp [r31]` at the end returns straight to the C
- * caller). r6-r20 are caller-saved on this ABI (see lz4_depack.S), so
- * nothing here needs to be preserved.
+ * (0[sp], 4[sp], 8[sp]). Return value (scratch, unused by the caller) in
+ * r10. Leaf function, no frame, no jal used (so r31/lp is never touched --
+ * the single `jmp [r31]` at the end returns straight to the C caller).
+ * r6-r20 are caller-saved on this ABI (see lz4_depack.S), so nothing here
+ * needs to be preserved.
+ *
+ * Register map:
+ *   r6=botrow r7=toprow r8=ywcount r9=yd r10=row r11=texptr r12=remaining
+ *   r13=ld.b scratch r14=col r15/r16=scratch+fillers r17=fill word count
+ *   r18=pending low byte r20=fill phase flag (0: texture section follows,
+ *   1: return after fill)
  */
 	.text
 	.align 2
@@ -81,23 +72,25 @@
 _ScalePost_Column:
 	/* r6=botrow  r7=toprow  r8=ywcount  r9=yd
 	   stack: 0[sp]=texptr  4[sp]=remaining  8[sp]=row_start */
-	ld.w	8[sp], r10		/* r10 = row (starts at row_start)      */
-	ld.w	0[sp], r11		/* r11 = texptr                         */
-	ld.w	4[sp], r12		/* r12 = remaining                      */
+	ld.w	8[sp], r10		/* r10 = row_start (odd)                 */
+	ld.w	0[sp], r11		/* r11 = texptr                          */
+	ld.w	4[sp], r12		/* r12 = remaining                       */
 
-	mov	r10, r17		/* r17 = row_start                      */
-	sub	r6, r17			/* r17 = row_start - botrow = n1         */
-	mov	r0, r20			/* r20 = phase 0 (bottom fill, still to  */
-					/* do: texture run + top fill)           */
-	br	.Lcol_fill		/* first (bottom) zero-fill: n1 words    */
+	mov	r10, r17
+	sub	r6, r17			/* n1 = row_start - botrow  (bytes)      */
+	shr	1, r17			/* full zero WORDS in the bottom fill    */
+	mov	r0, r20			/* phase 0: texture section after fill   */
+	br	.Lfill			/* bottom fill; if botrow is EVEN, n1 is
+					   odd and the dropped half-word is the
+					   pending zero low byte at row botrow+1
+					   (r18 is loaded with 0 at .Ltex_entry) */
 
-	/* ---- shared zero-fill body: ONE copy, entered twice by branch (not
-	 * call) -- see the icache-regression note above for why this isn't
-	 * duplicated inline at both call sites. Unrolled 8x. ---- */
-.Lcol_fill:
-.Lcol_fill_bulk:
+	/* ---- shared zero-WORD fill: ONE copy, entered three times by branch
+	 * (not call). r17 = word count, unrolled 8x. ---- */
+.Lfill:
+.Lfill_bulk:
 	cmp	8, r17
-	blt	.Lcol_fill_tailcheck
+	blt	.Lfill_tailcheck
 	out.h	r0, 0x604[r0]
 	out.h	r0, 0x604[r0]
 	out.h	r0, 0x604[r0]
@@ -107,72 +100,115 @@ _ScalePost_Column:
 	out.h	r0, 0x604[r0]
 	out.h	r0, 0x604[r0]
 	add	-8, r17
-	br	.Lcol_fill_bulk
+	br	.Lfill_bulk
 
-.Lcol_fill_tailcheck:
+.Lfill_tailcheck:
 	cmp	0, r17
-	ble	.Lcol_fill_done
-.Lcol_fill_tail:
+	ble	.Lfill_done
+.Lfill_tail:
 	out.h	r0, 0x604[r0]
 	add	-1, r17
-	bgt	.Lcol_fill_tail
+	bgt	.Lfill_tail
 
-.Lcol_fill_done:
-	cmp	0, r20			/* phase != 0 -> this was the TOP fill,  */
-	bne	.Lcol_ret		/* the whole column is done: return      */
+.Lfill_done:
+	cmp	0, r20			/* phase != 0 -> that was the TOP fill:  */
+	bne	.Lret			/* whole column done, return             */
 
-	/* phase 0 -> that was the bottom fill; do the texture run, then loop
-	 * back into the shared fill code for the top fill. */
-	mov	1, r20			/* phase = 1 (next fill visit is the last) */
-
-	cmp	0, r12			/* remaining <= 0 ?                       */
-	mov	r6, r10			/* row = botrow (needed either way --     */
-					/* doubles as the CMP->Bcc stall filler)  */
-	ble	.Lcol_texture_skip	/* remaining <= 0: no texture to draw     */
-
-	/* ---- wall-texel stepper (was ScalePost_TextureRun) ---- */
+	/* ---- texture-section entry (phase 0 fill just finished) ---- */
+.Ltex_entry:
+	mov	r6, r10			/* row = botrow                          */
+	mov	r0, r18			/* pending = 0 (meaningful iff botrow is
+					   even: the bottom fill's odd byte)     */
+	cmp	0, r12			/* remaining <= 0: no texture at all     */
+	ble	.Lskip_tex
 	ld.b	0[r11], r13
-	andi	0xff, r13, r14		/* r14 = col                              */
+	andi	0xff, r13, r14		/* r14 = col                             */
+	cmp	r7, r10			/* botrow < toprow: loop never runs      */
+	blt	.Lskip_tex
+	andi	1, r6, r16
+	cmp	0, r16
+	bne	.Lt_odd			/* botrow odd -> open a fresh word       */
+	br	.Lt_even		/* botrow even -> complete pending(=0)   */
 
-	cmp	r7, r10			/* row - toprow                           */
-	mov	r14, r13		/* filler (spare copy of col, harmless)   */
-	blt	.Lcol_texture_done	/* row < toprow: loop body never runs     */
+	/* No texel run: rows botrow..0 are all zero. Dispatch on parity. */
+.Lskip_tex:
+	andi	1, r10, r16
+	cmp	0, r16
+	bne	.Lex_fresh		/* odd row next: plain zero words        */
+	br	.Lex_pending		/* even row next: close pending first    */
 
-.Lcol_tloop:
+	/* ---- wall-texel stepper, unrolled 2x by row parity ---- */
+.Lt_odd:				/* emit ODD row: stash the low byte      */
+	mov	r14, r18		/* pending = col                          */
+	addi	-32, r8, r8		/* ywcount -= TEXTURESIZE/2; sets flags   */
+	mov	r14, r16		/* filler (dodges ADD->Bcc flag stall)    */
+	bgt	.Lt_odd_nrf		/* ywcount > 0: same texel next row       */
+.Lt_odd_rf:
+	add	-1, r11			/* texptr--                               */
+	add	-1, r12			/* remaining--                            */
+	add	r9, r8			/* ywcount += yd; sets flags              */
+	mov	r12, r16		/* filler                                 */
+	ble	.Lt_odd_rf		/* ywcount <= 0: keep stepping (do-while) */
+	cmp	0, r12
+	mov	r11, r16		/* filler                                 */
+	ble	.Lex_odd_exh		/* texture exhausted after the stash      */
+	ld.b	0[r11], r13
+	andi	0xff, r13, r14		/* col = *texptr                          */
+.Lt_odd_nrf:
+	add	-1, r10			/* row-- (now even)                       */
+	cmp	r7, r10
+	mov	r10, r15		/* filler                                 */
+	blt	.Lex_pending		/* row < toprow, pending byte open        */
+
+.Lt_even:				/* emit EVEN row: pack and write the word */
 	mov	r14, r15
 	shl	8, r15
-	or	r14, r15
-	out.h	r15, 0x604[r0]		/* write_kram(col | col<<8)               */
-
+	or	r18, r15		/* word = (col<<8) | pending              */
+	out.h	r15, 0x604[r0]
 	addi	-32, r8, r8		/* ywcount -= TEXTURESIZE/2; sets flags   */
-	mov	r14, r15		/* filler (dodges ADD->Bcc flag stall)    */
-	bgt	.Lcol_tdecrow		/* ywcount > 0: no refetch this row        */
-
-.Lcol_trefetch:
-	add	-1, r11			/* texptr--                                */
-	add	-1, r12			/* remaining--                             */
-	add	r9, r8			/* ywcount += yd; sets flags for below      */
-	mov	r12, r16		/* filler (dodges ADD->Bcc flag stall)     */
-	ble	.Lcol_trefetch		/* ywcount <= 0: keep stepping (do-while)  */
-
+	mov	r14, r16		/* filler                                 */
+	bgt	.Lt_even_nrf
+.Lt_even_rf:
+	add	-1, r11
+	add	-1, r12
+	add	r9, r8
+	mov	r12, r16		/* filler                                 */
+	ble	.Lt_even_rf
 	cmp	0, r12
-	mov	r11, r16		/* filler (dodges CMP->Bcc flag stall)     */
-	ble	.Lcol_texture_done	/* remaining <= 0 (yw<0): break, row as-is */
-
+	mov	r11, r16		/* filler                                 */
+	ble	.Lex_even_exh		/* exhausted with the word complete       */
 	ld.b	0[r11], r13
-	andi	0xff, r13, r14		/* col = *texptr                            */
-
-.Lcol_tdecrow:
-	add	-1, r10			/* row--                                    */
+	andi	0xff, r13, r14
+.Lt_even_nrf:
+	add	-1, r10			/* row-- (now odd)                        */
 	cmp	r7, r10
-	mov	r10, r15		/* filler (dodges CMP->Bcc flag stall)      */
-	bge	.Lcol_tloop
+	mov	r10, r15		/* filler                                 */
+	bge	.Lt_odd
+	br	.Lex_fresh		/* row < toprow, word complete            */
 
-.Lcol_texture_done:
-.Lcol_texture_skip:
-	addi	1, r10, r17		/* n2 = row + 1 (top fill count)            */
-	br	.Lcol_fill		/* second (top) zero-fill, then phase!=0 -> */
-					/* return                                    */
+	/* Texture-exhausted exits: mirror the old "row not decremented on
+	 * break" semantics -- the visible zero fill still covers exactly rows
+	 * (row-1)..0 (see the header comment on the dropped padding write). */
+.Lex_odd_exh:
+	add	-1, r10			/* next-to-emit = the even row below      */
+	br	.Lex_pending
+.Lex_even_exh:
+	add	-1, r10			/* next-to-emit = the odd row below       */
+	br	.Lex_fresh
 
-.Lcol_ret:
+	/* ---- top-fill entries ---- */
+.Lex_pending:				/* r10 = next row, EVEN; r18 = pending    */
+	out.h	r18, 0x604[r0]		/* close the word: (0<<8) | pending       */
+	mov	r10, r17
+	shr	1, r17			/* r10/2 full zero words remain           */
+	mov	1, r20			/* final fill -> return after             */
+	br	.Lfill
+
+.Lex_fresh:				/* r10 = next row, ODD (or -1); no pending*/
+	addi	1, r10, r17
+	shr	1, r17			/* (r10+1)/2 zero words (0 when r10=-1)   */
+	mov	1, r20
+	br	.Lfill
+
+.Lret:
 	jmp	[r31]

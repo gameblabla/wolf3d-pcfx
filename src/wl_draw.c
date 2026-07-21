@@ -272,8 +272,8 @@ extern int ScalePost_Column(int botrow, int toprow, int ywcount, int yd,
 ===================
 */
 
-/* PC-FX: writes straight to KRAM through FB_at/FB_puti instead of a linear
- * vbuf[] pointer (see id_vl.c / pcfx_kram.h -- no CPU framebuffer). The
+/* PC-FX: writes straight to KRAM through FB_at/FB_put pair words instead of
+ * a linear vbuf[] pointer (see id_vl.c / pcfx_kram.h -- no CPU framebuffer). The
  * texture-mapped stretch math (ywcount/yd/yw stepping) is untouched from
  * Wolf4SDL; only the pixel-store sink and the linear-offset bookkeeping
  * (which was just "row*bufferPitch+postx" arithmetic) changed to explicit
@@ -341,31 +341,73 @@ void ScalePost (void)
         botrow--;
     }
 #ifdef USE_SHADING
-    /* Unchanged from the original: VGAClearScreen already painted every row
-     * of every column, so a column with no wall texture left just leaves
-     * that pre-painted ceiling/floor showing. */
+    /* Unchanged stretch math from the original; the pixel sink is the
+     * packed-pair KRAM layout (see pcfx_kram.h): one word per TWO rows,
+     * walked bottom-up, with the segment's odd-row edges merged against
+     * the existing word via FB_read_pair_at (VGAClearScreen already
+     * painted every row, so partner bytes hold real ceiling/floor pixels
+     * that must survive). */
     if(yw < 0) return;
 
     col = curshades[postsource[yw]];
     row = botrow;
-    addr = g_pcfx_fb_base + FB_XOFFSET(postx) + row;
-    FB_at(addr, -1);
-    while(row >= toprow)
     {
-        FB_puti(col);
-        ywcount -= TEXTURESIZE/2;
-        if(ywcount <= 0)
+        unsigned pend = 0;   /* low (odd-row) byte of the word being built  */
+        int low_open = 0;    /* nonzero while that low byte awaits its pair */
+
+        addr = g_pcfx_fb_base + FB_XOFFSET(postx) + ((unsigned)row >> 1);
+        if (!(row & 1))
         {
-            do
-            {
-                ywcount += yd;
-                yw--;
-            }
-            while(ywcount <= 0);
-            if(yw < 0) break;
-            col = curshades[postsource[yw]];
+            /* Bottom edge on an EVEN row: the odd partner BELOW it in the
+             * same word isn't ours (VGAClearScreen's floor) -- preload it
+             * so the first write preserves it. */
+            pend = FB_read_pair_at(addr) & 0xFFu;
+            low_open = 1;
         }
-        row--;
+        FB_at(addr, -1);
+
+        /* Same write-then-step-then-decrement order as the original
+         * per-pixel loop; only the write is now a pair-word emit. After
+         * any exit, the cursor points at the word of the still-open low
+         * byte (writes are what advance it). */
+        while (row >= toprow)
+        {
+            if (row & 1)
+            {
+                pend = col;                 /* open a fresh word's low byte */
+                low_open = 1;
+            }
+            else
+            {
+                FB_put((unsigned short)(((unsigned)col << 8) | pend));
+                low_open = 0;
+            }
+            ywcount -= TEXTURESIZE/2;
+            if(ywcount <= 0)
+            {
+                do
+                {
+                    ywcount += yd;
+                    yw--;
+                }
+                while(ywcount <= 0);
+                if(yw < 0) break;
+                col = curshades[postsource[yw]];
+            }
+            row--;
+        }
+
+        /* Top edge left an odd row's low byte open: its EVEN partner above
+         * (VGAClearScreen's ceiling) isn't ours -- merge and close. On both
+         * exit paths (row odd and un-decremented after a texture-exhausted
+         * break, or row even after the final decrement) the open word is
+         * row>>1, which is where the cursor already sits. */
+        if (low_open)
+        {
+            uint16_t old = FB_read_pair_at(g_pcfx_fb_base + FB_XOFFSET(postx)
+                                           + ((unsigned)row >> 1));
+            FB_put((unsigned short)((old & 0xFF00u) | (pend & 0xFFu)));
+        }
     }
 #else
     /* Single seek spanning the WHOLE column, bottom (viewheight-1) to top
@@ -373,30 +415,43 @@ void ScalePost (void)
      * while above the wall's bottom edge, wall texels through
      * [toprow,botrow], transparent again once past its top edge (RAINBOW's
      * ceiling color). Same shape as the old flat-color fill this replaces --
-     * see this function's block comment. */
+     * see this function's block comment.
+     *
+     * PACKED layout (see pcfx_kram.h): the seek lands on the PAIR word
+     * holding rows (viewheight-2, viewheight-1) and the asm walks pair
+     * words upward (inc -1), one out.h per TWO rows. viewheight is even,
+     * so row_start (= viewheight-1) is odd -- the asm requires that (the
+     * column always opens on a fresh word and closes exactly at word 0). */
     row = viewheight - 1;
-    addr = g_pcfx_fb_base + FB_XOFFSET(postx) + row;
+    addr = g_pcfx_fb_base + FB_XOFFSET(postx) + ((unsigned)row >> 1);
     FB_at(addr, -1);
 
     /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S) -- one
      * leaf call covers the whole column (bottom zero-fill, wall-texel
      * stepper, top zero-fill), the single hottest code in the renderer
-     * (~38% of all attributed cycles, see bench/baseline_profile.txt).
-     * Bit-for-bit identical semantics to the three-piece C/asm split it
-     * replaces, including the "row not decremented on texture-exhausted
-     * break" quirk the trailing zero-fill depends on. */
+     * (~38% of all attributed cycles, see bench/baseline_profile.txt),
+     * emitting packed pixel-pair words. Visible-pixel-identical semantics
+     * to the per-pixel version, including the "row not decremented on
+     * texture-exhausted break" quirk the trailing zero-fill depends on
+     * (see wolf_scalepost.S's header for the one dropped invisible
+     * padding write). */
     ScalePost_Column(botrow, toprow, ywcount, yd, postsource + yw, yw + 1, row);
 #endif
 }
 
 #ifdef USE_SKYWALLPARALLAX
-/* PC-FX: see ScalePost's comment -- same FB_at row-walk sink swap, math
- * otherwise unchanged. */
+/* PC-FX: see ScalePost's comment -- same pair-word column walk under the
+ * PACKED layout (one out.h per two rows, odd-row edges merged against the
+ * partner byte already in KRAM via FB_read_pair_at), math otherwise
+ * unchanged. Same descending write-then-step emitter shape as ScalePost's
+ * USE_SHADING branch above. */
 void ScaleSkyPost (void)
 {
     int ywcount, texoffs;
     int midy, y, botrow, skyheight;
     uint32_t addr;
+    unsigned pend = 0;
+    int low_open = 0;
 
     skyheight = viewheight;
     ywcount = wallheight[postx] >> 3;
@@ -408,6 +463,9 @@ void ScaleSkyPost (void)
     if (botrow >= viewheight)
         botrow = viewheight - 1;
 
+    if (botrow < midy)
+        return;
+
     int curang = pixelangle[postx] + midangle;
     if(curang < 0)
         curang += FINEANGLES;
@@ -417,12 +475,37 @@ void ScaleSkyPost (void)
     texoffs = TEXTUREMASK - ((xtex & (TEXTURESIZE - 1)) << TEXTURESHIFT);
 
     y = botrow;
-    addr = g_pcfx_fb_base + FB_XOFFSET(postx) + y;
+    addr = g_pcfx_fb_base + FB_XOFFSET(postx) + ((unsigned)y >> 1);
+    if (!(y & 1))
+    {
+        /* Bottom edge on an EVEN row: preserve the foreign odd byte below. */
+        pend = FB_read_pair_at(addr) & 0xFFu;
+        low_open = 1;
+    }
     FB_at(addr, -1);
     while(y >= midy)
     {
-        FB_puti(postsourcesky[texoffs + (y * TEXTURESIZE) / skyheight]);
+        unsigned col = postsourcesky[texoffs + (y * TEXTURESIZE) / skyheight];
+        if (y & 1)
+        {
+            pend = col;
+            low_open = 1;
+        }
+        else
+        {
+            FB_put((unsigned short)((col << 8) | pend));
+            low_open = 0;
+        }
         y--;
+    }
+    if (low_open)
+    {
+        /* Top edge left an odd row's low byte open: merge the foreign even
+         * partner above it. The open word is y>>1 (y is even here), where
+         * the cursor already sits. */
+        uint16_t old = FB_read_pair_at(g_pcfx_fb_base + FB_XOFFSET(postx)
+                                       + ((unsigned)y >> 1));
+        FB_put((unsigned short)((old & 0xFF00u) | (pend & 0xFFu)));
     }
 }
 #endif
@@ -696,38 +779,45 @@ void KingClear (void)
     }
 }
 
+/* PC-FX, PACKED layout (see pcfx_kram.h): iterate per COLUMN (the cheap,
+ * contiguous KRAM direction) writing pair words. viewheight and the
+ * ceiling/floor split at viewheight/2 are both even, so every pair word is
+ * uniformly ceiling or uniformly floor -- no partner-byte merges needed
+ * anywhere in this fill. */
 void VGAClearScreen (void)
 {
     byte ceiling=vgaCeiling[gamestate.episode*10+gamestate.mapon];
 
     int x, y;
 #ifdef USE_SHADING
-    for(y = 0; y < viewheight / 2; y++)
+    for (x = 0; x < viewwidth; x++)
     {
-        byte c = shadetable[GetShade((viewheight / 2 - y) << 3)][ceiling];
-        FB_span(0, y);
-        for (x = 0; x < viewwidth; x++)
-            FB_puti(c);
-    }
-    for(; y < viewheight; y++)
-    {
-        byte c = shadetable[GetShade((y - viewheight / 2) << 3)][0x19];
-        FB_span(0, y);
-        for (x = 0; x < viewwidth; x++)
-            FB_puti(c);
+        FB_at(g_pcfx_fb_base + FB_XOFFSET(x), 1);
+        for (y = 0; y < viewheight / 2; y += 2)
+        {
+            byte c0 = shadetable[GetShade((viewheight / 2 - y) << 3)][ceiling];
+            byte c1 = shadetable[GetShade((viewheight / 2 - (y + 1)) << 3)][ceiling];
+            FB_put(FB_PACK(c0, c1));
+        }
+        for (; y < viewheight; y += 2)
+        {
+            byte c0 = shadetable[GetShade((y - viewheight / 2) << 3)][0x19];
+            byte c1 = shadetable[GetShade(((y + 1) - viewheight / 2) << 3)][0x19];
+            FB_put(FB_PACK(c0, c1));
+        }
     }
 #else
-    for(y = 0; y < viewheight / 2; y++)
     {
-        FB_span(0, y);
+        const uint16_t cw = FB_PACK(ceiling, ceiling);
+        const uint16_t fw = FB_PACK(0x19, 0x19);
         for (x = 0; x < viewwidth; x++)
-            FB_puti(ceiling);
-    }
-    for(; y < viewheight; y++)
-    {
-        FB_span(0, y);
-        for (x = 0; x < viewwidth; x++)
-            FB_puti(0x19);
+        {
+            FB_at(g_pcfx_fb_base + FB_XOFFSET(x), 1);
+            for (y = 0; y < viewheight / 2; y += 2)
+                FB_put(cw);
+            for (; y < viewheight; y += 2)
+                FB_put(fw);
+        }
     }
 #endif
 }

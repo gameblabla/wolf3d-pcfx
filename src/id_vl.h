@@ -12,8 +12,8 @@
 
 //===========================================================================
 // PC-FX: no SDL, no CPU-RAM backbuffer -- the renderer/UI primitives below
-// write straight into KING KRAM through platform/pcfx_kram.h's FB_col/
-// FB_span/FB_put/FB_puti cursor API. screenWidth/screenHeight/bufferPitch
+// write straight into KING KRAM through platform/pcfx_kram.h's packed
+// pair-word API (FB_at/FB_put + FB_plot). screenWidth/screenHeight/bufferPitch
 // are retargeted from Wolf4SDL's runtime-resizable 320x200-ish window to the
 // fixed PC-FX plane geometry (see pcfx_kram.h / wolf_video.h):
 //   screenWidth  = 128 (KRAM-word columns == logical pixel columns)
@@ -48,7 +48,7 @@ extern wolf_rgb_t gamepal[256];
  * buffer regardless of the `surface` token passed in (there's only ever one
  * on this hardware); kept so wl_debug.c's automap/screenshot code -- which
  * pokes pixels at arbitrary (x,y) offsets, not a simple top-to-bottom scan
- * the FB_col cursor API likes -- didn't need restructuring for a compile-only
+ * the KRAM cursor API likes -- didn't need restructuring for a compile-only
  * debug view. */
 extern byte *screenBuffer;
 byte *VL_LockSurface (void *surface);

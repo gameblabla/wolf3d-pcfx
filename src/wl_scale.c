@@ -33,11 +33,23 @@
 ===================
 */
 
-/* PC-FX: the inner column write (dest = vbuf + ylookup[startpix] + x; *dest =
- * col; dest += bufferPitch) becomes FB_col(x,startpix) + FB_puti(col) per
- * row -- a straight 1:1 mapping since this loop was already a top-to-bottom
- * single-column walk (exactly what the FB_col cursor auto-increment is
- * for). See id_vl.c / pcfx_kram.h. No CPU framebuffer on this hardware. */
+/* PC-FX, PACKED transposed layout (see pcfx_kram.h): a sprite column
+ * segment is one contiguous top-to-bottom run of texel sub-runs (each
+ * ReadShort step's [startpix,endpix) starts exactly where the previous one
+ * ended, so within a segment the emitted rows are gap-free). The whole
+ * segment therefore streams PAIR words through one auto-increment cursor
+ * run -- one out.h per TWO rows, half the KRAM writes of the old
+ * one-fat-word-per-row loop, and one seek per SEGMENT instead of one per
+ * texel sub-run.
+ *
+ * Only the segment's two edges can split a pair: an odd startpix shares
+ * its word with the (already-drawn wall) pixel above, an odd end shares
+ * with the wall pixel below. Those partner bytes are merged CPU-side via
+ * FB_read_pair_at -- the HOT boundary primitive: it only touches KING's
+ * separate read cursor, so the open streaming write run is undisturbed
+ * and the merge costs just the read, not a full RMW reseek (at most 2 per
+ * segment; interior pairs never pay it). Clip-to-0 and clip-to-viewheight
+ * edges are even (viewheight is even) and cost nothing. */
 void ScaleLine (int16_t x, int16_t toppix, fixed fracstep, byte *linesrc, byte *linecmds, byte *curshades)
 {
     byte    *src;
@@ -45,9 +57,13 @@ void ScaleLine (int16_t x, int16_t toppix, fixed fracstep, byte *linesrc, byte *
     int16_t start,end,top;
     int16_t startpix,endpix;
     fixed   frac;
+    const uint32_t colbase = g_pcfx_fb_base + FB_XOFFSET(x);
 
     for (end = ReadShort(linecmds) >> 1; end; end = ReadShort(linecmds) >> 1)
     {
+        unsigned pend = 0;    /* high (even-row) byte<<8 of the word in build */
+        int      run_y = -1;  /* next row to emit; -1 = no run opened yet     */
+
         top = ReadShort(linecmds + 2);
         start = ReadShort(linecmds + 4) >> 1;
 
@@ -81,13 +97,37 @@ void ScaleLine (int16_t x, int16_t toppix, fixed fracstep, byte *linesrc, byte *
 #endif
                 col = *src;
 
-            FB_col(x, startpix);
-
-            while (startpix < endpix)
+            if (run_y < 0)
             {
-                FB_puti(col);
-                startpix++;
+                /* First visible sub-run of this segment: open the cursor
+                 * run. An odd start splits a pair -- preserve the wall's
+                 * even byte above via the hot read-only merge. */
+                uint32_t wa = colbase + ((unsigned)startpix >> 1);
+                run_y = startpix;
+                if (startpix & 1)
+                    pend = FB_read_pair_at(wa) & 0xFF00u;
+                FB_at(wa, 1);
             }
+
+            /* Emit rows [startpix, endpix) of solid col. run_y == startpix
+             * here (sub-runs are contiguous). */
+            while (run_y < endpix)
+            {
+                if (!(run_y & 1))
+                    pend = (unsigned)col << 8;          /* even: open pair  */
+                else
+                    FB_put((unsigned short)(pend | col)); /* odd: close+write */
+                run_y++;
+            }
+        }
+
+        /* Segment end on an even row leaves its pair open: merge the wall's
+         * odd byte below (the cursor already points at that word -- writes
+         * are what advance it). */
+        if (run_y > 0 && (run_y & 1))
+        {
+            uint16_t old = FB_read_pair_at(colbase + ((unsigned)run_y >> 1));
+            FB_put((unsigned short)(pend | (old & 0x00FFu)));
         }
 
         linecmds += 6;                          // next segment list

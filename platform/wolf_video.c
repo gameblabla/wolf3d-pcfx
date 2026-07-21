@@ -90,27 +90,29 @@ static void king_bg0_affine_apply(void)
     king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
                           KING_BGPRIO_HIDE, 1);
 
-    /* 2026-07-21: axis-swap coefficients for the transposed KRAM layout (see
-     * pcfx_kram.h's top comment for the full derivation) -- REPLACES the old
-     * pure horizontal-2:1-scale setup (A=0x0200,D=0x0100,B=C=0). BG0's
-     * width(512)/height(256) size registers (king_set_bg_size below) are
-     * UNCHANGED; only these four coefficients moved.
+    /* 2026-07-21: axis-swap coefficients for the transposed+PACKED KRAM
+     * layout (see pcfx_kram.h's top comment for the full derivation) --
+     * REPLACES both the original pure horizontal-2:1-scale setup
+     * (A=0x0200,D=0x0100,B=C=0) and the intermediate fat-pixel transpose
+     * (A=0,B=0x0200,C=0x0100,D=0). BG0's width(512)/height(256) size
+     * registers (king_set_bg_size below) are UNCHANGED; only the four
+     * coefficient values moved.
      *
      * Confirmed against the emulator's exact per-pixel sampling formula
      * (pcfxemu/mednafen/pcfx/king.c, ROTCODE_PRE/ROTCODE_LOOP_* macros,
      * ~line 2715): src_x=(A*dst_x+B*dst_y)/256, src_y=(C*dst_x+D*dst_y)/256,
-     * 8.8 fixed point. B=0x0200 (2.0) mirrors the OLD A=2.0 trick, just
-     * moved to the axis that now varies fastest per KRAM word on the CPU
-     * write side (dst_y): stepping the byte-granularity source address by 2
-     * per unit lands on a fixed byte-parity of each fat-pixel-doubled word
-     * (see FB_puti), regardless of which byte that parity happens to be.
-     * C=0x0100 (1.0) mirrors the old D=1.0: dst_x (now the KRAM-row-select
-     * axis) advances the row index 1:1. A=D=0 (the axes no longer feed back
-     * into each other -- this is a coordinate swap, not a signed rotation
-     * matrix, chosen to exactly match the transposed write order the
-     * renderer now uses, not because a true SO(2) rotation was required). */
+     * 8.8 fixed point. B=0x0100 (1.0): src_x = dst_y exactly, so EVERY
+     * byte of a KRAM word is sampled -- the word's high byte is display
+     * row 2k, its low byte row 2k+1 (byte parity from king.c ~line 2814:
+     * `>> (((new_x & 1) ^ 1) << 3)`, even src_x = high byte). The old
+     * 2.0 factor existed only to skip the duplicate byte of fat-pixel
+     * words; packed words have no duplicate byte to skip. C=0x0100 (1.0):
+     * dst_x (the KRAM-row-select axis) advances the row index 1:1, as in
+     * the transpose step. A=D=0 (pure coordinate swap, not a signed
+     * rotation matrix -- chosen to exactly match the packed transposed
+     * write order the renderer uses). */
     king_reg16(0x38, 0x0000);   /* A */
-    king_reg16(0x39, 0x0200);   /* B */
+    king_reg16(0x39, 0x0100);   /* B */
     king_reg16(0x3a, 0x0100);   /* C */
     king_reg16(0x3b, 0x0000);   /* D */
     king_reg16(0x3c, 0x0000);   /* center X */
