@@ -1073,12 +1073,25 @@ static void CA_MapPackName (int mapnum, char out[9])
  * stored RAW on disc, so they're used straight out of s_packArena -- no
  * separate decompressed copy needed. Both arenas are reused/overwritten by
  * every CA_CacheMap call (only the current level's data needs to be
- * resident), sized to the largest of the 60 baked levels (E6M8: ~726 KB
- * packed since tools/wolf_assets.py now bakes all 8 DOORWALL..DOORWALL+7
- * door-texture variants per door-bearing level, not just the base page /
- * ~700 KB decompressed-sprites total). */
-#define WOLF_PACK_ARENA_BYTES   (736u * 1024u)
-#define WOLF_SPRITE_ARENA_BYTES (600u * 1024u)
+ * resident), so they only need to be as large as the single largest of the
+ * 60 baked levels actually requires -- NOT a level-agnostic worst-case
+ * round number. Measured directly from src/generated/wolf_mappacks.bin (all
+ * 60 WPAK entries, parsing hdr_off/pay_off/pay_bytes and summing
+ * WOLF_LUMP_SPRITE raw_len per map, matching the CA_CacheMap accumulation
+ * exactly -- spriteUsed resets to 0 every call, so it's a per-map sum, not
+ * a running total across levels):
+ *   - pack span (hdr_off..pay_off+pay_bytes): max = 739966 bytes at E6M8
+ *     (most door-texture variants of any level, 505 lumps).
+ *   - sprite raw_len sum: identical 592516 bytes on EVERY one of the 60
+ *     levels (the full VSWAP sprite set is baked into every level pack
+ *     regardless of level, so there's no per-level variance here).
+ * If a future asset-pipeline change needs more than either budget below,
+ * CA_CacheMap's existing "too large"/arena-overflow guards will Quit()
+ * loudly -- re-run tools/ against a fresh wolf_mappacks.bin and recompute
+ * before bumping these back up. Rounded up to the nearest 4 KB for a little
+ * headroom, not a large arbitrary margin. */
+#define WOLF_PACK_ARENA_BYTES   (724u * 1024u)  /* need: 739966 (E6M8) */
+#define WOLF_SPRITE_ARENA_BYTES (580u * 1024u)  /* need: 592516 (all levels tied) */
 
 static uint8_t s_packArena[WOLF_PACK_ARENA_BYTES];
 static uint8_t s_spriteArena[WOLF_SPRITE_ARENA_BYTES];
