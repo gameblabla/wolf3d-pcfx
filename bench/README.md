@@ -875,3 +875,103 @@ Toolchain note for whoever tries next: `--gc-sections` silently discards an
 unreferenced `.skip` filler block left in .text (readelf-verified), so
 padding-based address freezing needs an explicit reachability edge (e.g. a
 dead `jr` from a kept section) to survive the link.
+
+## 2026-07-22 pass: DOS post coalescing + icache/stepper work (11.73 -> 20.36 fps)
+
+The 20 fps target, reached. Baseline for every number below is a fresh build of
+`81fadc3` re-measured with `bench/measure.sh` (added this pass): static(3000)
+642 presents, movement 597 presents over 3050 fields = **11.73 fps**.
+
+| step | static(3000) | movement fps |
+|---|---|---|
+| baseline `81fadc3` | 642 | 11.73 |
+| 70 Hz timer IRQ (was ~1 kHz ms clock) | 685 | 11.99 |
+| pushwall paths outlined out of WallRefresh | 703 | 12.05 |
+| HUD tile-CG upload gated on a content generation | 703 | 12.05 |
+| **ScalePost_Column r20 clobber fixed** | 721 | **12.68** |
+| **DOS post coalescing (build once, blast N)** | 654 | **18.38** |
+| door traces outlined + closed-form bottom clip | 659 | 18.67 |
+| stepper row counter biased (drops 2 CMPs/word) | 663 | 19.10 |
+| Hit*Wall merge fast path split out | 665 | 19.36 |
+| inline wall-page lookup, 8-deep blast unroll | 673 | **20.36** |
+
+**The lever that mattered: post coalescing.** The original DOS renderer
+(`wolf3d/WOLFSRC/WL_DRAW.C`) merges adjacent screen columns whose rays land on
+the same texture column of the same wall into ONE scaled post `postwidth`
+columns wide. Wolf4SDL dropped it; this port inherited that. A run-length
+histogram of the movement benchmark, weighted by wall height (i.e. by emitted
+words, which is what costs), showed where the work actually is:
+
+    run length :  % columns   % word-work
+        1      :    15.9%         8.1%
+        2      :    26.3%        21.6%
+        3      :    27.1%        27.7%
+        4      :    26.6%        36.8%
+        5      :     3.9%         5.5%
+
+Only 8% of the work is in runs of one -- the expensive columns are the tall
+NEAR walls, and a near wall's 64 texture columns spread across hundreds of
+screen columns. `ScalePost_Column` was 58% of all RAM-code cycles before this.
+`ScalePost_Build` now runs the stepper once, writing each word both to KRAM
+(out.h, ~8.3 cyc -- the post's first column) and to a RAM buffer (st.h, ~3
+cyc); `ScalePost_Blast` replays that buffer into the remaining columns. Writing
+the first column directly instead of blasting all N was worth 17.18 -> 18.38
+fps by itself.
+
+As in DOS, a merged column takes the run's first column's height, so a wide
+post is a flat strip rather than per-column perspective. That is the original
+game's look; Wolf4SDL's per-column heights were the deviation.
+
+**The bug this pass found: `ScalePost_Column` clobbered r20.** Its header
+claimed "r6-r20 are caller-saved". Only r6..r19 are; r20..r29 are CALLEE-saved
+-- confirm on any build with
+
+    v810-objdump -d build/wolf_pcfx.elf | grep -oE "st\.w[[:space:]]+r[0-9]+, *-?[0-9]+\[sp\]" \
+      | grep -oE "^st\.w[[:space:]]+r[0-9]+" | grep -oE "r[0-9]+" | sort | uniq -c
+
+which shows prologue spills clustering on r20..r29 (r29 in 297 functions, ...
+r20 in 39) and never r6..r19 except as around-call live-range spills. Reached
+from the ray-cast's innermost loop, it destroyed one of WallRefresh's live
+variables every column; which one, and whether it mattered, depended on
+register allocation, so the symptom moved with any unrelated edit. Visible as
+sliding pushwalls mostly not being drawn. Diagnostic tell: **if adding
+instrumentation makes a rendering bug disappear, suspect register clobbering in
+hand-written asm**, not engine logic (WallRefresh/MovePWalls/PushWall were
+verified line-for-line against upstream Wolf4SDL first).
+
+**Toolchain trap, hit twice:** `add 16, rN` silently assembles as
+`add -16, rN`. V810's ADD immediate form is a 5-bit SIGNED field (-16..+15) and
+the assembler neither errors nor warns. Both instances were pointer bumps in
+wolf_scalepost.S and both produced blank/garbled walls. Use `addi 16, rN, rN`.
+Audit with:
+
+    for f in platform/*.S; do awk -v F="$f" '/^[[:space:]]*add[[:space:]]+-?[0-9]+,/ {
+      match($0,/add[[:space:]]+(-?[0-9]+)/,m); v=m[1]+0
+      if (v>15 || v<-16) print F": "NR": "$0 }' "$f"; done
+
+**Measured, not adopted:** `-Os` globally (620 static / 11.26 fps -- a clear
+regression despite the icache pressure); `-msda` small-data addressing (would
+cut a `movhi`+`ld.w` pair to one instruction for every global access, but
+needs linker-script work: `-fdata-sections` puts small globals in `.bss.<name>`
+rather than `.sbss`, and the prebuilt libc's `.data` is outside `__gp`'s
++/-32 KB reach, so `__ctype_ptr__` relocations truncate).
+
+**What the profile looks like now** (movement run, per-symbol via
+`bench/prof_symbols.py`, added this pass): ScalePost_Build + ScalePost_Blast
+~53%, WallRefresh ~12.5%, Hit*Wall ~8.6%, ScalePost ~4%, CalcHeight ~2.3%.
+The floor is the KRAM port itself: 30720 out.h per frame at ~8.3 cycles is
+~21% of all cycles and cannot be reduced without changing resolution or the
+240-row column height. Remaining leads are the icache (7.7% miss rate, and
+WallRefresh is still ~2/3 icache stall at 1500 bytes against a 1 KB
+direct-mapped cache) and hoisting WallRefresh's per-column quadrant branch,
+since pixelangle[] is monotonic so the column sweep crosses at most two
+quadrant boundaries.
+
+**Verification for every step in the table:** BENCH static screenshots at
+fields 1400/2000/3000, 3D view rows 0-207 byte-compared against the previous
+step -- byte-identical at all three for every change except post coalescing
+itself (which intentionally changes merged columns' heights, per DOS) and the
+r20 fix (which changes nothing in that scene, since the corrupted register held
+nothing live there). Normal (non-BENCH) build verified booting to title and
+START-menu. Sliding pushwalls re-verified rendering correctly on the final
+build with a scripted E1M1 harness.

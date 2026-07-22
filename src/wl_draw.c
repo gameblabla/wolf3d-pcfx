@@ -522,9 +522,12 @@ void ScalePost (void)
     {
         const int nwords = (row + 1) >> 1;      /* = viewheight/2 */
         int i;
+        /* Consecutive columns are exactly KFB_ROW_WORDS apart under the
+         * transposed layout, so step the cursor address instead of redoing
+         * FB_XOFFSET's multiply per column. */
         for (i = 1; i < postwidth; i++)
         {
-            addr = g_pcfx_fb_base + FB_XOFFSET(postx + i) + ((unsigned)row >> 1);
+            addr += KFB_ROW_WORDS;
             FB_at(addr, -1);
             ScalePost_Blast(s_postbuf, nwords);
         }
@@ -647,7 +650,7 @@ static __attribute__((noinline)) void StartVertPost (int texture)
     else
         wallpic = vertwall[tilehit];
 
-    postsource = PM_GetPage(wallpic) + texture;
+    postsource = PM_GetWallPage(wallpic) + texture;
 #ifdef USE_SKYWALLPARALLAX
     postsourcesky = postsource - texture;
 #endif
@@ -718,7 +721,7 @@ static __attribute__((noinline)) void StartHorizPost (int texture)
     else
         wallpic = horizwall[tilehit];
 
-    postsource = PM_GetPage(wallpic) + texture;
+    postsource = PM_GetWallPage(wallpic) + texture;
 #ifdef USE_SKYWALLPARALLAX
     postsourcesky = postsource - texture;
 #endif

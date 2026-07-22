@@ -28,7 +28,13 @@ word *pageLengths;
 byte *PMPageData;
 byte **PMPages;
 
-static byte *s_wallPage[WOLF_VSWAP_NUM_WALLS];
+/* Not static: src/id_pm.h exposes PM_GetWallPage() as an inline over this so
+ * the renderer's per-post lookup is a plain indexed load instead of a call
+ * into PM_GetPage's Quit()-guarded dispatch. Pages are resident for the whole
+ * level (loaded by PM_LoadLevelPages), so the pointer is stable -- there is no
+ * demand paging behind this array. */
+byte *g_pm_wallPage[WOLF_VSWAP_NUM_WALLS];
+#define s_wallPage g_pm_wallPage
 static byte *s_spritePage[WOLF_VSWAP_NUM_SPRITES];
 
 

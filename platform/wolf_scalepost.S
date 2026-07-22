@@ -68,7 +68,7 @@
  *                         const unsigned char *texptr, int remaining,
  *                         int row_start, unsigned short *dst);
  *   void ScalePost_Blast(const unsigned short *src, int nwords);
- * ScalePost_Blast requires nwords to be a nonzero multiple of 4 (it is
+ * ScalePost_Blast requires nwords to be a nonzero multiple of 8 (it is
  * viewheight/2 = 120).
  * row_start MUST be odd (it is viewheight-1; viewheight is even).
  * v810-gcc ABI: first 4 int args in r6-r9, remaining args on the stack
@@ -288,8 +288,8 @@ _ScalePost_Build:
  * write cursor (caller does FB_at(start, -1)). Reads the buffer 32 bits at a
  * time -- src is 4-byte aligned and the low half is the earlier word, which is
  * the one that must be emitted first -- and is unrolled 4 words deep, so the
- * per-word cost is one out.h plus ~0.7 of an instruction. nwords must be a
- * nonzero multiple of 4 (it is viewheight/2 = 120).
+ * per-word cost is one out.h plus ~0.4 of an instruction. nwords must be a
+ * nonzero multiple of 8 (it is viewheight/2 = 120).
  *
  * Leaf; uses only r6..r9, all caller-saved.
  * ------------------------------------------------------------------------ */
@@ -297,7 +297,7 @@ _ScalePost_Build:
 				 * ScalePost_Build's last profile bucket, so the
 				 * two are attributed separately */
 _ScalePost_Blast:
-	/* r6 = src, r7 = nwords */
+	/* r6 = src, r7 = nwords (nonzero multiple of 8) */
 .Lblast:
 	ld.w	0[r6], r8
 	out.h	r8, 0x604[r0]
@@ -307,7 +307,16 @@ _ScalePost_Blast:
 	out.h	r9, 0x604[r0]
 	shr	16, r9
 	out.h	r9, 0x604[r0]
-	add	8, r6
-	add	-4, r7
+	ld.w	8[r6], r8
+	out.h	r8, 0x604[r0]
+	shr	16, r8
+	out.h	r8, 0x604[r0]
+	ld.w	12[r6], r9
+	out.h	r9, 0x604[r0]
+	shr	16, r9
+	out.h	r9, 0x604[r0]
+	addi	16, r6, r6		/* NOT `add 16,r6` -- 5-bit signed imm,
+					 * see the fill loop's note above       */
+	add	-8, r7
 	bgt	.Lblast
 	jmp	[r31]
