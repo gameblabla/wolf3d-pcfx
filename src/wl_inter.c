@@ -58,15 +58,15 @@ int32_t lastBreathTime = 0;
 #define IX_RATSECRET_C   8      /* column IX_RATIO_C -- 9/11/13 chars long     */
 #define IX_RATTREASURE_C 4
 
-/* The BJ portrait, at its full 104x88, below the headline and above the ratio
- * rows. VWB_DrawPic masks x to a multiple of 8, so IX_GUY_X must be one. */
+/* The BJ portrait, at its full 104x88. It shares a vertical band with the stat
+ * column beside it: below the headline (which ends at y32) and above the ratio
+ * rows (which start at y152). 88 tall centred in that 120-tall band puts it at
+ * y48, with an equal 16px above and below. VWB_DrawPic masks x to a multiple
+ * of 8, so IX_GUY_X must be one; y is not masked. */
 #define IX_GUY_X         0
-#define IX_GUY_Y        32
+#define IX_GUY_Y        48
 #define IX_GUY_W       104
 #define IX_GUY_H        88
-/* BJ_Breathe's bob amplitude in pixels -- see the comment there for why the
- * breathing can't be done by swapping pics on this data set. */
-#define IX_GUY_BOB       2
 
 #define IX_BJWINS_X      8      /* Victory's 88x88 L_BJWINSPIC */
 #define IX_BJWINS_Y      8
@@ -468,18 +468,15 @@ BJ_Breathe (void)
     if ((int32_t) GetTimeCount () - lastBreathTime > max)
     {
         which ^= 1;
-        /* PC-FX: the pic swap alone animates NOTHING on this data set.
-         * L_GUYPIC (chunk 43) and L_GUY2PIC (chunk 84) are byte-identical in
-         * VGAGRAPH.WL6 -- not just after decoding: VGAHEAD points both at
-         * 5314-byte runs whose compressed bytes compare equal, so id shipped
-         * the same portrait twice and DOS's own BJ_Breathe (see
+        /* This is upstream's frame swap, unchanged, and on THIS data set it is
+         * visually inert: L_GUYPIC (chunk 43) and L_GUY2PIC (chunk 84) are the
+         * same image. Not merely equal after decoding -- VGAHEAD points both at
+         * 5314-byte runs of VGAGRAPH.WL6 whose compressed bytes compare equal,
+         * so id shipped the portrait twice and DOS's own BJ_Breathe (see
          * wolf3d/WOLFSRC/WL_INTER.C, identical logic) has nothing to show
-         * either. To make BJ visibly breathe, the alternate frame is also
-         * offset IX_GUY_BOB pixels down; the bar clears the full swept height
-         * first so the previous frame leaves no sliver behind. The pic swap is
-         * kept as-is so a data set with two REAL frames animates properly. */
-        VWB_Bar (IX_GUY_X, IX_GUY_Y, IX_GUY_W, IX_GUY_H + IX_GUY_BOB, VIEWCOLOR);
-        VWB_DrawPic (IX_GUY_X, IX_GUY_Y + (which ? IX_GUY_BOB : 0), pics[which]);
+         * either. Kept as-is rather than deleted, so a data set that does carry
+         * two real frames still animates. */
+        VWB_DrawPic (IX_GUY_X, IX_GUY_Y, pics[which]);
         VW_UpdateScreen ();
         lastBreathTime = GetTimeCount();
         max = 35;
@@ -941,7 +938,9 @@ done:   itoa (kr, tempstr, 10);
         Write (IX_SECRETDONE_C, 2, "completed!");
 #endif
 
-        Write (IX_SECRET_C, 16, "15000 bonus!");
+        /* Row 19 = the same row the normal floor's first ratio line uses, i.e.
+         * the first one clear of the portrait (which now ends at y136). */
+        Write (IX_SECRET_C, 19, "15000 bonus!");
 
         VW_UpdateScreen ();
         VW_FadeIn ();
