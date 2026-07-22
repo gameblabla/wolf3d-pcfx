@@ -1037,8 +1037,11 @@ static int wolfdigimap[] =
         MISSILEFIRESND,         59, -1,
         MISSILEHITSND,          60, -1,
         PLAYERDEATHSND,         61, -1,
-        HITWALLSND,             62, -1,
-        NOWAYSND,               63, -1,
+        // HITWALLSND deliberately NOT mapped: ClipMove() (wl_agent.c) calls
+        // it every tic the player is pressed against a wall, so wiring it up
+        // turned silence into a continuous looping "oof" -- see the comment
+        // on gen_wolf_sfx.py's EXTRA_DIGI_3DO.
+        NOWAYSND,               62, -1,
 
 #endif
 #else

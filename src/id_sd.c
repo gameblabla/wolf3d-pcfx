@@ -152,7 +152,6 @@ static sd_priority_t PriorityForSound (int sound)
         case LEVELDONESND:
             return SDPRI_HIGH;
 
-        case HITWALLSND:
         case NOWAYSND:
         case NOITEMSND:
         case DONOTHINGSND:
@@ -340,7 +339,6 @@ static int VoiceForSound (int sound)
         case CLOSEDOORSND:
         case PUSHWALLSND:
         case LEVELDONESND:
-        case HITWALLSND:
         case NOWAYSND:
         //
         // Feedback about the player rather than about an enemy: being hit,

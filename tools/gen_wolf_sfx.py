@@ -528,8 +528,16 @@ def main():
     #    health, treasure, extra life.
     #  - combat/world sounds that turned out to have an exact 3DO match
     #    sitting unused: the knife swing, flamethrower/rocket-enemy attacks
-    #    and their impact, the player's own death, bumping an ordinary wall,
-    #    and trying a locked door without the key.
+    #    and their impact, the player's own death, and trying a locked door
+    #    without the key.
+    #
+    # HITWALLSND (SND_HITWALL) deliberately excluded: ClipMove() calls it
+    # every tic the player is pressed against a wall, not once per bump, so
+    # wiring it up turned "silent" into a continuous looping "oof" for as
+    # long as the player holds a direction into a wall -- worse than the
+    # silence it replaced. Revisit with tic-based retrigger throttling in
+    # id_sd.c/wl_agent.c if this is wanted later; until then leave it
+    # unmapped like the original DOS digi set did.
     EXTRA_DIGI_3DO = [
         ('GETKEYSND',       2),    # SND_GETKEY      key pickup
         ('GETAMMOSND',      13),   # SND_GETAMMO     ammo/clip pickup
@@ -547,7 +555,6 @@ def main():
         ('MISSILEFIRESND',  19),   # SND_ROCKET      rocket/needle enemy fire
         ('MISSILEHITSND',   40),   # SND_BOOM        rocket/needle impact
         ('PLAYERDEATHSND',  29),   # SND_PDIE        player death
-        ('HITWALLSND',      30),   # SND_HITWALL     bumping an ordinary wall
         ('NOWAYSND',        41),   # SND_LOCKEDDOOR  locked door, no key
     ]
     extra_base = len(metas)

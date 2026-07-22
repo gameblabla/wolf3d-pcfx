@@ -3,12 +3,12 @@
 #define WOLF_SFX_H
 
 #define WOLF_SFX_KRAM_BASE_WORD 0x1000u
-#define WOLF_SFX_COUNT 64u
-#define WOLF_SFX_BANK_BYTES 179512u
+#define WOLF_SFX_COUNT 63u
+#define WOLF_SFX_BANK_BYTES 176440u
 #define WOLF_SFX_RATE 8000
 
 /* Indices 0..45 are VSWAP-native digi sounds (DigiMap[]
- * order, see wolfdigimap[] in src/wl_main.c). Indices 46..63 are
+ * order, see wolfdigimap[] in src/wl_main.c). Indices 46..62 are
  * pickup/treasure extras with no VSWAP equivalent -- also listed in
  * wolfdigimap[], same order as EXTRA_DIGI_3DO above. */
 /* start_word is relative to WOLF_SFX_KRAM_BASE_WORD; a
@@ -80,8 +80,7 @@ static const wolf_sfx_meta_t wolf_sfx_meta[WOLF_SFX_COUNT] = {
   { 77312u, 1321u },  /* 59 MISSILEFIRESND */
   { 78848u, 1878u },  /* 60 MISSILEHITSND */
   { 80896u, 5407u },  /* 61 PLAYERDEATHSND */
-  { 86528u, 1321u },  /* 62 HITWALLSND */
-  { 88064u, 1692u },  /* 63 NOWAYSND */
+  { 86528u, 1692u },  /* 62 NOWAYSND */
 };
 
 #endif
