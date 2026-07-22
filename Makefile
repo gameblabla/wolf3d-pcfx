@@ -99,7 +99,20 @@ $(RAINBOW_FLOOR_BIN) $(RAINBOW_FLOOR_H): tools/gen_rainbow_floor.py
 	@mkdir -p src/generated
 	python3 tools/gen_rainbow_floor.py --out-bin $(RAINBOW_FLOOR_BIN) --out-h $(RAINBOW_FLOOR_H)
 
-$(OBJDIR)/platform/wolf_video.o: $(RAINBOW_FLOOR_H)
+# Title screen: assets/other/title.png baked to raw KING 64K-colour (Y8U4V4)
+# pixels (tools/gen_wolf_title.py) -- the one screen that shows full RGB
+# instead of the 256-colour VGA-derived palette, via a temporary BG0 mode
+# switch (platform/wolf_video.c's WV_TitleShow/WV_TitleHide). Like the RAINBOW
+# stream and the SFX bank, it's a CD `append` asset read by LBA, not linked in.
+TITLE_PNG := assets/other/title.png
+TITLE_BIN := src/generated/wolf_title.bin
+TITLE_H   := src/generated/wolf_title.h
+$(TITLE_BIN) $(TITLE_H): tools/gen_wolf_title.py $(TITLE_PNG)
+	@mkdir -p src/generated
+	python3 tools/gen_wolf_title.py --png $(TITLE_PNG) \
+	  --out-h $(TITLE_H) --out-bin $(TITLE_BIN)
+
+$(OBJDIR)/platform/wolf_video.o: $(RAINBOW_FLOOR_H) $(TITLE_H)
 
 # KING ADPCM sound-effect bank: VSWAP.WL6's 46 digitized sounds resampled to
 # 8 kHz and encoded to 4-bit ADPCM (tools/gen_wolf_sfx.py), ~232 KB. Like the
@@ -163,7 +176,7 @@ out.bin: $(BIN)
 # LBA-dependent object (and the binary/link steps downstream of it) so the
 # final disc image actually reads the map packs from the right sector
 # (mirrors doom-pcfx's Makefile `cd` target, see its two-pass comment).
-cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR_BIN) $(SFX_BIN) $(CDDA_WAVS)
+cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR_BIN) $(SFX_BIN) $(TITLE_BIN) $(CDDA_WAVS)
 	$(CDLINK) cdlink.txt $(TARGET)
 	rm -f $(OBJDIR)/platform/pcfx_mappack.o $(OBJDIR)/platform/wolf_video.o \
 	      $(OBJDIR)/platform/wolf_sound.o $(OBJDIR)/src/id_sd.o out.bin $(BIN)

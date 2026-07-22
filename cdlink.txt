@@ -21,3 +21,4 @@ append src/generated/wolf_bootpack.bin
 append src/generated/wolf_mappacks.bin
 append src/generated/wolf_rainbow_floor.bin
 append src/generated/wolf_sfx.bin
+append src/generated/wolf_title.bin

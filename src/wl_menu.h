@@ -229,17 +229,18 @@ enum {MOUSE,JOYSTICK,KEYBOARDBTNS,KEYBOARDMOVE};        // FOR INPUT TYPES
 
 /* PC-FX: the input-configuration ("Control") and help ("Read This!") menu
  * items are removed from this port -- their enum slots are gone and MainMenu[]
- * below no longer lists them. */
+ * below no longer lists them. "Change View", "Back to Demo" and "Quit" are
+ * also removed (DOS-era items with no console equivalent / a redundant
+ * console-inappropriate confirm-and-exit) -- see CP_ControlPanel's -1
+ * (Escape) case in wl_menu.c, which now does what "Back to Demo"/"Begin
+ * Game" used to. */
 enum menuitems
 {
         newgame,
         soundmenu,
         loadgame,
         savegame,
-        changeview,
-        viewscores,
-        backtodemo,
-        quit
+        viewscores
 };
 
 #endif

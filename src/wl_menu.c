@@ -63,15 +63,14 @@ CP_itemtype MainMenu[] = {
     {1, "", 0}
 #else
 
-    /* PC-FX: "Control" (input config) and "Read This!" (help) removed. */
+    /* PC-FX: "Control" (input config) and "Read This!" (help) removed, same
+     * as above; "Change View", "Back to Demo" and "Quit" removed too -- see
+     * the enum menuitems comment in wl_menu.h. */
     {1, STR_NG, CP_NewGame},
     {1, STR_SD, CP_Sound},
     {1, STR_LG, CP_LoadGame},
     {0, STR_SG, CP_SaveGame},
-    {1, STR_CV, CP_ChangeView},
-    {1, STR_VS, CP_ViewScores},
-    {1, STR_BD, 0},
-    {1, STR_QT, 0}
+    {1, STR_VS, CP_ViewScores}
 #endif
 };
 
@@ -429,16 +428,16 @@ US_ControlPanel (ScanCode scancode)
                 }
                 break;
 
-            case backtodemo:
+            /* PC-FX: Escape now does what "Back to Demo"/"Begin Game" used to
+             * (resume gameplay/demo attract mode) instead of popping the
+             * "Quit" confirm-and-exit dialog -- both those menu items are
+             * gone (see the enum menuitems comment in wl_menu.h), and this is
+             * the only path left to close the menu without picking an item. */
+            case -1:
                 StartGame = 1;
                 if (!ingame)
                     StartCPMusic (INTROSONG);
                 VL_FadeOut (0, 255, 0, 0, 0, 10);
-                break;
-
-            case -1:
-            case quit:
-                CP_Quit (0);
                 break;
 
             default:
@@ -514,29 +513,9 @@ DrawMainMenu (void)
     DrawCenteredTitle ("Options", 14);
 #endif
 
-    //
-    // CHANGE "GAME" AND "DEMO"
-    //
-    if (ingame)
-    {
-#ifndef JAPAN
-        snprintf (MainMenu[backtodemo].string,sizeof(MainMenu[backtodemo].string),STR_BG);
-#else
-        VWB_DrawPic (12 * 8, 20 * 8, C_MRETGAMEPIC);
-        VWB_DrawPic (12 * 8, 18 * 8, C_MENDGAMEPIC);
-#endif
-        MainMenu[backtodemo].active = 2;
-    }
-    else
-    {
-#ifndef JAPAN
-        snprintf (MainMenu[backtodemo].string,sizeof(MainMenu[backtodemo].string),STR_BD);
-#else
-        VWB_DrawPic (12 * 8, 20 * 8, C_MRETDEMOPIC);
-        VWB_DrawPic (12 * 8, 18 * 8, C_MSCORESPIC);
-#endif
-        MainMenu[backtodemo].active = 1;
-    }
+    /* PC-FX: no more "Back to Demo"/"Begin Game" menu item to relabel here
+     * (see the enum menuitems comment in wl_menu.h) -- Escape closes the
+     * menu directly now. */
 
     DrawMenu (&MainItems, &MainMenu[0]);
     VW_UpdateScreen ();

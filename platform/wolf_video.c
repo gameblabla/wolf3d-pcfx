@@ -40,11 +40,15 @@
 #ifndef BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN
 #define BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN  1600u
 #endif
+#ifndef BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN
+#define BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN  1650u
+#endif
 
 /* TODO(asset-pipeline): src/generated/wolf_palette.h doesn't exist yet --
  * see wolf_video.h for the assumed contract (WOLF_PALETTE_COUNT,
  * wolf_palette_yuv[]). Included here so this file is otherwise build-ready. */
 #include "wolf_palette.h"
+#include "wolf_title.h"     /* generated: WOLF_TITLE_WIDTH/HEIGHT/WORDS/BYTES */
 
 /* -------------------------------------------------------------- KING layout */
 #define KRAM_CG_UNIT     1024u               /* CG base granularity, in words   */
@@ -699,6 +703,161 @@ void WV_Init(void)
     s_base_tinted = 0;
 
     WV_SetPaletteFade(0);  /* start black; caller fades in explicitly via WV_FadeTo */
+}
+
+/* ------------------------------------------------------------ title screen -
+ * The title screen alone shows a full-RGB image (assets/other/title.png,
+ * baked by tools/gen_wolf_title.py) via KING_BGMODE_64K -- direct Y8U4V4
+ * pixels, no palette lookup -- instead of the 256-colour KING_BGMODE_256_PAL
+ * every other screen (menu included) uses. That means the usual
+ * palette-index fade (WV_FadeTo/fade_yuv applied to 256 palette entries)
+ * can't fade THIS image in/out: there is no palette to fade, the pixels
+ * themselves are the colour. So the fade here is fade_yuv() applied to
+ * every one of the image's 61440 pixels, per step, streamed straight
+ * KRAM-to-KRAM -- the same per-pixel arithmetic the palette fade already
+ * uses, just against 61440 words instead of 256.
+ *
+ * No RAM copy of the source pixels: at 122880 bytes it doesn't fit the
+ * link's RAM budget (confirmed -- "PC-FX RAM overflow" with a static
+ * buffer that size). Instead the untouched original is DMA'd once into
+ * buffer 1's KRAM words (0x10000..0x1FFFF, unused this early -- nothing
+ * has rendered a real gameplay/menu frame into any of the three buffers
+ * yet), and every fade step re-reads it from there: KING's read cursor
+ * (KRAMRA) and write cursor (KRAMWA) are independent hardware registers
+ * (see pcfx_kram.h / king_kram_set_read's comment), so one pass can seek
+ * the read cursor to buffer 1 and the write cursor to buffer 0 and stream
+ * read-transform-write, no reselect between them. Costs roughly double a
+ * write-only stream's cycles (~50ms/step by the same estimate pcfx_kram.h
+ * uses for a write-only run), so a 30-step fade is ~1.5s -- more than a
+ * palette fade, still cheap in absolute terms for a one-off title screen. */
+#define TITLE_ORIGINAL_WORD (1u * KFB_PAGE_WORDS)   /* buffer 1's base */
+
+/* Chunk size for title_kram_step's read-then-write batches. King's read
+ * cursor (KRAMRA) and write cursor (KRAMWA) are independent registers, but
+ * both stream through the SAME data port (0x0E) -- king_kram_set_read()
+ * and king_kram_write_addr() each reselect it (see king_kram_set_cursor's
+ * trailing king_out_idx and read_kram's leading one). The documented-safe
+ * shape is "seek the read cursor, read A RUN, seek the write cursor, write
+ * the run back" (king_kram_set_read's own comment) -- a per-word
+ * read/write/read/write interleave reselects the port every single word
+ * instead of once per run, which is untested and not what the primitives
+ * were designed for. A small on-stack buffer keeps this a true batch
+ * without needing all 61440 words resident at once. */
+#define TITLE_CHUNK_WORDS 1024u
+
+static int s_title_ready;
+
+/* Stream one fade step: read the untouched original from buffer 1, write
+ * fade_yuv(pixel, level) to buffer 0 (BG0's CG base while in title mode),
+ * TITLE_CHUNK_WORDS at a time. */
+static void title_kram_step(int level)
+{
+    static uint16_t chunk[TITLE_CHUNK_WORDS];
+
+    for (unsigned base = 0; base < WOLF_TITLE_WORDS; base += TITLE_CHUNK_WORDS)
+    {
+        unsigned n = WOLF_TITLE_WORDS - base;
+        if (n > TITLE_CHUNK_WORDS) n = TITLE_CHUNK_WORDS;
+
+        king_kram_set_read(TITLE_ORIGINAL_WORD + base, 1);
+        for (unsigned i = 0; i < n; i++)
+            chunk[i] = read_kram();
+
+        for (unsigned i = 0; i < n; i++)
+            chunk[i] = fade_yuv(chunk[i], level);
+
+        king_kram_write_addr(base);
+        for (unsigned i = 0; i < n; i++)
+            write_kram(chunk[i]);
+    }
+}
+
+/* Load title.png's baked YUV data and fade BG0 into it over `steps` steps,
+ * switching BG0 to KING_BGMODE_64K (direct 65536-colour) for the duration.
+ * Returns 0 (screen left as it was, nothing changed) if the CD read fails --
+ * mirrors WSND_Init's policy of a missing/failed asset never blocking boot;
+ * the caller falls back to the ordinary 8bpp TITLEPIC path. */
+int WV_TitleShow(int steps)
+{
+    if (steps < 1) steps = 1;
+
+    if (!s_title_ready)
+    {
+        /* Whole CD sectors: eris_cd_read_kram does not bound the transfer
+         * (see platform/wolf_sound.c's SFX bank load for the same note). */
+        unsigned bytes = (WOLF_TITLE_BYTES + 2047u) & ~2047u;
+        if (!eris_cd_read_kram(BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN,
+                               TITLE_ORIGINAL_WORD, bytes))
+            return 0;
+        eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine */
+        s_title_ready = 1;
+    }
+
+    /* Force display to (and draw into) buffer 0's KRAM words -- unused by
+     * anything else this early (before any gameplay/menu frame has run). */
+    king_set_display_page(0);
+
+    king_set_bg_mode(KING_BGMODE_64K, 0, 0, 0);
+    king_set_bg_size(KING_BG0, KING_BGSIZE_256, KING_BGSIZE_256,
+                          KING_BGSIZE_256, KING_BGSIZE_256);
+    king_set_bat_cg_addr(KING_BG0, 0, 0);
+    king_set_scroll(KING_BG0, 0, 0);
+
+    /* Identity affine (src_x=dst_x, src_y=dst_y) -- this image is a plain
+     * 1:1 256x240 raster, none of the packed-transpose trickery
+     * king_bg0_affine_apply() sets up for the game's own renderer. The
+     * rotation MICROPROGRAM stays exactly as king_video_init() left it
+     * (needed on real hardware regardless of the coefficients used, see
+     * that function's comment) -- only the coefficients themselves change. */
+    king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
+                          KING_BGPRIO_HIDE, 1);
+    king_reg16(0x38, 0x0100);   /* A */
+    king_reg16(0x39, 0x0000);   /* B */
+    king_reg16(0x3a, 0x0000);   /* C */
+    king_reg16(0x3b, 0x0100);   /* D */
+    king_reg16(0x3c, 0x0000);   /* center X */
+    king_reg16(0x3d, 0x0000);   /* center Y */
+
+    for (int step = 1; step <= steps; step++)
+    {
+        wv_wait_vsync();
+        title_kram_step((step * WV_PALETTE_FADE_FULL) / steps);
+    }
+    return 1;
+}
+
+/* Fade the title image out over `steps` steps and restore BG0 to the
+ * ordinary packed 8bpp framebuffer mode king_video_init() set up. Safe to
+ * call even if WV_TitleShow() returned 0 (no-op: nothing to fade, and the
+ * restore below is idempotent with the mode already in place). */
+void WV_TitleHide(int steps)
+{
+    if (steps < 1) steps = 1;
+
+    if (s_title_ready)
+    {
+        for (int step = steps - 1; step >= 0; step--)
+        {
+            wv_wait_vsync();
+            title_kram_step((step * WV_PALETTE_FADE_FULL) / steps);
+        }
+    }
+
+    /* Buffers 0 and 1 just held 16bpp title pixels (faded display copy and
+     * untouched original); zero both back to index 0 before the packed
+     * 8bpp interpretation of those same bytes can be read as stray
+     * garbage by anything. */
+    king_kram_write_addr(0);
+    king_kram_fill(0, 2u * KFB_PAGE_WORDS);
+
+    king_set_bg_mode(KING_BGMODE_256_PAL, 0, 0, 0);
+    king_set_bg_size(KING_BG0, KING_BGSIZE_256, KING_BGSIZE_512,
+                          KING_BGSIZE_256, KING_BGSIZE_512);
+    king_set_bat_cg_addr(KING_BG0, 0, 0);
+    king_set_bat_cg_addr(KING_BG0SUB, 0, 0);
+    king_set_scroll(KING_BG0, 0, 0);
+    king_set_scroll(KING_BG0SUB, 0, 0);
+    king_bg0_affine_apply();   /* restores the packed-transpose coefficients */
 }
 
 /* -------------------------------------------------------------- VDC blank --

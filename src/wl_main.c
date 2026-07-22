@@ -1573,16 +1573,37 @@ static void DemoLoop()
 
             VW_UpdateScreen ();
             VL_FadeIn(0,255,pal,30);
-#else
-            VWB_DrawPic (0,0,TITLEPIC);
-            VW_UpdateScreen ();
-            VW_FadeIn();
-#endif
+
             if (IN_UserInput(TickBase*15))
             {
                 break;
             }
             VW_FadeOut();
+#else
+            /* PC-FX: the title screen alone shows assets/other/title.png at
+             * full RGB depth via a temporary KING BG0 64K-colour mode switch
+             * (platform/wolf_video.c) instead of this port's usual 256-colour
+             * palette -- see WV_TitleShow's comment. Every other screen
+             * (credits, high scores, demo, menu) stays 8bpp, so BG0 must be
+             * back in that mode before any of them draw; WV_TitleHide does
+             * that whichever way this loop leaves (start pressed, or falling
+             * through to the credits page below). Falls back to the ordinary
+             * TITLEPIC/VW_FadeIn path if the CD asset failed to load. */
+            boolean titleIsYUV = WV_TitleShow(30);
+            if (!titleIsYUV)
+            {
+                VWB_DrawPic (0,0,TITLEPIC);
+                VW_UpdateScreen ();
+                VW_FadeIn();
+            }
+
+            if (IN_UserInput(TickBase*15))
+            {
+                if (titleIsYUV) WV_TitleHide(30); else VW_FadeOut();
+                break;
+            }
+            if (titleIsYUV) WV_TitleHide(30); else VW_FadeOut();
+#endif
 //
 // credits page
 //
