@@ -30,5 +30,19 @@ SECTIONS
   }
 } INSERT AFTER .text;
 
+/* .wolf_col_hot: WallRefresh's per-column hot scalar/pointer control block
+ * (wallheight/pixelangle pointers, postsource, viewangle, midangle,
+ * finetangent[]; see src/wl_draw.c's WOLF_COLHOT). 2 KiB-aligned so the whole
+ * <2 KiB block never straddles more page boundaries than it has to, and
+ * pulled out of the generic COMMON-symbol .bss blob it would otherwise be
+ * scattered across (see bench/README.md's DRAM-data-page-penalty entry). */
+SECTIONS
+{
+  .wolf_col_hot ALIGN(2048) :
+  {
+    *(.wolf_col_hot)
+  }
+} INSERT BEFORE .bss;
+
 ASSERT(__end <= (__stack - 0x1800),
        "PC-FX RAM overflow: less than 6 KiB remains below the stack")

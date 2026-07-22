@@ -1171,3 +1171,126 @@ one it's in (already flagged as a lead in the "What the profile looks like
 now" section above) would cut *executed* branches without touching any
 function's size or address, sidestepping this pass's whole failure mode. Not
 attempted this pass (ran out of budget after the negative result above).
+
+(Editor's note: the WallRefresh binary-search idea above was landed in the
+very next pass -- see "WallRefresh binary-search quadrant dispatch" earlier
+in this file, +1.3% -- before the DRAM-data-penalty pass below started.)
+
+## 2026-07-22 pass: WOLF_COLHOT -- co-locating WallRefresh's per-column scalar/pointer block (landed, small real win)
+
+Every prior pass in this file chased the **code** half of the "2 KiB DRAM
+page penalties" section (`code-refill=13841 cyc/field`, the icache-miss-rate
+number) -- the **data** half (`data=26417 cyc/field`, ~7.4% of a field, always
+the LARGER of the two) had never been investigated. Read the emulator's own
+model first (`pcfxemu/mednafen/hw_cpu/v810/v810_cpu.c`'s `V810_RDCACHE` for
+when `v810p_ram_ifetch` is set -- only on an actual icache-miss RAM refill,
+never on a hit -- and `pcfxemu/mednafen/pcfx/mem-handler.inc`'s `RAMLPCHECK`,
+invoked from every `mem_rbyte`/`mem_rhword`/`mem_rword`/write for addresses
+<= 0x1FFFFF) to confirm exactly what the counter means before touching any
+code: `shell/emu/core.cpp` keeps **one single global "last DRAM page"
+tracker** (`RAM_LPA`, reset once at boot) shared across ALL main-RAM traffic
+-- code-fetch refills AND every ordinary data load/store alike. Any two
+back-to-back RAM accesses whose 2 KiB-aligned page differs cost +3 cycles,
+tagged "code" if the access that paid it was an icache refill, "data"
+otherwise. Since icache hits never touch `RAM_LPA` at all, in a tight
+per-column loop the "data" counter is overwhelmingly driven by how far apart
+the C code's own global/heap accesses are laid out in memory, not by
+anything algorithmic.
+
+**What the hot column touches, and where it actually lives.** `v810-nm`
+against a fresh build showed `wallheight`/`pixelangle` (both heap pointers,
+the real data SafeMalloc'd once at startup), `postsource`, `viewangle`,
+`midangle` (all tiny scalars/pointers, <=4 bytes each) sitting only ~440
+bytes apart in the link -- already accidentally fine -- but `finetangent[]`
+(3600 bytes, read every column for the ray-angle lookup) landed **5408
+bytes away** from that cluster, and `actorat`/`spotvis`/`tilemap` (large
+per-tile tables, 4-16 KB each, also touched every column via Hit*Wall) were
+scattered further still. All of these are plain (non-`static`) globals
+without initializers, i.e. **tentative definitions** -- with
+`-fdata-sections` on, GCC still folds these into the linker's default
+COMMON-symbol merging (a single generic 65 KB `.bss` blob, confirmed via
+`readelf -S`), bypassing the individual `.bss.<name>` sections
+`-fdata-sections` would otherwise give real definitions. That's *why* they
+were scattered: nothing in the source asked for adjacency, and the default
+mechanism that would normally let per-symbol sections be reordered doesn't
+apply to COMMON symbols at all.
+
+**Fix, scoped narrow.** `actorat`/`spotvis`/`tilemap` are each larger than
+one 2 KiB page on their own, so no reordering makes them stop straddling
+page boundaries -- out of scope for a quick, low-risk pass. The small
+scalar/pointer cluster plus `finetangent[]` (total 3620 bytes, spans at most
+2 pages) was in scope: `#define WOLF_COLHOT
+__attribute__((section(".wolf_col_hot")))` (src/wl_draw.c) on `wallheight`,
+`pixelangle`, `postsource`, `viewangle`, `midangle`, `finetangent[]` --
+an explicit `section` attribute forces a real, individually-placeable
+section even for a tentative definition, with zero blast radius outside
+these 6 symbols (no `-fno-common` project-wide, no touching anything else's
+layout). `platform/pcfx_hot.ld` places `.wolf_col_hot` `ALIGN(2048)`,
+`INSERT BEFORE .bss`. `v810-nm`/`readelf -S` confirmed the result: all 6
+symbols now packed into 0x47800-0x4861e (0xe24 = 3620 bytes), a single
+2 KiB-aligned PROGBITS section, replacing what was previously scattered
+across the whole 65 KB generic blob.
+
+This is a fundamentally lower-risk category of change than every prior
+code-placement attempt in this file: DRAM pages don't have a "collision"/
+aliasing concept the way a direct-mapped icache's sets do (see the
+`.pcfx_hot` and door-consolidation investigations above) -- two accesses
+either share a page or they don't, and there is no way moving one small,
+purely-additive block closer together can make some *other* pair of
+accesses newly collide the way icache-set rearrangement provably did in
+both those prior attempts.
+
+**Verification.** BENCH static-run `--screenshot` (no `--commands`, the
+project's established low-noise regression check): **byte-identical at
+fields 1400/2000/3000/3500, 3D view AND HUD strip, 0 diff pixels anywhere**
+-- stronger than the usual "benign blink artifact" result, consistent with
+this change altering no value the game ever computes, only where it lives.
+A `--commands bench/movement.cmds`-driven screenshot compare at the same
+four fields showed 1400/2000 identical but 3000/3500 diverging across most
+of the frame -- investigated and NOT a correctness bug: the program image
+grew by exactly 4096 bytes (37908480 -> 37912576, the `ALIGN(2048)`
+padding), which shifts the CD boot-load's field-count by a small, one-time
+amount (the same category of artifact the "CalcHeight leafification" entry
+above already documented, present-count shifting by a constant boot-load
+offset, not a per-frame regression); since `bench/movement.cmds` drives real
+gameplay (monsters, not just camera), a shifted start-of-gameplay field
+compounds into a materially different dynamic scene by field 3000 even
+though the *static*, camera-only regression check (which isolates exactly
+this confound, per this file's own established methodology) is perfectly
+clean. Normal (non-BENCH) build verified byte-identical at title-screen
+fields 1100/1400/2300 via matched builds (a plain re-checkout comparison,
+`pcfxemu/` is gitignored so a `git worktree` checkout needs the emulator
+binary run from outside the worktree against the worktree's own `.cue`).
+
+**Measured:** `bash bench/measure.sh` static(3000) 507 -> 508, movement
+1045 -> 1050 presents/3050 fields, **20.54 -> 20.64 fps (+0.5%)**. Small,
+but the DRAM-page-penalty profile line moved in the expected direction and
+by a materially larger margin than the fps signal's own quantization noise:
+data penalty **26417 -> 25219 cyc/field (-4.5%)**, plus icache miss-rate
+also improved (6.714% -> 6.529%) as a side effect of the smaller, more
+compact `.bss` layout pulling some hot pointers' code (which loads their
+addresses via `movhi`/`movea` pairs referencing nearby constants) into
+fewer distinct cache lines. Real, verified, same-direction across every
+signal measured -- just a small one, since only ~3.6 KB of the whole
+per-column working set was actually in scope to move.
+
+**Committed:** `<pending>` -- `Wolf3D PC-FX: co-locate WallRefresh's hot
+scalar/pointer block (WOLF_COLHOT)` (src/wl_draw.c, platform/pcfx_hot.ld).
+Milestone: `wolf-pcfx-milestones/2026-07-22_<sha>_wolf-colhot-20.64fps/`.
+
+**Best next lever:** the same `__attribute__((section(...)))` mechanism
+generalizes -- `spotvis`/`tilemap` (4 KB each) and `actorat` (16 KB) are
+each too big to fit one page alone, but placing spotvis+tilemap adjacently
+(8 KB, still touched together on nearly every Hit*Wall call) at least
+bounds their mutual crossing to a fixed, page-aligned 4-page run instead of
+wherever COMMON-merging happens to put them relative to each other and
+everything else in the 65 KB blob -- untried this pass, and unlike the
+scalar cluster here, worth a dedicated profile-verified pass of its own
+given the larger size. `finetangent[]`'s own read pattern (single index per
+column, monotonic like `pixelangle[]`) was not specifically profiled in
+isolation -- a per-symbol breakdown of which BSS blob transitions the
+`data` counter actually clears most often (not currently exposed by the
+profiler; would need a small patch to `v810_profile.c` to bucket page
+penalties by source PC, mirroring the existing icache-miss PC buckets)
+would turn the rest of this investigation from informed-guess into
+measured, the same way the icache side of this file already is.

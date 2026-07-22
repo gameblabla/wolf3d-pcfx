@@ -46,13 +46,26 @@ int fps_frames=0, fps_time=0, fps=0;
 int16_t *spanstart;
 #endif
 
-int16_t *wallheight;
+/* WOLF_COLHOT: forces these into one linker-placed, page-aligned BSS block
+ * (platform/pcfx_hot.ld's .wolf_col_hot) instead of the toolchain's default
+ * COMMON-symbol merging, which otherwise scatters them across the ~65 KB
+ * generic .bss blob alongside spotvis/tilemap/actorat -- several thousand
+ * bytes apart despite being read/written together on every WallRefresh
+ * column. See bench/README.md's DRAM-data-page-penalty entry: the emulator's
+ * page-penalty model shares ONE last-page tracker across ALL RAM traffic
+ * (code refills AND every data load/store), so any two back-to-back accesses
+ * landing on different 2 KiB pages cost +3 cyc apiece -- purely a placement
+ * question, no correctness implication (unlike icache-set aliasing, DRAM
+ * pages don't collide, they just cost more when far apart). */
+#define WOLF_COLHOT __attribute__((section(".wolf_col_hot")))
+
+int16_t *wallheight WOLF_COLHOT;
 
 //
 // math tables
 //
-short *pixelangle;
-int32_t finetangent[FINEANGLES/4];
+short *pixelangle WOLF_COLHOT;
+int32_t finetangent[FINEANGLES/4] WOLF_COLHOT;
 fixed sintable[ANGLES+ANGLES/4];
 fixed *costable = sintable+(ANGLES/4);
 
@@ -60,7 +73,7 @@ fixed *costable = sintable+(ANGLES/4);
 // refresh variables
 //
 fixed   viewx,viewy;                    // the focal point
-short   viewangle;
+short   viewangle WOLF_COLHOT;
 fixed   viewsin,viewcos;
 
 void    TransformActor (objtype *ob);
@@ -74,7 +87,7 @@ void    ScaleSkyPost();
 #endif
 
 int     postx;
-byte    *postsource;
+byte    *postsource WOLF_COLHOT;
 
 /* ---- DOS-style POST COALESCING (2026-07-22) --------------------------------
  * Restored from the original id Software DOS renderer (wolf3d/WOLFSRC/
@@ -121,7 +134,7 @@ byte    *postsourcesky;
 short    focaltx,focalty;
 longword xpartialup,xpartialdown,ypartialup,ypartialdown;
 
-short   midangle;
+short   midangle WOLF_COLHOT;
 
 word    tilehit;
 int     pixx;
