@@ -1556,3 +1556,99 @@ stepper to consume texture bytes in one forward burst per post instead of a
 backward walk interleaved with dst writes, which is a genuine algorithm
 change to this project's highest-risk hot asm and deserves its own
 dedicated, carefully-scoped pass rather than a quick follow-on here.
+
+## 2026-07-22 pass: ScalePost_Build forward-burst reorder (ruled out, no new information) + flag-stall/branch-cycle investigation (measured, NOT adopted)
+
+Two follow-ups from the pass above, HEAD `64b2e6b` throughout, **20.64 fps
+unchanged** (movement 1050/3050 fields, static(3000)=508).
+
+**Forward-burst re-check.** Read `ScalePost_Build`'s stepper
+(`platform/wolf_scalepost.S`) and `ScalePost()`'s call site (src/wl_draw.c)
+in full to check whether the "forward burst" idea flagged above is actually
+distinct from the already-reverted prefetch-copy pass. It is not: `yd`
+(`wallheight[postx]>>3`, the per-row texture step) makes the stepper's
+texel-consumption either repeat a texel (`ywcount>0`, near-wall
+magnification, zero bytes read) or step forward by one-or-more bytes via the
+do-while at `.Lt_odd_rf`/`.Lt_even_rf` (`ywcount<=0`, far-wall
+minification) -- but every `ld.b` that DOES fire strictly decrements
+`texptr` by exactly 1 from the last one. The byte-consumption order is
+*already* a plain monotonic sequential scan; there is no re-read or
+backtrack to eliminate. The only way to decouple those reads from the
+interleaved `st.h`/`out.h` writes (and thus cut the DRAM-page ping-pong) is
+to buffer the reads ahead of the writes -- exactly what the reverted
+prefetch-copy pass already implemented and measured at -16% (the buffer
+loop's own per-byte cost exceeded the occasional +3cyc penalty it
+targeted). Nothing implemented; this is a corollary of the already-documented
+finding, not new information.
+
+**Flag-stall sweep in gcc-generated code.** Fresh profile (movement run):
+flag-readers/field=23730, stalled 51.0%, stall cost 24195 cyc/field (6.76%
+of a field) -- consistent with every prior measurement in this file. Wrote a
+small script cross-referencing `v810-objdump -d` output for the whole
+per-column hot cluster (WallRefresh, ScalePost, HitVertWall, HitHorizWall,
+CalcHeight, StartVertPost, StartHorizPost -- NOT ScalePost_Build/Blast,
+already hand-scheduled) against the profiler's own stall model (a
+flag-writing op -- CMP/ADD/SUB/AND/OR/XOR/SHL/SHR/SAR and immediate forms --
+immediately followed by a Bcc, no filler in between). Result: **65 such
+sites** across those 7 functions (35 in WallRefresh alone), i.e. this is not
+a handful of missed spots -- it is v810-gcc 4.9.4's *default* codegen for
+essentially every `if`/comparison in this hot cluster. The port's scheduling
+description has no model of this V810-specific 2-cycle flag-forwarding
+hazard (confirmed by its universality: every hand-written `.S` file in this
+project has to apply the filler trick manually for exactly this reason).
+
+Read `WallRefresh`'s C source (src/wl_draw.c:1727 on) against its
+disassembly to check whether any of the 35 sites there were a cheap,
+verifiable, single-instance fix (the pattern that worked for the earlier
+quadrant-dispatch change). The two cheapest-looking candidates -- the
+`angle<0`/`angle>=ANG360` wrap-correction ifs at the top of the per-column
+loop -- turned out NOT to correspond to the first two disassembly hits
+(`1db2e`/`1db74`/`1db80`): those addresses are the outer `pixx<viewwidth`
+loop trip-count check and the pushwall back-tile bit test, not the angle
+wraps, and the loop trip-count check's "taken" (continue looping) path is
+already the overwhelmingly common case, so a polarity swap there would be a
+regression, not a win, if done blindly. The remaining sites sit inside
+`CORE LOOP!` -- the vertical/horizontal wall intersection tracer, which
+branches on ray-cast geometry that varies with map layout, angle, and
+player position; the profiler does not record per-branch taken/not-taken
+counts (only aggregate MOV/CMP/Bcc opcode totals and per-symbol/per-PC-bucket
+cycle attribution), so which specific arm of any one of these 65 branches is
+"the common case" cannot currently be answered from real data, only guessed
+from reading the C code -- exactly the kind of guess that already produced
+one reproducible regression this session (the WOLF_COLHOT extension) on a
+change that looked equally safe by inspection.
+
+**Branch-cycle (BE) share.** 9.6% of all cycles, the largest single opcode
+line item after OUT_H (floored) and LD_W. Same problem as above: the 31.2M
+BE (taken-branch) executions/run are distributed across the same
+geometry-dependent branches as the flag-stall sites, with no per-site
+frequency data available to find a concentration worth targeting.
+
+**Nothing implemented, no commit for either sub-investigation's code** (this
+section is the only artifact). HEAD unchanged from `64b2e6b`, fps unchanged
+at 20.64.
+
+**Honest assessment for a future pass:** three consecutive passes (the
+prefetch-copy revert, the WOLF_COLHOT-extension revert, and this one) have
+now independently hit the same wall -- every remaining lever this file's
+profile surfaces (DRAM data-penalty, flag-stalls, branch-cycle share) is
+diffuse across many small, game-geometry-dependent sites rather than
+concentrated in one fixable spot, and this project's own profiler doesn't
+yet record the per-branch execution statistics needed to tell a genuinely
+hot, genuinely mispredicted-polarity branch apart from a cold or
+already-correct one. **Continuing to hand-pick micro-optimizations from the
+current tooling looks unlikely to close much more of the gap to 30 fps** (20
+fps -> 20.64 fps took 4 real wins out of 9 attempts this session, all sub-1%
+each). Two more promising directions for whoever picks this up next: (1) a
+tooling investment analogous to the DRAM-penalty PC-bucketing pass -- add
+per-branch-site taken/not-taken counters to the profiler so flag-stall/BE
+candidates can be ranked by real frequency instead of guessed at from
+reading C; or (2) accept that closing a further ~45% gap needs a
+larger-scope idea outside pure instruction-level polish -- this file has
+said as much before (see the "packed pair-word KRAM writes" pass, the one
+change in this whole project's history that was worth double digits of fps
+in one move) and the remaining OUT_H floor (still ~20% of a field even
+post-packing) plus the {WallRefresh, ScalePost, Hit*Wall} icache-cluster
+footprint (846/1024 sets, no room to relocate anything, confirmed dead end)
+are the two structural costs left that no amount of per-branch polish
+touches.
