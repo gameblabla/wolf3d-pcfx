@@ -1,0 +1,373 @@
+diff --git a/src/wl_draw.c b/src/wl_draw.c
+index c9f1fb7..d443cdd 100644
+--- a/src/wl_draw.c
++++ b/src/wl_draw.c
+@@ -120,6 +120,87 @@ byte    *postsource WOLF_COLHOT;
+  * next non-matching column and, finally, by WallRefresh's own flush before
+  * DrawScaleds() runs -- see the end of WallRefresh(). */
+ int      postwidth;                     /* columns this pending post covers  */
++
++/* ---- DEFERRED POST LIST: CAST-THEN-DRAW (2026-07-22) -----------------------
++ * The V810's icache is 1 KB, direct-mapped. The per-column cast chain
++ * (WallRefresh's trace loop + Hit*Wall + CalcHeight, ~2.1 KB) and the per-post
++ * draw chain (ScalePost + ScalePost_Build + ScalePost_Blast, 832 bytes) were
++ * INTERLEAVED: Hit*Wall/Hit*Door called ScalePost() inline the moment a merged
++ * run ended, so across 256 columns the two clusters evicted each other
++ * continuously. That interleaving -- not the raw byte count -- is why the whole
++ * ~3.5 KB looked simultaneously hot; earlier passes measured a "capacity
++ * ceiling" and concluded no placement could help, which is true only while both
++ * phases run at once.
++ *
++ * So they no longer run at once. During casting the Hit* handlers just APPEND a
++ * record here (or widen the one they're extending); after WallRefresh has cast
++ * all 256 columns, DrawPosts() walks the list and runs the unchanged
++ * ScalePost -> Build -> Blast machinery over the whole batch. The draw phase's
++ * 832 bytes then fit entirely in the icache and stay resident for the batch,
++ * and the cast phase's working set drops to what the trace loop alone needs.
++ *
++ * The Start*Post handlers write straight into the record instead of into
++ * postx/postwidth/postsource, so the merge path (84% of columns) is one
++ * increment through s_curpost and the flush call vanishes from the cast path
++ * entirely. (Keeping `postwidth` as the merge counter and stamping it into the
++ * record once per post from the cold open path was tried instead, and measured
++ * WORSE on both signals -- static 534 -> 524, movement 20.05 -> 19.83 fps -- so
++ * the pointer chase is cheaper here than the extra cold-path branch and store.)
++ *
++ * DrawPosts() re-publishes each record into postx/postwidth/postsource before
++ * calling ScalePost(), which is therefore byte-for-byte unchanged -- as is all
++ * of platform/wolf_scalepost.S.
++ *
++ * ORDERING: posts are appended in ascending pixx and drawn in list order, i.e.
++ * left-to-right exactly as before, and still entirely before DrawScaleds().
++ * Only the interleaving of KRAM writes WITHIN the wall pass changes; the final
++ * frame contents are identical.
++ *
++ * LIFETIME: `source` is a texture-page pointer from PM_GetWallPage()/
++ * PM_GetPage(), and must survive from cast time to draw time. It does: this
++ * port has no demand paging behind those (see id_pm.h) -- PM_LoadLevelPages
++ * fills the tables once and every page stays resident for the whole level, so
++ * a pointer taken during casting is still valid at the end of the same frame. */
++#ifdef USE_SKYWALLPARALLAX
++/* postsourcesky is derived per-post from the texture offset, so it would have
++ * to become a list field (or be recomputed in DrawPosts) before this can be
++ * turned on. Not defined in this port -- see src/version.h. */
++#error "USE_SKYWALLPARALLAX needs postsourcesky carried through the post list"
++#endif
++
++typedef struct
++{
++    int16_t  x;                         /* first screen column of the post   */
++    int16_t  width;                     /* columns it covers                 */
++    byte    *source;                    /* texture column (see LIFETIME)     */
++    int16_t  page;                      /* VSWAP page it came from (M2)      */
++    int16_t  pad;
++} postrec_t;
++
++/* One entry per post; a frame can emit at most one per screen column. */
++static postrec_t  s_postlist[WV_SCREEN_WIDTH];
++static int        s_postcount;
++static postrec_t *s_curpost;            /* the post being widened, if any    */
++
++/* ---- MILESTONE 2: DRAW THE BATCH BUCKETED BY TEXTURE PAGE ------------------
++ * Once posts are a list rather than an inline call, their draw ORDER is free:
++ * posts cover disjoint column ranges, so nothing overlaps and any permutation
++ * produces the identical frame. Screen order interleaves texture pages roughly
++ * at random (adjacent columns often hit different walls), and each 4 KB VSWAP
++ * page spans two of the 2 KiB DRAM pages the bus penalty is charged against.
++ * Drawing all posts of one page consecutively keeps ScalePost_Build's texel
++ * loads on one DRAM page across the whole run.
++ *
++ * A counting sort over the page index, not a comparison sort: page numbers are
++ * dense in [0, PMSpriteStart), the pass is O(posts) plus a fixed 128-entry
++ * sweep, and it is stable, so posts within a page still run left-to-right. */
++#ifndef WOLF_POST_BUCKET
++#define WOLF_POST_BUCKET 0              /* -DWOLF_POST_BUCKET=0 to A/B M1 alone */
++#endif
++#define POST_NUMPAGES   128             /* >= PMSpriteStart (106), power of 2 */
++static uint16_t s_pagecount[POST_NUMPAGES];
++static int16_t  s_postorder[WV_SCREEN_WIDTH];
++
+ static int   lastside = -1;
+ static int   lastintercept;
+ static word  lasttilehit;
+@@ -548,6 +629,69 @@ void ScalePost (void)
+ #endif
+ }
+ 
++/*
++===================
++=
++= DrawPosts
++=
++= Draw phase of WallRefresh's cast-then-draw split (see postrec_t above).
++= Republishes each recorded post into the globals ScalePost() reads, then runs
++= it. Deliberately placed immediately after ScalePost() so the whole draw
++= cluster -- DrawPosts + ScalePost + the two asm halves -- occupies one
++= contiguous, sub-1KB stretch of text.
++=
++===================
++*/
++static __attribute__((noinline)) void DrawPosts (void)
++{
++    int i, n = s_postcount;
++
++#if WOLF_POST_BUCKET
++    /* Counting sort into s_postorder, keyed on the VSWAP page (see M2 comment
++     * near s_pagecount). Only the pages this frame actually used are cleared
++     * again afterwards, so the fixed cost is the 128-entry prefix sweep. */
++    {
++        int run = 0;
++
++        for (i = 0; i < n; i++)
++            s_pagecount[s_postlist[i].page]++;
++
++        for (i = 0; i < POST_NUMPAGES; i++)
++        {
++            uint16_t c = s_pagecount[i];
++            s_pagecount[i] = (uint16_t)run;     /* -> this page's write cursor */
++            run += c;
++        }
++
++        for (i = 0; i < n; i++)
++            s_postorder[s_pagecount[s_postlist[i].page]++] = (int16_t)i;
++
++        for (i = 0; i < POST_NUMPAGES; i++)
++            s_pagecount[i] = 0;
++    }
++#endif
++
++    for (i = 0; i < n; i++)
++    {
++        const postrec_t *p;
++
++        /* Valid poll site: ScalePost re-seeks its own KRAM cursor, and the
++         * previous post closed its run (same contract as the per-column tick
++         * this replaces -- see pcfx_present.h and WallRefresh's cast loop). */
++        pcfx_present_tick();
++
++#if WOLF_POST_BUCKET
++        p = &s_postlist[s_postorder[i]];
++#else
++        p = &s_postlist[i];
++#endif
++        postx      = p->x;
++        postwidth  = p->width;
++        postsource = p->source;
++        ScalePost ();
++    }
++}
++
+ #ifdef USE_SKYWALLPARALLAX
+ /* PC-FX: see ScalePost's comment -- same pair-word column walk under the
+  * PACKED layout (one out.h per two rows, odd-row edges merged against the
+@@ -640,6 +784,7 @@ void ScaleSkyPost (void)
+ static __attribute__((noinline)) void StartVertPost (int texture)
+ {
+     int wallpic;
++    postrec_t *p;
+ 
+     lastside = 1;
+     lastintercept = xtile;
+@@ -647,8 +792,10 @@ static __attribute__((noinline)) void StartVertPost (int texture)
+     lasttexture = texture;
+ 
+     wallheight[pixx] = CalcHeight();
+-    postx = pixx;
+-    postwidth = 1;
++    p = &s_postlist[s_postcount++];
++    s_curpost = p;
++    p->x = (int16_t)pixx;
++    p->width = 1;
+ 
+     if (tilehit & BIT_WALL)
+     {
+@@ -663,10 +810,8 @@ static __attribute__((noinline)) void StartVertPost (int texture)
+     else
+         wallpic = vertwall[tilehit];
+ 
+-    postsource = PM_GetWallPage(wallpic) + texture;
+-#ifdef USE_SKYWALLPARALLAX
+-    postsourcesky = postsource - texture;
+-#endif
++    p->page = (int16_t)wallpic;
++    p->source = PM_GetWallPage(wallpic) + texture;
+ }
+ 
+ void HitVertWall (void)
+@@ -686,11 +831,9 @@ void HitVertWall (void)
+     {
+         /* same texture column of the same wall face -- widen the pending post */
+         wallheight[pixx] = wallheight[pixx - 1];
+-        postwidth++;
++        s_curpost->width++;
+         return;
+     }
+-    if (lastside != -1)
+-        ScalePost ();                   /* flush the post this one ends */
+ 
+     StartVertPost (texture);
+ }
+@@ -711,6 +854,7 @@ void HitVertWall (void)
+ static __attribute__((noinline)) void StartHorizPost (int texture)
+ {
+     int wallpic;
++    postrec_t *p;
+ 
+     lastside = 0;
+     lastintercept = ytile;
+@@ -718,8 +862,10 @@ static __attribute__((noinline)) void StartHorizPost (int texture)
+     lasttexture = texture;
+ 
+     wallheight[pixx] = CalcHeight();
+-    postx = pixx;
+-    postwidth = 1;
++    p = &s_postlist[s_postcount++];
++    s_curpost = p;
++    p->x = (int16_t)pixx;
++    p->width = 1;
+ 
+     if (tilehit & BIT_WALL)
+     {
+@@ -734,10 +880,8 @@ static __attribute__((noinline)) void StartHorizPost (int texture)
+     else
+         wallpic = horizwall[tilehit];
+ 
+-    postsource = PM_GetWallPage(wallpic) + texture;
+-#ifdef USE_SKYWALLPARALLAX
+-    postsourcesky = postsource - texture;
+-#endif
++    p->page = (int16_t)wallpic;
++    p->source = PM_GetWallPage(wallpic) + texture;
+ }
+ 
+ void HitHorizWall (void)
+@@ -755,11 +899,9 @@ void HitHorizWall (void)
+         && lasttexture == texture)
+     {
+         wallheight[pixx] = wallheight[pixx - 1];
+-        postwidth++;
++        s_curpost->width++;
+         return;
+     }
+-    if (lastside != -1)
+-        ScalePost ();
+ 
+     StartHorizPost (texture);
+ }
+@@ -779,6 +921,7 @@ void HitHorizDoor (void)
+     int doorpage;
+     int doornum;
+     int texture;
++    postrec_t *p;
+ 
+     doornum = tilehit & ~BIT_DOOR;
+     texture = ((xintercept - doorobjlist[doornum].position) >> FIXED2TEXSHIFT) & TEXTUREMASK;
+@@ -786,19 +929,19 @@ void HitHorizDoor (void)
+     if (lastside == 2 && lasttilehit == tilehit && lasttexture == texture)
+     {
+         wallheight[pixx] = wallheight[pixx - 1];
+-        postwidth++;
++        s_curpost->width++;
+         return;
+     }
+-    if (lastside != -1)
+-        ScalePost ();
+ 
+     lastside = 2;
+     lasttilehit = tilehit;
+     lasttexture = texture;
+ 
+     wallheight[pixx] = CalcHeight();
+-    postx = pixx;
+-    postwidth = 1;
++    p = &s_postlist[s_postcount++];
++    s_curpost = p;
++    p->x = (int16_t)pixx;
++    p->width = 1;
+ 
+     switch (doorobjlist[doornum].lock)
+     {
+@@ -818,7 +961,8 @@ void HitHorizDoor (void)
+             break;
+     }
+ 
+-    postsource = PM_GetPage(doorpage) + texture;
++    p->page = (int16_t)doorpage;
++    p->source = PM_GetPage(doorpage) + texture;
+ }
+ 
+ //==========================================================================
+@@ -836,6 +980,7 @@ void HitVertDoor (void)
+     int doorpage;
+     int doornum;
+     int texture;
++    postrec_t *p;
+ 
+     doornum = tilehit & ~BIT_DOOR;
+     texture = ((yintercept - doorobjlist[doornum].position) >> FIXED2TEXSHIFT) & TEXTUREMASK;
+@@ -843,19 +988,19 @@ void HitVertDoor (void)
+     if (lastside == 2 && lasttilehit == tilehit && lasttexture == texture)
+     {
+         wallheight[pixx] = wallheight[pixx - 1];
+-        postwidth++;
++        s_curpost->width++;
+         return;
+     }
+-    if (lastside != -1)
+-        ScalePost ();
+ 
+     lastside = 2;
+     lasttilehit = tilehit;
+     lasttexture = texture;
+ 
+     wallheight[pixx] = CalcHeight();
+-    postx = pixx;
+-    postwidth = 1;
++    p = &s_postlist[s_postcount++];
++    s_curpost = p;
++    p->x = (int16_t)pixx;
++    p->width = 1;
+ 
+     switch (doorobjlist[doornum].lock)
+     {
+@@ -875,7 +1020,8 @@ void HitVertDoor (void)
+             break;
+     }
+ 
+-    postsource = PM_GetPage(doorpage) + texture;
++    p->page = (int16_t)doorpage;
++    p->source = PM_GetPage(doorpage) + texture;
+ }
+ 
+ //==========================================================================
+@@ -1731,6 +1877,7 @@ void WallRefresh (void)
+     longword  xpartial,ypartial;
+ 
+     lastside = -1;                      /* no post pending -- see postwidth */
++    s_postcount = 0;                    /* start this frame's post list      */
+ 
+     for (pixx = 0; pixx < viewwidth; pixx++)
+     {
+@@ -1944,14 +2091,14 @@ passhoriz:
+         }
+     }
+ 
+-    /* Flush the last pending post of the frame. Must happen before
+-     * DrawScaleds() so sprites still composite over finished wall columns
+-     * (see the post-coalescing comment near postwidth). */
+-    if (lastside != -1)
+-    {
+-        ScalePost ();
+-        lastside = -1;
+-    }
++    /* Casting is done; nothing has been drawn yet. Run the whole batch now --
++     * the draw phase's 832 bytes of code stay icache-resident across every
++     * post instead of being evicted by the trace loop between them (see the
++     * deferred-post-list comment near postrec_t). Still entirely before
++     * DrawScaleds(), so sprites composite over finished wall columns exactly
++     * as they did when posts were drawn inline. */
++    lastside = -1;
++    DrawPosts ();
+ }
+ 
+ 

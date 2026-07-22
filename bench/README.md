@@ -1971,3 +1971,137 @@ above, or revisiting one of the two constraints the original directive
 fixed in place (resolution/overdraw, or accepting a different
 image-quality tradeoff), not further micro-passes in the style already
 tried.
+
+## 2026-07-22 pass: cast-then-draw split via a deferred post list (measured, NOT adopted)
+
+**The claim this pass set out to test.** The preceding entry concluded the hot
+cluster is a *capacity* problem: ~3586 bytes of simultaneously-hot code against
+a 1 KB direct-mapped icache, therefore no placement can avoid aliasing, and only
+a from-scratch ray-cast rewrite remains. That arithmetic is right but assumes
+all of that code has to be resident *at the same time*, and it only is because
+of how the frame is orchestrated: `HitVertWall`/`HitHorizWall`/`Hit*Door` called
+`ScalePost()` inline the moment a merged run ended (wl_draw.c:693, :762), so
+across 256 columns the trace loop and the whole scale/blast pipeline evicted
+each other continuously. The entire `ScalePost` pipeline is only 832 bytes --
+it *fits* -- so the fix on paper is to stop running the two phases at once.
+
+**What was built.** Three milestones, all implemented; the full patch is kept in
+`bench/deferred-post-list.patch` (373 lines, wl_draw.c only -- no asm touched).
+
+- **M1, deferred post list.** The `Hit*` handlers no longer draw. They append
+  `{x, width, source}` to a per-frame `s_postlist[]` (8 bytes/entry, <=256
+  entries) -- `Start*Post` writes the record, the 84%-of-columns merge path just
+  bumps `s_curpost->width`. After `WallRefresh` casts all 256 columns, a new
+  `DrawPosts()` walks the list, republishes each record into
+  `postx`/`postwidth`/`postsource` and calls the **unchanged** `ScalePost()`.
+  `wallheight[]` is already a persistent per-column global, so heights need no
+  copying. `postsource` lifetime is safe: `PM_GetWallPage`/`PM_GetPage` have no
+  demand paging behind them in this port (see id_pm.h), pages stay resident for
+  the whole level.
+- **M2, bucket the batch by texture page.** Once posts are a list their draw
+  order is free (posts cover disjoint column ranges, so any permutation gives
+  the identical frame). A stable counting sort over the VSWAP page index --
+  dense in [0,106), O(posts) plus a fixed 128-entry sweep -- groups all posts of
+  one page together so `ScalePost_Build`'s texel loads stay on one DRAM page.
+- **M3, keep the cast phase small.** Partly free: with `ScalePost` gone from the
+  per-column path `WallRefresh` shrank 1978 -> 1442 bytes.
+
+**One implementation trap worth recording.** `DrawPosts` is `static` with a
+single caller, so gcc inlined it straight back into `WallRefresh` (1446 -> 1978
+bytes) -- putting the draw loop back inside the cast function and defeating the
+entire point, while still measuring "better than baseline" and thus looking
+like a success. `__attribute__((noinline))` is *load-bearing* here, not a hint:
+with it, `_ScalePost` (0x1a0) and `_DrawPosts` (0x100) link back-to-back at
+0x1c0c8/0x1c268, i.e. the intended contiguous 672-byte draw cluster, and
+`WallRefresh` returns to its baseline 1442 bytes. Static presents went 512 ->
+519 from that one attribute alone.
+
+**The mechanism works exactly as predicted.** Static run (3000 fields, frozen
+geometry -- the same-workload comparison), baseline `21a0f92` vs M1+M2:
+
+| | baseline | deferred | |
+|---|---|---|---|
+| icache miss-rate | 8.525% | 6.463% | |
+| icache misses/field | 14766 | 11880 | **-19.5%** |
+| code-refill penalty | 17520 cyc/field | 13864 | **-20.9%** |
+| DRAM data penalty | 26411 cyc/field | 25518 | -3.4% |
+| total bus penalty | 43931 (12.27% of a field) | 39382 (11.00%) | -10.4% |
+| CPI (mean) | 2.821 | 2.669 | -5.4% |
+| instructions/field | 126882 | 134095 | **+5.7%** |
+
+So the "capacity ceiling" reading is refuted on its own terms: de-interleaving
+the two phases removes a fifth of the renderer's icache misses without touching
+a byte of `wolf_scalepost.S`. That question is now settled.
+
+**But it does not convert, and on the real workload it goes backwards.**
+
+| build | static(3000) | movement fps |
+|---|---|---|
+| baseline `21a0f92` | 508 | **20.64** |
+| M1 only | 519 (+2.2%) | 19.55 (-5.3%) |
+| M1 + M2 | 519 (+2.2%) | 19.18 (-7.1%) |
+
+M2 adds nothing over M1 on the static signal and costs 0.4 fps on movement --
+the counting sort's fixed sweep is not repaid, so bucketing is dead on its own
+account regardless of M1's fate.
+
+**Ruling out the movement run's known confound.** A build that changes fps walks
+a *different trajectory* (movement integrates per rendered frame, so a different
+frame count means different rounding), and screenshot diffing confirmed it:
+63% of pixels differ at movement field 3000. That makes the headline movement
+number partly a different-workload comparison, so it was checked against an
+early window, before divergence can accumulate:
+
+| field window | baseline | M1 | |
+|---|---|---|---|
+| 1300 -> 1500 | 51 | 52 | +2.0% |
+| 1500 -> 1700 | 65 | 63 | -3.1% |
+| 1700 -> 1900 | 69 | 66 | -4.3% |
+| 1900 -> 2300 | 134 | 131 | -2.2% |
+| 2300 -> 2700 | 130 | 127 | -2.3% |
+
+The first window (still near-static) reproduces the +2% static win; the loss
+appears as soon as the view starts turning and never recovers. So the
+regression is **real, not a trajectory artifact**.
+
+**Why the icache win doesn't pay.** The trade is +5.7% instructions for -19.5%
+icache misses. The misses were worth ~4550 cyc/field (1.27% of a field); the
+extra bookkeeping -- appending a record per post, republishing three globals per
+post in `DrawPosts`, the pointer chase on the merge path -- costs more than
+that. And the balance gets *worse* exactly when it needs to be better: turning
+raises the post count and lowers the 84% merge rate, so per-post overhead is
+paid more often while the cast phase's icache benefit shrinks. The static scene
+is the one case where post count is low enough for the trade to net out.
+
+(Two variants of the merge path were measured, since it runs on 84% of columns.
+Keeping `postwidth` as the hot scalar and stamping it into the record once per
+post from the cold open path was *worse* than the pointer chase -- static
+534 -> 524, movement 20.05 -> 19.83 on the then-current builds -- so the extra
+cold-path branch and store outweighs what the indirection costs.)
+
+**Correctness gate (passed).** The 3D view is pixel-exact: 0 differing pixels in
+rows 0-199 at static fields 1400/2000/3000 against a matched baseline build.
+The only delta is a 22x23 box at x8-29,y217-239, inside the STATUSLINES=40
+status bar -- the on-screen counter, which necessarily differs when fps does.
+Reordering KRAM writes within the frame is therefore confirmed safe, and M2's
+free-reordering argument (disjoint column ranges) holds in practice.
+
+**A bug this pass nearly shipped, as a methodology note.** The first cut left
+`HitVertDoor` still assigning the `postsource` global instead of the record,
+so vertical doors drew from a NULL `source` (the list is static, hence
+zero-initialized -- garbage pixels, no crash). It measured *better* than the
+truth on both signals (static 534, movement 20.05) because it was skipping real
+texture fetches. It was caught only when adding M2's page field forced an audit
+of every `postsource` assignment site, not by any benchmark. When a refactor
+moves a global into a record, grep for every write to the old global before
+trusting a single number.
+
+**Not adopted.** Reverted to `21a0f92`; the patch is preserved in
+`bench/deferred-post-list.patch` should the balance ever shift (it would need
+the per-post republish and append to get much cheaper, e.g. `ScalePost` taking
+the record pointer directly instead of round-tripping through three globals).
+The one durable result is the refutation above: the hot cluster is *not* an
+unfixable capacity ceiling -- the interleaving really was worth 19.5% of the
+renderer's icache misses -- but on this machine that headroom is smaller than
+the bookkeeping needed to claim it, which keeps the honest remaining levers
+where the previous entry put them: workload-side (overdraw/resolution).
