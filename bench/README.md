@@ -1294,3 +1294,102 @@ profiler; would need a small patch to `v810_profile.c` to bucket page
 penalties by source PC, mirroring the existing icache-miss PC buckets)
 would turn the rest of this investigation from informed-guess into
 measured, the same way the icache side of this file already is.
+
+## 2026-07-22 pass: PC-bucketed DRAM data-penalty profiling, and what it found (tooling landed locally; no wolf_pcfx code change this pass)
+
+Starting point: HEAD `d0acb9e`, **20.64 fps** (movement 1050/3050 fields,
+static 508/3000). Following up on the previous pass's own "best next
+lever" note above -- it explicitly flagged that the DRAM `data` page
+penalty (25219 cyc/field, ~7.4% of a field) had no per-PC breakdown, so
+every prior investigation of it (including the WOLF_COLHOT pass) had to
+guess targets via `v810-nm` address proximity rather than measure them
+directly.
+
+**Tooling added (`pcfxemu/`, NOT part of this git repo -- see caveat
+below): PC-bucketed attribution for the DRAM data-page penalty**, mirroring
+the existing icache-miss histogram. `mednafen/hw_cpu/v810/v810_profile.{c,h}`
+gained a second 32-byte-bucket histogram (`v810p_pc_datapen[]`) alongside
+the existing cycle/icache-miss ones, populated from `shell/emu/core.c`'s
+`RAMLPCHECK`/`RAMLP_PROFILE_PEN` macro (the exact mechanism traced by the
+prior pass: a single global `RAM_LPA` last-touched-page tracker, shared
+between icache-refill reads and ordinary data loads/stores, charging +3 cyc
+on any page change). New env var `V810_PROF_DRAM_OUT` writes this
+histogram to CSV, independent of the existing `V810_PROF_OUT`.
+
+**The non-obvious finding that came out of building this: the "data"
+counter itself is contaminated by icache activity, and the tool had to be
+extended a second time to separate the two.** Because `RAM_LPA` is one
+shared tracker, a data access immediately following an icache-miss refill
+registers as a "data" page-change even though the actual cause was the
+*code* fetch, not the data access pattern -- exactly mirroring the already
+-documented "code-refill after-DATA (ping-pong, unfixable)" case, just
+with the roles reversed. Added the mirror-image split (`v810p_dram_data_
+after_code` / `_after_data`, plus a second per-PC histogram column
+`datapen_after_data` isolating only the genuinely data-triggered subset)
+to quantify this before trusting the raw number. Result, movement run
+(1300-4350 fields... actually the full 0-4350 run, matching the existing
+profile methodology): of 36,452,997 total "data" page-change events,
+**48.6% (17.7M) are icache-refill-induced (not fixable by data layout at
+all)**, and only **51.3% (18.7M) are genuine data-to-data thrash** -- i.e.
+the addressable ceiling for any data-placement fix is at most half of the
+raw 25219 cyc/field the summary line reports, not the whole thing.
+
+**Per-symbol breakdown of the genuine (after-DATA) subset** (top of 20):
+
+    _ScalePost_Build   11,079,797 events  59.20% of all genuine data-thrash
+    _WallRefresh        3,585,772 events  19.16%
+    _HitVertWall         1,108,314 events   5.92%
+    _lz4_depack            853,726 events   4.56%  (boot-only, not per-frame)
+    _DrawScaleds            611,281 events   3.27%
+    _HitHorizWall           293,974 events   1.57%
+
+**`ScalePost_Build` alone is 59% of ALL genuinely-fixable data-page-thrash
+in the whole movement run** -- a single, precisely measured target, not a
+guess. Root cause (read from `platform/wolf_scalepost.S`, not yet changed):
+the texel stepper alternates `ld.b [texptr]` (walking a 64-byte VSWAP
+texture column, effectively unrelated address per call) with `st.h [dst]`
+(the caller's small, page-local RAM word buffer) on almost every step for
+steep/near walls -- a genuine read-page/write-page ping-pong, once per
+texel transition, for the whole column. Theoretical ceiling if fully
+eliminated: 11,079,797 events x 3 cyc / 4350 frames = **7643 cyc/field
+(2.14% of a field)** -- real, but not eliminable by placement tricks (the
+two pages involved are fundamentally different every call); would need a
+prefetch-the-whole-column-into-a-local-buffer restructure of
+`ScalePost_Build` (up to 64 bytes, TEXTURESIZE, fits easily in one page or
+even the existing `dst` buffer's own page) so the row loop reads only from
+already-page-local memory after one priming burst read, replacing N
+scattered read/write alternations with 1 sequential read + N page-local
+writes.
+
+**Not attempted this pass** -- this is a real rewrite of the same hand-
+scheduled hot loop `ScalePost_Build`/`ScalePost_Blast` already occupy
+(58% of RAM-code cycles per the 2026-07-22 post-coalescing pass above),
+with the same category of correctness risk (texture-exhaustion edge
+cases, parity bookkeeping, r20+ register-safety) that pass's own header
+comment warns about, and deserves its own dedicated profile-verified pass
+with the full screenshot methodology, not a rushed addition at the end of
+a tooling pass.
+
+**Caveat: the profiler patch is NOT part of this git repository.**
+`pcfxemu/` is untracked here (confirmed via `git status`/`git log --
+pcfxemu`, empty) -- it is a working copy of the sibling
+`/home/anonymous/Documents/DEV/DoomPCFX/pcfxemu` checkout, not vendored
+into wolf-pcfx. The three edited files are `mednafen/hw_cpu/v810/
+v810_profile.h`, `mednafen/hw_cpu/v810/v810_profile.c`, and `shell/emu/
+core.c` (only the `RAMLP_PROFILE_PEN` macro and its externs) -- a future
+pass reusing this tool needs to re-apply those edits (or persist them in
+whatever repo actually owns `pcfxemu/`) before `V810_PROF_DRAM_OUT` will
+exist; `PROFILE=1` builds without the patch still work exactly as before
+(the addition is purely additive, gated the same way the existing
+histogram is).
+
+**Where this leaves the 30 fps goal:** still 20.64 fps (unchanged --
+no wolf_pcfx code touched this pass). But the DRAM-data-penalty
+investigation the previous two passes both flagged as needing better
+tooling now has one, and it turned a genuine "spend a pass moving
+spotvis/tilemap around and hope" plan into a precisely quantified, ranked
+target list: `ScalePost_Build`'s texptr/dst ping-pong first (2.14% of a
+field ceiling, single-symbol, root cause understood), then `WallRefresh`
+(19% of the genuine total, likely `tilemap`/`spotvis`/`actorat` per the
+prior pass's hypothesis, not yet individually confirmed), well ahead of
+anything else on the list.
