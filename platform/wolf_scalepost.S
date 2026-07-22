@@ -112,36 +112,68 @@
 	.align 2
 	.global	_ScalePost_Build
 	.global	_ScalePost_Blast
-	.global	_ScalePost_Zero
 
 _ScalePost_Build:
 	/* r6=botrow  r7=toprow  r8=ywcount  r9=yd
-	   stack: 0[sp]=texptr  4[sp]=remaining  8[sp]=row_start(unused)
-	          12[sp]=dst
-	   returns: the number of BAND words emitted, in r10.
-
-	   2026-07-23, ZERO-FILL ELISION: this routine no longer emits the
-	   column's floor/ceiling zero words at all -- neither to KRAM nor to
-	   the RAM buffer. It emits only the WALL BAND: the run of pair words
-	   containing at least one wall texel. The caller pre-seeks the KRAM
-	   write cursor to the band's first word (colbase + (botrow >> 1),
-	   increment -1) and uses the returned word count to drive both
-	   ScalePost_Blast and the per-column delta clears -- see ScalePost()
-	   in src/wl_draw.c for why the elided words are already zero.
-
-	   Note the band's two boundary words are still emitted HERE, not by a
-	   fill: if botrow is even, the word holding row botrow also holds the
-	   fill row botrow+1, and the texel path enters at .Lt_even with
-	   pending = 0, so it writes (texel << 8) | 0 -- correct. The same
-	   holds at the top via .Lex_pending's closing (0 << 8) | pending.
-	   Every word this routine writes therefore contains a texel, and
-	   every word it skips is entirely floor/ceiling. */
+	   stack: 0[sp]=texptr  4[sp]=remaining  8[sp]=row_start */
+	ld.w	8[sp], r10		/* r10 = row_start (odd)                 */
 	ld.w	0[sp], r11		/* r11 = texptr                          */
 	ld.w	4[sp], r12		/* r12 = remaining                       */
 	ld.w	12[sp], r16		/* r16 = dst (RAM word buffer)           */
-	mov	r16, r17		/* r17 = dst base, for the band count    */
 
-	/* ---- texture-section entry ----
+	mov	r10, r17
+	sub	r6, r17			/* n1 = row_start - botrow  (bytes)      */
+	shr	1, r17			/* full zero WORDS in the bottom fill    */
+	mov	r0, r19			/* phase 0: texture section after fill   */
+	br	.Lfill			/* bottom fill; if botrow is EVEN, n1 is
+					   odd and the dropped half-word is the
+					   pending zero low byte at row botrow+1
+					   (r18 is loaded with 0 at .Ltex_entry) */
+
+	/* ---- shared zero-WORD fill: ONE copy, entered three times by branch
+	 * (not call). r17 = word count, unrolled 8x. ---- */
+.Lfill:
+.Lfill_bulk:
+	cmp	8, r17
+	blt	.Lfill_tailcheck
+	st.h	r0, 0[r16]
+	out.h	r0, 0x604[r0]
+	st.h	r0, 2[r16]
+	out.h	r0, 0x604[r0]
+	st.h	r0, 4[r16]
+	out.h	r0, 0x604[r0]
+	st.h	r0, 6[r16]
+	out.h	r0, 0x604[r0]
+	st.h	r0, 8[r16]
+	out.h	r0, 0x604[r0]
+	st.h	r0, 10[r16]
+	out.h	r0, 0x604[r0]
+	st.h	r0, 12[r16]
+	out.h	r0, 0x604[r0]
+	st.h	r0, 14[r16]
+	out.h	r0, 0x604[r0]
+	addi	16, r16, r16		/* NOT `add 16,r16`: V810's ADD imm form
+					 * is a 5-bit SIGNED field (-16..+15), so 16
+					 * silently assembles as -16. Use the
+					 * 16-bit-immediate ADDI form.            */
+	add	-8, r17
+	br	.Lfill_bulk
+
+.Lfill_tailcheck:
+	cmp	0, r17
+	ble	.Lfill_done
+.Lfill_tail:
+	st.h	r0, 0[r16]
+	out.h	r0, 0x604[r0]
+	add	2, r16
+	add	-1, r17
+	bgt	.Lfill_tail
+
+.Lfill_done:
+	cmp	0, r19			/* phase != 0 -> that was the TOP fill:  */
+	bne	.Lret			/* whole column done, return             */
+
+	/* ---- texture-section entry (phase 0 fill just finished) ----
 	 * r10 becomes row MINUS toprow, not the raw row. The loop's two
 	 * "have we reached the top of the post yet" tests were each a
 	 * `add -1,r10 / cmp r7,r10 / filler / Bcc` quartet; biasing the
@@ -166,13 +198,13 @@ _ScalePost_Build:
 	bne	.Lt_odd			/* botrow odd -> open a fresh word       */
 	br	.Lt_even		/* botrow even -> complete pending(=0)   */
 
-	/* No texel run at all: every row of this column is floor/ceiling, so
-	 * the band is EMPTY and nothing is written. (Before zero-fill elision
-	 * this path dispatched into the shared fill to zero rows botrow..0;
-	 * those words are now left to the caller's delta clear.) */
+	/* No texel run: rows botrow..0 are all zero. Dispatch on parity. */
 .Lskip_tex:
-	mov	r0, r10			/* return 0 band words                   */
-	jmp	[r31]
+	andi	1, r10, r15
+	sub	r7, r10			/* same biased convention as the loop    */
+	cmp	0, r15
+	bne	.Lex_fresh		/* odd row next: plain zero words        */
+	br	.Lex_pending		/* even row next: close pending first    */
 
 	/* ---- wall-texel stepper, unrolled 2x by row parity ---- */
 .Lt_odd:				/* emit ODD row: stash the low byte      */
@@ -233,21 +265,25 @@ _ScalePost_Build:
 	add	-1, r10			/* next-to-emit = the odd row below       */
 	br	.Lex_fresh
 
-	/* ---- band exits: the top zero-fill is elided, so both paths just
-	 * return the band's word count. .Lex_pending still owes ONE write --
-	 * the word that holds the final texel in its low byte and a
-	 * floor/ceiling row in its high byte -- which belongs to the band. */
+	/* ---- top-fill entries ---- */
 .Lex_pending:				/* r10 = next row - toprow, EVEN row      */
 	st.h	r18, 0[r16]		/* close the word: (0<<8) | pending       */
 	out.h	r18, 0x604[r0]
 	add	2, r16
-	/* fall through */
+	add	r7, r10			/* un-bias: back to the real row number   */
+	mov	r10, r17
+	shr	1, r17			/* r10/2 full zero words remain           */
+	mov	1, r19			/* final fill -> return after             */
+	br	.Lfill
 
-.Lex_fresh:				/* word already complete                  */
+.Lex_fresh:				/* r10 = next row - toprow, ODD (or -1)   */
+	add	r7, r10			/* un-bias: back to the real row number   */
+	addi	1, r10, r17
+	shr	1, r17			/* (r10+1)/2 zero words (0 when r10=-1)   */
+	mov	1, r19
+	br	.Lfill
+
 .Lret:
-	mov	r16, r10
-	sub	r17, r10		/* bytes written into the RAM buffer      */
-	shr	1, r10			/* -> band words (the return value)       */
 	jmp	[r31]
 
 /* ---------------------------------------------------------------------------
@@ -256,123 +292,36 @@ _ScalePost_Build:
  * Stream a column built by ScalePost_Build into KRAM through the already-seeked
  * write cursor (caller does FB_at(start, -1)). Reads the buffer 32 bits at a
  * time -- src is 4-byte aligned and the low half is the earlier word, which is
- * the one that must be emitted first.
+ * the one that must be emitted first -- and is unrolled 4 words deep, so the
+ * per-word cost is one out.h plus ~0.4 of an instruction. nwords must be a
+ * nonzero multiple of 8 (it is viewheight/2 = 120).
  *
- * nwords is the BAND word count returned by ScalePost_Build, so since
- * zero-fill elision it is an arbitrary count >= 0, not the old fixed
- * viewheight/2. Three tiers: an 8-word unrolled bulk loop, a 2-word pair
- * loop, and a single-word ld.h/out.h tail for an odd count. src stays
- * 4-byte aligned through both loops (each consumes a whole multiple of 4
- * bytes), so the ld.w pair reads never straddle.
- *
- * Leaf; uses only r6..r10, all caller-saved.
+ * Leaf; uses only r6..r9, all caller-saved.
  * ------------------------------------------------------------------------ */
 	.align 5			/* 32-byte aligned: keeps this routine out of
 				 * ScalePost_Build's last profile bucket, so the
 				 * two are attributed separately */
 _ScalePost_Blast:
-	/* r6 = src, r7 = nwords (nonzero multiple of 8)
-	 *
-	 * KRAM writes go through the 0xBC000000 DIRECT-WRITE WINDOW, not
-	 * `out.h ..., 0x604[r0]`. The PC-FX maps four write-only burst
-	 * windows into the upper memory space -- 0xB0=VCE data, 0xB4=VDC-A
-	 * data, 0xB8=VDC-B data, 0xBC=KING KRAM_DATA (reg 0x0e) -- so an
-	 * ordinary store to any address in 0xBC000000-0xBFFFFFFF pushes one
-	 * halfword through the same auto-incrementing KRAM write cursor the
-	 * port write uses. The address bits are ignored: it is a mirror of
-	 * the data port, not address-mapped KRAM, so the caller still seeks
-	 * with FB_at() exactly as before and the KRAM mapping is unchanged.
-	 *
-	 * Two wins over out.h, both per word:
-	 *  - the window sits on the 16-bit bus, so a 32-bit ST.W is split by
-	 *    the bus into two halfword writes -- ONE instruction pushes TWO
-	 *    KRAM words, and the low half goes first (same order the old
-	 *    `out.h` / `shr 16` / `out.h` pair produced).
-	 *  - a store does not pay OUT's fixed issue cost, and back-to-back
-	 *    stores do not pay the back-to-back-OUT penalty.
-	 * Net: 11 instructions per 8 words instead of 19, and the loop drops
-	 * from 8 port transactions to 4 stores.
-	 */
-	movhi	0xBC00, r0, r10		/* r10 = KRAM direct-write window       */
+	/* r6 = src, r7 = nwords (nonzero multiple of 8) */
 .Lblast:
-	cmp	8, r7
-	blt	.Lblast_pairs
 	ld.w	0[r6], r8
-	st.w	r8, 0[r10]
+	out.h	r8, 0x604[r0]
+	shr	16, r8
+	out.h	r8, 0x604[r0]
 	ld.w	4[r6], r9
-	st.w	r9, 0[r10]
+	out.h	r9, 0x604[r0]
+	shr	16, r9
+	out.h	r9, 0x604[r0]
 	ld.w	8[r6], r8
-	st.w	r8, 0[r10]
+	out.h	r8, 0x604[r0]
+	shr	16, r8
+	out.h	r8, 0x604[r0]
 	ld.w	12[r6], r9
-	st.w	r9, 0[r10]
+	out.h	r9, 0x604[r0]
+	shr	16, r9
+	out.h	r9, 0x604[r0]
 	addi	16, r6, r6		/* NOT `add 16,r6` -- 5-bit signed imm,
 					 * see the fill loop's note above       */
 	add	-8, r7
-	br	.Lblast
-
-.Lblast_pairs:
-	cmp	2, r7
-	blt	.Lblast_odd
-	ld.w	0[r6], r8
-	st.w	r8, 0[r10]
-	add	4, r6
-	add	-2, r7
-	br	.Lblast_pairs
-
-.Lblast_odd:
-	cmp	0, r7
-	ble	.Lblast_ret
-	ld.h	0[r6], r8
-	out.h	r8, 0x604[r0]
-.Lblast_ret:
-	jmp	[r31]
-
-/* ---------------------------------------------------------------------------
- * void ScalePost_Zero(int nwords)
- *
- * Write `nwords` zero (index-0 = colour-key) pair words through the
- * already-seeked KRAM write cursor. This is the delta clear that zero-fill
- * elision replaced the per-column floor/ceiling fill with: it runs only over
- * the words a PREVIOUS frame's wall band covered in this page and this
- * frame's does not -- see ScalePost() in src/wl_draw.c.
- *
- * Same three tiers as Blast. There is no RAM-buffer store to alternate with
- * here, so consecutive ST.W do pay the V810's back-to-back-store +1 (see the
- * note in ScalePost_Build); paired ST.W is still ahead of per-word out.h
- * (~8.8 vs ~9.8 cycles/word) because it halves the instruction count.
- *
- * NOT in .wolf_draw_hot: since the clear became its own frame phase
- * (ViewClearDeltas), this routine never runs interleaved with the band
- * writes, so it has no claim on the draw cluster's 1 KB budget -- and
- * leaving it there pushed the cluster over its link-time ASSERT.
- *
- * Leaf; uses only r6..r7, both caller-saved.
- * ------------------------------------------------------------------------ */
-	.section .text.ScalePost_Zero, "ax"
-	.align 2
-_ScalePost_Zero:
-	/* r6 = nwords (>= 0) */
-	movhi	0xBC00, r0, r7		/* r7 = KRAM direct-write window        */
-.Lzero:
-	cmp	8, r6
-	blt	.Lzero_pairs
-	st.w	r0, 0[r7]
-	st.w	r0, 0[r7]
-	st.w	r0, 0[r7]
-	st.w	r0, 0[r7]
-	add	-8, r6
-	br	.Lzero
-
-.Lzero_pairs:
-	cmp	2, r6
-	blt	.Lzero_odd
-	st.w	r0, 0[r7]
-	add	-2, r6
-	br	.Lzero_pairs
-
-.Lzero_odd:
-	cmp	0, r6
-	ble	.Lzero_ret
-	out.h	r0, 0x604[r0]
-.Lzero_ret:
+	bgt	.Lblast
 	jmp	[r31]

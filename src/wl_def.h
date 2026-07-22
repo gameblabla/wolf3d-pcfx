@@ -1216,18 +1216,6 @@ void    ScalePost (const postrec_t *post);
 void    ThreeDRefresh (void);
 void    CalcTics (void);
 
-/* Zero-fill elision bookkeeping (see the s_dirty_lo/hi comment in
- * src/wl_draw.c). The renderer no longer repaints a column's floor/ceiling
- * rows every frame, so anything that writes into the 3D view must declare
- * what it dirtied or the next frame will not clear it.
- *   WolfViewDirty    -- widen one column's dirty PAIR-WORD range [w0,w1).
- *                       Used by the sprite scaler (src/wl_scale.c).
- *   WolfViewDirtyAll -- mark every column of every page fully dirty. Used by
- *                       the cold VGA-compat layer (menus/text/bars/clears in
- *                       src/id_vl.c, src/id_vh.c) and by KingClear. */
-void    WolfViewDirty (unsigned x, unsigned w0, unsigned w1);
-void    WolfViewDirtyAll (void);
-
 
 /*
 =============================================================================
