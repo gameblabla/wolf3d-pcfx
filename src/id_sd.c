@@ -744,6 +744,27 @@ void SD_StartMusic (int chunk)
     MUS_Play (MUS_TrackFor (chunk - STARTMUSIC));
 }
 
+//      Which CD-DA track SD_StartMusic(chunk)/SD_ContinueMusic(chunk,...)
+//      would select, without actually touching playback. Lets a caller
+//      (StartCPMusic in wl_menu.c) check "is this already what's playing?"
+//      before going through SD_MusicOff()'s real, audible stop command --
+//      several musicnames chunks share a track (e.g. MENUSONG/INTROSONG
+//      both resolve to the title CD-DA track), and restarting a track
+//      that's already playing is exactly the needless interruption that
+//      check exists to skip.
+int SD_MusicChunkTrack (int chunk)
+{
+    return MUS_TrackFor (chunk - STARTMUSIC);
+}
+
+//      The CD-DA track SD_StartMusic/SD_StartLevelMusic last requested (0 if
+//      none, or if music has since been explicitly stopped). Paired with
+//      SD_MusicChunkTrack for the same "already playing this?" check.
+int SD_MusicCurrentTrack (void)
+{
+    return s_music_track;
+}
+
 void SD_ContinueMusic (int chunk, int startoffs)
 {
     /* CD-DA has no mid-track resume; startoffs (an AudioT byte offset in the

@@ -29,6 +29,7 @@
 #include "pcfx_text.h"
 #include "wolf_video.h"
 #include "wolf_rainbow_floor.h"
+#include "wolf_sound.h"     /* WSND_MusicPump: keep CD-DA servicing during the title's blocking fade */
 #include "pcfx_time.h"
 
 /* Placeholder LBA before the first CD-link pass (see platform/pcfx_mappack.c's
@@ -726,10 +727,18 @@ void WV_Init(void)
  * (KRAMRA) and write cursor (KRAMWA) are independent hardware registers
  * (see pcfx_kram.h / king_kram_set_read's comment), so one pass can seek
  * the read cursor to buffer 1 and the write cursor to buffer 0 and stream
- * read-transform-write, no reselect between them. Costs roughly double a
- * write-only stream's cycles (~50ms/step by the same estimate pcfx_kram.h
- * uses for a write-only run), so a 30-step fade is ~1.5s -- more than a
- * palette fade, still cheap in absolute terms for a one-off title screen. */
+ * read-transform-write, no reselect between them.
+ *
+ * This is still far more KRAM traffic per step than a palette fade (65536
+ * pixels vs. 256 entries), and it measurably added up: an earlier version
+ * that also ran the transform as a separate pass (three loops over the
+ * chunk instead of two) made the whole title sequence noticeably sluggish
+ * to appear and unresponsive to input, and -- because nothing here pumped
+ * CD-DA's deferred play queue (see title_fade_step) -- left the title/intro
+ * music sitting queued but silent for the ENTIRE fade instead of starting
+ * promptly. Fused to two passes now (read; transform+write together), and
+ * WV_TitleShow bails to full brightness the instant a button is pressed
+ * instead of always running the whole ramp. */
 #define TITLE_ORIGINAL_WORD (1u * KFB_PAGE_WORDS)   /* buffer 1's base */
 
 /* Chunk size for title_kram_step's read-then-write batches. King's read
@@ -742,7 +751,12 @@ void WV_Init(void)
  * read/write/read/write interleave reselects the port every single word
  * instead of once per run, which is untested and not what the primitives
  * were designed for. A small on-stack buffer keeps this a true batch
- * without needing all 61440 words resident at once. */
+ * without needing all 61440 words resident at once. The transform is fused
+ * into the write pass (not a separate third pass over the chunk) -- one
+ * fewer loop's worth of overhead per chunk, which is most of the cost at
+ * this size (65536 pixels/step): a plain per-word write alone is only
+ * ~8.6 cycles (see pcfx_kram.h), but the surrounding C loop/call overhead
+ * dominates when it runs three times instead of two. */
 #define TITLE_CHUNK_WORDS 1024u
 
 static int s_title_ready;
@@ -763,20 +777,41 @@ static void title_kram_step(int level)
         for (unsigned i = 0; i < n; i++)
             chunk[i] = read_kram();
 
-        for (unsigned i = 0; i < n; i++)
-            chunk[i] = fade_yuv(chunk[i], level);
-
         king_kram_write_addr(base);
         for (unsigned i = 0; i < n; i++)
-            write_kram(chunk[i]);
+            write_kram(fade_yuv(chunk[i], level));
     }
+}
+
+/* One fade step: wait a field, keep CD-DA serviced (see the WSND_MusicPump
+ * call's comment below), then push the step's KRAM pass. */
+static void title_fade_step(int level)
+{
+    wv_wait_vsync();
+
+    /* PC-FX: WSND_MusicPump() (CD-DA's deferred play/restart queue) is
+     * normally pumped once per presented frame from VH_UpdateScreen --
+     * title_kram_step()'s ~65536-word KRAM pass never goes through that,
+     * so without this, CD-DA music requested before WV_TitleShow (the
+     * title/intro tune) sits queued but unplayed for the ENTIRE fade: the
+     * screen (and, worse, the audio) both look/sound stuck until control
+     * finally returns to a normal VW_UpdateScreen call. Cheap when nothing
+     * is queued (one pending-flag check). */
+    WSND_MusicPump();
+
+    title_kram_step(level);
 }
 
 /* Load title.png's baked YUV data and fade BG0 into it over `steps` steps,
  * switching BG0 to KING_BGMODE_64K (direct 65536-colour) for the duration.
  * Returns 0 (screen left as it was, nothing changed) if the CD read fails --
  * mirrors WSND_Init's policy of a missing/failed asset never blocking boot;
- * the caller falls back to the ordinary 8bpp TITLEPIC path. */
+ * the caller falls back to the ordinary 8bpp TITLEPIC path.
+ *
+ * Bails out to full brightness as soon as any pad button is held, rather
+ * than always running the whole ramp -- a player who presses something
+ * during the fade-in wants the title NOW, not once a fixed animation
+ * finishes; see WV_PollPad's use below. */
 int WV_TitleShow(int steps)
 {
     if (steps < 1) steps = 1;
@@ -820,8 +855,12 @@ int WV_TitleShow(int steps)
 
     for (int step = 1; step <= steps; step++)
     {
-        wv_wait_vsync();
-        title_kram_step((step * WV_PALETTE_FADE_FULL) / steps);
+        if (WV_PollPad())
+        {
+            title_fade_step(WV_PALETTE_FADE_FULL);   /* snap straight to full */
+            return 1;
+        }
+        title_fade_step((step * WV_PALETTE_FADE_FULL) / steps);
     }
     return 1;
 }
@@ -837,10 +876,7 @@ void WV_TitleHide(int steps)
     if (s_title_ready)
     {
         for (int step = steps - 1; step >= 0; step--)
-        {
-            wv_wait_vsync();
-            title_kram_step((step * WV_PALETTE_FADE_FULL) / steps);
-        }
+            title_fade_step((step * WV_PALETTE_FADE_FULL) / steps);
     }
 
     /* Buffers 0 and 1 just held 16bpp title pixels (faded display copy and

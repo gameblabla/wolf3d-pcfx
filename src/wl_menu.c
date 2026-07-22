@@ -3564,6 +3564,20 @@ StartCPMusic (int song)
     int lastoffs;
 
     lastmusic = song;
+
+    /* PC-FX: don't stop-and-restart the CD-DA track if `song` already
+     * resolves to the one currently playing -- SD_MusicOff() issues a
+     * real, audible stop command regardless of whether SD_StartMusic would
+     * just reselect the same track right after (several musicnames chunks
+     * share a track, e.g. MENUSONG/INTROSONG both resolve to the title
+     * track, so title -> menu used to cut and restart it for no reason).
+     * SD_MusicOff()'s return value (an AudioT resume offset on DOS) has no
+     * CD-DA equivalent -- id_sd.c's SD_ContinueMusic ignores it -- so 0 is
+     * as good a "didn't stop anything" answer as any. */
+    if (SD_MusicPlaying () &&
+        SD_MusicChunkTrack (STARTMUSIC + song) == SD_MusicCurrentTrack ())
+        return 0;
+
     lastoffs = SD_MusicOff ();
 
     SD_StartMusic(STARTMUSIC + song);

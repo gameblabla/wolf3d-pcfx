@@ -1588,8 +1588,17 @@ static void DemoLoop()
              * back in that mode before any of them draw; WV_TitleHide does
              * that whichever way this loop leaves (start pressed, or falling
              * through to the credits page below). Falls back to the ordinary
-             * TITLEPIC/VW_FadeIn path if the CD asset failed to load. */
-            boolean titleIsYUV = WV_TitleShow(30);
+             * TITLEPIC/VW_FadeIn path if the CD asset failed to load.
+             *
+             * 10 steps, not the 30 a palette fade uses (VW_FadeIn's default):
+             * this fade re-touches all 65536 title pixels in KRAM per step,
+             * not 256 palette entries, so it costs meaningfully more per
+             * step -- 30 of them made the whole sequence noticeably sluggish
+             * to become interactive. WV_TitleShow also bails to full
+             * brightness the instant a button is pressed rather than always
+             * running the ramp, so this mostly bounds the ambient (no input)
+             * case; 10 keeps the fade still visibly a fade, not a cut. */
+            boolean titleIsYUV = WV_TitleShow(10);
             if (!titleIsYUV)
             {
                 VWB_DrawPic (0,0,TITLEPIC);
@@ -1599,10 +1608,10 @@ static void DemoLoop()
 
             if (IN_UserInput(TickBase*15))
             {
-                if (titleIsYUV) WV_TitleHide(30); else VW_FadeOut();
+                if (titleIsYUV) WV_TitleHide(10); else VW_FadeOut();
                 break;
             }
-            if (titleIsYUV) WV_TitleHide(30); else VW_FadeOut();
+            if (titleIsYUV) WV_TitleHide(10); else VW_FadeOut();
 #endif
 //
 // credits page

@@ -73,6 +73,13 @@ extern  void    SD_StopSound(void),
 extern  void    SD_StartMusic(int chunk);
 extern  void    SD_ContinueMusic(int chunk, int startoffs);
 
+/* Query-only: which CD-DA track a chunk resolves to, and which one is
+ * currently playing -- lets a caller skip SD_StartMusic() (and the real,
+ * audible stop-then-restart it does) when it would just re-select the
+ * track already playing. See StartCPMusic in wl_menu.c. */
+extern  int     SD_MusicChunkTrack(int chunk);
+extern  int     SD_MusicCurrentTrack(void);
+
 /* PC-FX: gameplay's own entry point, used by StartMusic/ContinueMusic in
  * wl_play.c instead of the STARTMUSIC+musicnames chunk indirection -- see
  * the comment on wolf_music_level_track[] in id_sd.c for why. */
