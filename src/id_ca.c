@@ -469,18 +469,20 @@ void CA_RLEWexpand (word *source, word *dest, int32_t length, word rlewtag)
  * CAL_GetGrChunkLength/CAL_ExpandGrChunk/CAL_DeplaneGrChunk/CA_CacheGrChunks
  * are now dead code (STARTTILE8 tiles + huffman'd pics are never used by
  * this build) but stay defined so nothing else needs edits. */
-/* Boot-pack-only lump kinds (title pic / HUD-icon pics / font glyphs) --
- * pcfx_mappack.h's public enum only formally lists kinds 0-4 (the per-level
- * kinds shared with wolf_mappacks.bin); these three appear only in
- * wolf_bootpack.bin and match tools/wolf_assets.py's KIND_PIC/KIND_FONTGLYPH
- * /KIND_ICONPIC constants exactly (see its module doc comment). */
+/* Boot-pack-only lump kinds (title pic / HUD-icon pics / font glyphs /
+ * between-levels lump pics) -- pcfx_mappack.h's public enum only formally
+ * lists kinds 0-4 (the per-level kinds shared with wolf_mappacks.bin); these
+ * four appear only in wolf_bootpack.bin and match tools/wolf_assets.py's
+ * KIND_PIC/KIND_FONTGLYPH/KIND_ICONPIC/KIND_FULLPIC constants exactly (see
+ * its module doc comment). */
 #define WOLF_BOOT_LUMP_PIC        5u
 #define WOLF_BOOT_LUMP_FONTGLYPH  6u
 #define WOLF_BOOT_LUMP_ICONPIC    7u
+#define WOLF_BOOT_LUMP_FULLPIC    8u
 
-static uint8_t s_bootArena[128u * 1024u];      /* raw CD read of the whole boot pack; PIC lump points straight into this, kept resident for the entire game. Was 96KB when the HUD used the small PC (VGAGRAPH) icon pics; the Atari Jaguar face/digit art (tools/wolf_jag_hud.py) is larger and pushed the pack to ~100KB, so this was raised to 128KB (headroom, static RAM is not tight -- see the boot-pack "too large" Quit below). */
-static uint8_t s_bootIconArena[32u * 1024u];   /* halved, decompressed ICONPIC pixels, likewise kept resident forever */
-static uint8_t s_iconScratch[2048];            /* decompress-before-halve scratch (max baked ICONPIC raw_len is ~1.2KB) */
+static uint8_t s_bootArena[128u * 1024u];      /* raw CD read of the whole boot pack; PIC lump points straight into this, kept resident for the entire game. Was 96KB when the HUD used the small PC (VGAGRAPH) icon pics; the Atari Jaguar face/digit art (tools/wolf_jag_hud.py) is larger and pushed the pack to ~100KB, so this went to 128KB; baking the between-levels FULLPIC set (wolf_assets.py LUMP_PICS) took the pack to ~113KB, which still fits. Do NOT grow this casually: .bss is within ~110KB of the 2MB RAM top (v810-size build/wolf_pcfx.elf) once the icon arena below is counted. See the boot-pack "too large" Quit below. */
+static uint8_t s_bootIconArena[72u * 1024u];   /* decompressed ICONPIC (halved) + FULLPIC (1:1) pixels, likewise kept resident forever. ~24KB of HUD icons + ~36KB of between-levels lump pics = ~59KB used of 72KB. Both builders print their totals (tools/wolf_assets.py 'boot ICONPIC'/'boot FULLPIC' lines); a pic that doesn't fit is silently skipped by the bounds checks below, so re-read those numbers before adding art. See also the RAM-headroom note on s_bootArena above. */
+static uint8_t s_iconScratch[2048];            /* decompress-before-halve scratch, ICONPIC only (max baked ICONPIC raw_len is ~1.5KB). FULLPIC needs none -- it decompresses straight into s_bootIconArena. */
 
 /* Reconstructed fontstruct buffers for grsegs[STARTFONT+0]/[STARTFONT+1]
  * (see the CAL_SetupGrFile comment above): 770-byte fontstruct header
@@ -585,6 +587,39 @@ void CAL_SetupGrFile (void)
                 grsegs[chunk] = dst;
                 pictable[chunk - STARTPICS].width  = (word)hw;
                 pictable[chunk - STARTPICS].height = hgt;
+            }
+        }
+        else if (h->kind == WOLF_BOOT_LUMP_FULLPIC)
+        {
+            /* Between-levels lump pics (wl_inter.c's Write() alphabet + the BJ
+             * portraits, tools/wolf_assets.py LUMP_PICS). Unlike ICONPIC these
+             * are NOT column-halved -- they draw 1:1 into the 256-wide KING
+             * plane -- so there is nothing to do between decompressing and
+             * using them, and lz4_depack writes STRAIGHT into the resident
+             * arena. That's why no s_iconScratch bounce is needed here: the
+             * biggest of these (L_GUYPIC, 104x88) is 9156 bytes, over four
+             * times that scratch. The 4-byte <u16 w><u16 h> prefix stays in
+             * the arena and grsegs just points past it. */
+            chunk = h->vswap_page;
+
+            if (iconUsed + h->raw_len <= sizeof(s_bootIconArena)
+                && h->raw_len >= 4u
+                && chunk >= STARTPICS && chunk < STARTPICS + NUMPICS)
+            {
+                byte *dst = s_bootIconArena + iconUsed;
+
+                lz4_depack (src,dst);
+
+                w   = dst[0] | (dst[1] << 8);
+                hgt = dst[2] | (dst[3] << 8);
+
+                if ((unsigned)w * hgt + 4u <= h->raw_len)
+                {
+                    grsegs[chunk] = dst + 4;
+                    pictable[chunk - STARTPICS].width  = w;
+                    pictable[chunk - STARTPICS].height = hgt;
+                    iconUsed += h->raw_len;
+                }
             }
         }
         else if (h->kind == WOLF_BOOT_LUMP_FONTGLYPH)

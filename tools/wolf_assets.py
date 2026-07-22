@@ -63,6 +63,7 @@ KIND_MAPDIM = 4
 KIND_PIC = 5
 KIND_FONTGLYPH = 6
 KIND_ICONPIC = 7
+KIND_FULLPIC = 8
 
 NUMCHUNKS = 149
 NUMPICS = 132
@@ -84,6 +85,33 @@ STARTFONT = 1
 # ---------------------------------------------------------------------------
 TITLEPIC = 87
 ICON_PICS = list(range(91, 133))  # KNIFEPIC(91) .. MUTANTBJPIC(132), inclusive
+
+# The "lump" pic set the between-levels screens draw with (gfxv_wl6.h): the
+# breathing BJ portrait, the "BJ wins" portrait, and the big yellow 16x16
+# alphabet/digit tiles that wl_inter.c's Write() composes every string out of.
+# Without these baked, LevelCompleted()/Victory() ran but painted an EMPTY
+# screen and then sat in their wait-for-a-keypress loop, which reads as a hang.
+#
+# Baked as KIND_FULLPIC, NOT KIND_ICONPIC: the ICONPIC path keeps only every
+# other source column (id_ca.c's legacy fat-pixel halving, which the Jaguar HUD
+# art defeats by pre-doubling its width), and pre-doubling these would double
+# both the on-disc size and the decompress scratch for no gain. FULLPIC stores
+# them 1:1 and id_ca.c decompresses straight into the resident icon arena.
+LUMP_PICS = list(range(43, 86))   # L_GUYPIC(43) .. L_BJWINSPIC(85), inclusive
+
+# The three big portraits are baked SMALLER than the DOS originals. They sit in
+# a left-hand gutter whose width is set by where the text can start, and at 256
+# instead of 320 that gutter has to give up 64px: at their native 104px the
+# breathing-BJ pair pushed the first text column out to x=104, which left
+# "completed!" (152px) ending exactly on the right screen edge. Scaled down,
+# the text starts at x=88 and every line keeps a 16px right margin -- see the
+# IX_* layout block in src/wl_inter.c, which places these. Nearest-neighbour,
+# so no palette index is invented (scale_image).
+LUMP_PIC_SCALE = {
+    43: (72, 61),   # L_GUYPIC   104x88, aspect kept
+    84: (72, 61),   # L_GUY2PIC  (the exhale frame -- must match L_GUYPIC)
+    85: (72, 72),   # L_BJWINSPIC 88x88
+}
 
 
 def rgb_to_yuv(r, g, b):
@@ -322,6 +350,39 @@ def build_bootpack(wl6dir, vg, pt, out_path, pal=None, hud_png=None):
         lumps.append(Lump(KIND_ICONPIC, payload, vswap_page=chunk, lz4=True))
     print('  boot ICONPIC: %d pics (chunks %d..%d, %d Jaguar-overridden)'
           % (len(ICON_PICS), ICON_PICS[0], ICON_PICS[-1], len(hud_ov)))
+
+    # kind 8: the between-levels lump pics, stored at full resolution.
+    #
+    # These are OPAQUE rectangles -- L_GUYPIC in particular is a BJ portrait
+    # matted on a black surround, and the alphabet tiles are letters on a
+    # VIEWCOLOR field -- so their index-0 pixels mean "black", not "see
+    # through me". On PC-FX index 0 IS the KING colour key (see
+    # build_palette_header), so leaving them alone punched the whole portrait
+    # surround out and let the RAINBOW floor show through as a grey box.
+    # Same fix, and the same stand-in index, as the WALLTEX/SPRITE bake below.
+    safe_black = find_safe_black_twin(pal) if pal is not None else 0
+    n_full = full_raw = n_zero = 0
+    for chunk in LUMP_PICS:
+        r = wf.get_pic(vg, pt, STARTPICS, chunk)
+        if r is None:
+            continue
+        w, h, px = r
+        if chunk in LUMP_PIC_SCALE:
+            nw, nh = LUMP_PIC_SCALE[chunk]
+            px = scale_image(w, h, px, nw, nh)
+            w, h = nw, nh
+        px = bytes(px)
+        if safe_black and 0 in px:
+            n_zero += px.count(0)
+            px = px.replace(b'\x00', bytes([safe_black]))
+        payload = struct.pack('<HH', w, h) + bytes(px)
+        lumps.append(Lump(KIND_FULLPIC, payload, vswap_page=chunk, lz4=True))
+        n_full += 1
+        full_raw += len(payload)
+    print('  boot FULLPIC: %d pics (chunks %d..%d), %d bytes raw, %d index-0 '
+          'pixels remapped to %d -> id_ca.c s_bootIconArena must hold that '
+          'plus the ICONPIC set'
+          % (n_full, LUMP_PICS[0], LUMP_PICS[-1], full_raw, n_zero, safe_black))
 
     # kind 6: font glyphs -- BOTH proportional fonts (STARTFONT+0 = small
     # font, STARTFONT+1 = bold menu-item font; wl_menu.c/wl_text.c/wl_inter.c
