@@ -28,9 +28,10 @@ id_ca.c's ICONPIC loader stores every OTHER source column (hw = w/2, pix[x*2])
 bitmap at DOUBLE width (every column duplicated); the loader's decimation then
 reproduces the intended pixels exactly.
 
-Transparency: index 0 (the KING/RAINBOW colour key, Y=0 in wolf_palette). The
-sheet backdrop greys become index 0; the artwork is quantised into indices
-1..255.
+Transparency: index 0 (the KING/RAINBOW colour key, Y=0 in wolf_palette); the
+artwork is quantised into indices 1..255. WHICH source pixels are transparent
+comes from the sheet's ALPHA CHANNEL when it has one, and otherwise from
+colour-keying the flat backdrop greys -- see _set_transparency_source.
 """
 import os
 from collections import deque
@@ -69,8 +70,29 @@ DIGIT_COLS_B = [(29, 45), (47, 63), (64, 79), (81, 97), (98, 114)]
 DIGIT_W, DIGIT_H = 16, 18   # display size
 
 
+# Set by _set_transparency_source() from the sheet actually loaded.
+_ALPHA_KEYED = False
+
+
+def _set_transparency_source(im):
+    """Decide how this sheet marks transparency, and say so.
+
+    A sheet with a real alpha channel is taken at its word: transparent iff
+    a < 128, and the BACKDROP colour key is NOT consulted. That matters
+    because the greys in BACKDROP are ordinary colours that also occur inside
+    the artwork -- on the current cut-out assets/jaguar/HUD.png, 19 opaque
+    pixels match one, and colour-keying them punches pinholes through the face
+    art. The colour key only exists for the original alpha-less rip, where the
+    flat backdrop was the only transparency signal available."""
+    global _ALPHA_KEYED
+    _ALPHA_KEYED = im.mode == 'RGBA' and im.getchannel('A').getextrema()[0] < 128
+    return _ALPHA_KEYED
+
+
 def _is_bg(px, x, y):
     p = px[x, y]
+    if _ALPHA_KEYED:
+        return p[3] < 128
     return p[3] < 128 or (p[0], p[1], p[2]) in BACKDROP
 
 
@@ -132,6 +154,7 @@ def build_hud_overrides(hud_png_path, quant):
     a gamepal index in 1..255 (never 0)."""
     from PIL import Image
     im = Image.open(hud_png_path).convert('RGBA')
+    _set_transparency_source(im)
     px = im.load()
     ov = {}
 
@@ -179,7 +202,7 @@ def build_hud_overrides(hud_png_path, quant):
     for y in range(ch):
         for x in range(cw):
             r, g, b, a = cp[x, y]
-            if a < 128 or (r, g, b) in BACKDROP:
+            if a < 128 or (not _ALPHA_KEYED and (r, g, b) in BACKDROP):
                 continue
             idx[y * cw + x] = quant((r, g, b))
     dw = cw * 2

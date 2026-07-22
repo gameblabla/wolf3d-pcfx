@@ -17,9 +17,9 @@ SHEET LAYOUT (assets/jaguar/weapons.png, 769x516 RGBA):
               4 flamethrower  5 rocket  -- 4 and 5 are IGNORED (no Wolf3D
               shareware weapon uses them).
     rows are the 4 Jaguar animation poses: 0 ready, 1 raise, 2 fire, 3 recoil.
-Transparency is the two flat backdrop greys (and the cell border grey); it is
-lifted by a FLOOD FILL inward from each cell's border so weapon pixels that
-happen to match a backdrop grey are never punched out.
+Transparency comes from the sheet's ALPHA CHANNEL when it has one, and falls
+back to colour-keying the flat backdrop greys for an alpha-less rip -- see
+extract_cell for why the two need different treatment.
 
 FRAME MAPPING (Wolf4SDL DrawPlayerWeapon: weaponframe 0..4 = READY,ATK1..ATK4):
 the engine animates 5 frames but the Jaguar sheet has 4 poses, so frame 4
@@ -108,39 +108,72 @@ def build_quantizer(pal):
     return q, cache
 
 
-def extract_cell(px, col, row):
+def sheet_is_alpha_keyed(im):
+    """True when the sheet carries a real alpha channel (any transparent
+    pixel). See extract_cell for why that switches off the colour-key path."""
+    if im.mode != 'RGBA':
+        return False
+    alpha = im.getchannel('A')
+    return alpha.getextrema()[0] < 128
+
+
+def extract_cell(px, col, row, alpha_keyed):
     """Cut one Jaguar weapon cell into a 128x128 indexed bitmap (row-major),
     -1 = transparent. The 127px-wide source is left-aligned in the 128px cell
-    (rightmost column stays transparent). Transparency is flood-filled inward
-    from the cell border so interior weapon pixels never leak out."""
+    (rightmost column stays transparent).
+
+    Two transparency sources, in priority order:
+
+      alpha_keyed (sheet_is_alpha_keyed) -- the sheet's own alpha channel is
+        authoritative and is used VERBATIM: transparent iff a < 128. Nothing
+        else is consulted. This is the correct path for a properly cut-out
+        sheet and it is what the current assets/jaguar/weapons.png is.
+
+      otherwise -- the legacy path for the original rip, which had no alpha
+        and marked transparency with the two flat backdrop greys plus the 1px
+        grid border. Because weapon pixels can legitimately BE one of those
+        greys, the key is flood-filled inward from the cell border rather than
+        applied per-pixel, so an interior grey pixel is never punched out.
+
+    Using the flood fill on an alpha-keyed sheet is actively WRONG, which is
+    what this split fixes: a transparent region fully enclosed by artwork is
+    unreachable from the border, so the fill leaves it opaque and its
+    (0,0,0,0) pixels quantise to black. On the current sheet that filled the
+    SMG's trigger-guard and receiver gaps (12px per pose) and a 30px hole in
+    the chaingun's recoil pose with solid black. The per-pixel colour key is
+    equally wrong here for the mirror-image reason -- it punches out the 9
+    opaque artwork pixels that happen to match a backdrop grey."""
     x0 = col * SHEET_COL_PITCH + 1
     y0 = row * SHEET_ROW_PITCH + 1
     w, h = SHEET_CELL_W, SHEET_CELL_H
 
-    def is_bg(x, y):
-        r, g, b, a = px[x0 + x, y0 + y]
-        return a < 128 or (r, g, b) in BACKDROP
+    if alpha_keyed:
+        transp = [[px[x0 + x, y0 + y][3] < 128 for x in range(w)] for y in range(h)]
+    else:
+        def is_bg(x, y):
+            r, g, b, a = px[x0 + x, y0 + y]
+            return a < 128 or (r, g, b) in BACKDROP
 
-    # Flood the backdrop from every border pixel.
-    transp = [[False] * w for _ in range(h)]
-    dq = deque()
-    for x in range(w):
-        for y in (0, h - 1):
-            if is_bg(x, y) and not transp[y][x]:
-                transp[y][x] = True
-                dq.append((x, y))
-    for y in range(h):
-        for x in (0, w - 1):
-            if is_bg(x, y) and not transp[y][x]:
-                transp[y][x] = True
-                dq.append((x, y))
-    while dq:
-        x, y = dq.popleft()
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            nx, ny = x + dx, y + dy
-            if 0 <= nx < w and 0 <= ny < h and not transp[ny][nx] and is_bg(nx, ny):
-                transp[ny][nx] = True
-                dq.append((nx, ny))
+        # Flood the backdrop from every border pixel.
+        transp = [[False] * w for _ in range(h)]
+        dq = deque()
+        for x in range(w):
+            for y in (0, h - 1):
+                if is_bg(x, y) and not transp[y][x]:
+                    transp[y][x] = True
+                    dq.append((x, y))
+        for y in range(h):
+            for x in (0, w - 1):
+                if is_bg(x, y) and not transp[y][x]:
+                    transp[y][x] = True
+                    dq.append((x, y))
+        while dq:
+            x, y = dq.popleft()
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < w and 0 <= ny < h and not transp[ny][nx] and is_bg(nx, ny):
+                    transp[ny][nx] = True
+                    dq.append((nx, ny))
 
     bmp = [[-1] * SPRITE_GRID for _ in range(SPRITE_GRID)]
     for y in range(h):
@@ -213,13 +246,16 @@ def main():
 
     sheet = Image.open(args.sheet).convert('RGBA')
     px = sheet.load()
-    print('Jaguar weapon sheet: %s %dx%d' % (args.sheet, sheet.width, sheet.height))
+    alpha_keyed = sheet_is_alpha_keyed(sheet)
+    print('Jaguar weapon sheet: %s %dx%d (%s)'
+          % (args.sheet, sheet.width, sheet.height,
+             'alpha channel' if alpha_keyed else 'backdrop colour key + flood fill'))
 
     # Pass 1: cut each weapon's 4 poses out of the sheet (truecolour).
     poses = {}   # (name, jag_row) -> 128x128 truecolour bitmap
     for (spr, name, scol) in WEAPONS:
         for jr in range(JAG_ROWS):
-            poses[(name, jr)] = extract_cell(px, scol, jr)
+            poses[(name, jr)] = extract_cell(px, scol, jr, alpha_keyed)
         print('  %-10s column %d: 4 poses cut' % (name, scol))
 
     # Expand to the engine's 5 frames per weapon (frame 4 reuses pose 3).

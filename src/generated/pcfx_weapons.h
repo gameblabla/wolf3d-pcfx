@@ -27,7 +27,7 @@ typedef struct {
 
 extern const pcfx_wep_frame_t pcfx_weapon_frames[PCFX_WEP_NUM_FRAMES];
 extern const pcfx_wep_cell_t  pcfx_weapon_cells[170];
-extern const unsigned char    pcfx_weapon_pat0c[23569];
-extern const unsigned char    pcfx_weapon_pat1c[38912];
+extern const unsigned char    pcfx_weapon_pat0c[23479];
+extern const unsigned char    pcfx_weapon_pat1c[38877];
 
 #endif
