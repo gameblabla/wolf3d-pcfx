@@ -626,6 +626,26 @@ LevelCompleted (void)
     };
 
     ClearSplitVWB ();           // set up for double buffering in split screen
+
+    /* PC-FX: force BOTH layers black before composing the intermission.
+     *
+     * The caller already faded out (GameLoop's ex_completed case), so the
+     * KING palette is at zero -- but that is an invariant held at a distance,
+     * across two functions and ~30 other VW_FadeOut call sites, and it does
+     * not cover RAINBOW unconditionally (WV_FadeTo only drags the sky down
+     * when it is brighter than the target). Everything below draws straight
+     * into KRAM, and the presenter pins the draw page to the DISPLAYED page
+     * on static screens (see WV_PresentFrame's s_static_active branch), so
+     * any brightness left on either layer here means the plane is composed in
+     * full view of the player -- the level's walls showing through until the
+     * bar and the pics finish overwriting them.
+     *
+     * Stating it locally makes the screen's own precondition explicit and
+     * cheap to hold: WV_SceneFadeHide is idempotent, and VW_FadeIn below is
+     * what brings the finished screen up. Same pattern PreloadGraphics uses
+     * before its "NOW LOADING" screen. */
+    WV_SceneFadeHide ();
+
     /* PC-FX: clear the WHOLE plane, not DOS's "screen minus STATUSLINES".
      * STATUSLINES (40) is a DOS-era constant that doesn't describe this port's
      * geometry (the HUD is a separate 32-row VDC tile strip, see
