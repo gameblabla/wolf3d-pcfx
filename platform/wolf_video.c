@@ -865,24 +865,31 @@ int WV_TitleShow(int steps)
     return 1;
 }
 
-/* Fade the title image out over `steps` steps and restore BG0 to the
- * ordinary packed 8bpp framebuffer mode king_video_init() set up. Safe to
- * call even if WV_TitleShow() returned 0 (no-op: nothing to fade, and the
- * restore below is idempotent with the mode already in place). */
+/* Cut the title image to black and restore BG0 to the ordinary packed 8bpp
+ * framebuffer mode king_video_init() set up. Safe to call even if
+ * WV_TitleShow() returned 0 (no-op: nothing to cut, and the restore below
+ * is idempotent with the mode already in place).
+ *
+ * No fade-out ramp: this used to run the same per-step KRAM pass
+ * WV_TitleShow's fade-in does, `steps` times, and even at a reduced step
+ * count that made "press a button, get to the menu" feel sluggish rather
+ * than the near-instant transition it should be. There's nothing left to
+ * bail out of early the way WV_TitleShow bails into the fade-in -- by the
+ * time WV_TitleHide runs, the caller has already decided to leave (input
+ * seen, or the ambient wait timed out), so there's no reason to spend any
+ * more time animating on the way out. king_kram_fill is a hardware
+ * constant-fill burst (no per-word read or fade_yuv call, unlike a fade
+ * step), so this is close to the cheapest way to blank the two buffers. */
 void WV_TitleHide(int steps)
 {
-    if (steps < 1) steps = 1;
+    (void)steps;   /* kept for API stability; no longer used for a ramp */
 
-    if (s_title_ready)
-    {
-        for (int step = steps - 1; step >= 0; step--)
-            title_fade_step((step * WV_PALETTE_FADE_FULL) / steps);
-    }
-
-    /* Buffers 0 and 1 just held 16bpp title pixels (faded display copy and
-     * untouched original); zero both back to index 0 before the packed
-     * 8bpp interpretation of those same bytes can be read as stray
-     * garbage by anything. */
+    /* Buffers 0 and 1 just held 16bpp title pixels (display copy and
+     * untouched original, if WV_TitleShow ever actually loaded them);
+     * zero both back to index 0 before the packed 8bpp interpretation of
+     * those same bytes can be read as stray garbage by anything. Safe to
+     * do even when !s_title_ready -- both buffers are the boot-time
+     * all-zero state already, so this is a harmless no-op fill then. */
     king_kram_write_addr(0);
     king_kram_fill(0, 2u * KFB_PAGE_WORDS);
 
