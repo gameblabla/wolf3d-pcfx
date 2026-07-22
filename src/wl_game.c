@@ -1409,6 +1409,21 @@ void GameLoop (void)
         {
             died = false;
             fizzlein = true;
+
+            /* PC-FX: FizzleFade (the classic pixel-dissolve fizzlein was
+             * meant to drive) is a no-op on this port -- KRAM content is
+             * already live as it's drawn, so the LFSR pixel-scramble the
+             * original needed doesn't apply (see FizzleFade's comment in
+             * id_vh.c). Without a replacement, the respawn-after-death path
+             * had NOTHING left to show a transition at all: WV_SceneFadeIn
+             * below only ramps up from wherever WV_SceneFadeHide last left
+             * the fade level, and nothing on this path had called it, so
+             * the ramp was a no-op and the new level just appeared
+             * instantly. Hide the scene now (cheap -- a few palette
+             * register writes, no KRAM pixel work) so the fade-in actually
+             * has something to fade in FROM, matching PreloadGraphics'
+             * fresh-level-start path just above. */
+            WV_SceneFadeHide ();
         }
 
         /* Real level graphics are up now (PreloadGraphics' "NOW LOADING"
