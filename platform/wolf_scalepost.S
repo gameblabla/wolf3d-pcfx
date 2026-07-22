@@ -168,7 +168,15 @@ _ScalePost_Build:
 	cmp	0, r19			/* phase != 0 -> that was the TOP fill:  */
 	bne	.Lret			/* whole column done, return             */
 
-	/* ---- texture-section entry (phase 0 fill just finished) ---- */
+	/* ---- texture-section entry (phase 0 fill just finished) ----
+	 * r10 becomes row MINUS toprow, not the raw row. The loop's two
+	 * "have we reached the top of the post yet" tests were each a
+	 * `add -1,r10 / cmp r7,r10 / filler / Bcc` quartet; biasing the
+	 * counter lets the ADD's own flags drive the branch, dropping both
+	 * CMPs (2 of 21 instructions per emitted word, in the hottest loop in
+	 * the program). The exits convert back with `add r7, r10` -- r7
+	 * (toprow) is never modified, and .Lskip_tex biases itself the same
+	 * way so both paths reach the shared exits with the same convention. */
 .Ltex_entry:
 	mov	r6, r10			/* row = botrow                          */
 	mov	r0, r18			/* pending = 0 (meaningful iff botrow is
@@ -179,6 +187,7 @@ _ScalePost_Build:
 	andi	0xff, r13, r14		/* r14 = col                             */
 	cmp	r7, r10			/* botrow < toprow: loop never runs      */
 	blt	.Lskip_tex
+	sub	r7, r10			/* r10 = row - toprow (>= 0 from here)   */
 	andi	1, r6, r15
 	cmp	0, r15
 	bne	.Lt_odd			/* botrow odd -> open a fresh word       */
@@ -187,6 +196,7 @@ _ScalePost_Build:
 	/* No texel run: rows botrow..0 are all zero. Dispatch on parity. */
 .Lskip_tex:
 	andi	1, r10, r15
+	sub	r7, r10			/* same biased convention as the loop    */
 	cmp	0, r15
 	bne	.Lex_fresh		/* odd row next: plain zero words        */
 	br	.Lex_pending		/* even row next: close pending first    */
@@ -209,9 +219,8 @@ _ScalePost_Build:
 	ld.b	0[r11], r13
 	andi	0xff, r13, r14		/* col = *texptr                          */
 .Lt_odd_nrf:
-	add	-1, r10			/* row-- (now even)                       */
-	cmp	r7, r10
-	mov	r10, r15		/* filler                                 */
+	add	-1, r10			/* row-- (now even); sets flags           */
+	mov	r16, r16		/* filler (dodges ADD->Bcc flag stall)    */
 	blt	.Lex_pending		/* row < toprow, pending byte open        */
 
 .Lt_even:				/* emit EVEN row: pack and write the word */
@@ -236,9 +245,8 @@ _ScalePost_Build:
 	ld.b	0[r11], r13
 	andi	0xff, r13, r14
 .Lt_even_nrf:
-	add	-1, r10			/* row-- (now odd)                        */
-	cmp	r7, r10
-	mov	r10, r15		/* filler                                 */
+	add	-1, r10			/* row-- (now odd); sets flags            */
+	mov	r16, r16		/* filler                                 */
 	bge	.Lt_odd
 	br	.Lex_fresh		/* row < toprow, word complete            */
 
@@ -253,16 +261,18 @@ _ScalePost_Build:
 	br	.Lex_fresh
 
 	/* ---- top-fill entries ---- */
-.Lex_pending:				/* r10 = next row, EVEN; r18 = pending    */
+.Lex_pending:				/* r10 = next row - toprow, EVEN row      */
 	st.h	r18, 0[r16]		/* close the word: (0<<8) | pending       */
 	out.h	r18, 0x604[r0]
 	add	2, r16
+	add	r7, r10			/* un-bias: back to the real row number   */
 	mov	r10, r17
 	shr	1, r17			/* r10/2 full zero words remain           */
 	mov	1, r19			/* final fill -> return after             */
 	br	.Lfill
 
-.Lex_fresh:				/* r10 = next row, ODD (or -1); no pending*/
+.Lex_fresh:				/* r10 = next row - toprow, ODD (or -1)   */
+	add	r7, r10			/* un-bias: back to the real row number   */
 	addi	1, r10, r17
 	shr	1, r17			/* (r10+1)/2 zero words (0 when r10=-1)   */
 	mov	1, r19
@@ -283,7 +293,9 @@ _ScalePost_Build:
  *
  * Leaf; uses only r6..r9, all caller-saved.
  * ------------------------------------------------------------------------ */
-	.align 2
+	.align 5			/* 32-byte aligned: keeps this routine out of
+				 * ScalePost_Build's last profile bucket, so the
+				 * two are attributed separately */
 _ScalePost_Blast:
 	/* r6 = src, r7 = nwords */
 .Lblast:

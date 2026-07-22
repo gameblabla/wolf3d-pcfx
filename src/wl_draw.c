@@ -614,29 +614,16 @@ void ScaleSkyPost (void)
 ====================
 */
 
-void HitVertWall (void)
+/* Open a new vertical post. Split out of HitVertWall, and noinline, so the
+ * path HitVertWall takes on a MERGE -- which is 84% of columns once posts are
+ * coalesced -- is a short straight line instead of sharing a 552-byte function
+ * with the wallpic/PM_GetPage tail. The V810's icache is 1 KB direct-mapped and
+ * the per-column chain is several KB, so what matters is how many bytes each
+ * column actually touches: a profile charged HitVertWall 11.1M icache misses
+ * at CPI 5.87, i.e. nearly every fetch missing. */
+static __attribute__((noinline)) void StartVertPost (int texture)
 {
     int wallpic;
-    int texture;
-
-    texture = ((yintercept - texdelta) >> FIXED2TEXSHIFT) & TEXTUREMASK;
-
-    if (xtilestep == -1)
-    {
-        texture = TEXTUREMASK - texture;
-        xintercept += TILEGLOBAL;
-    }
-
-    if (lastside == 1 && lastintercept == xtile && lasttilehit == tilehit
-        && lasttexture == texture)
-    {
-        /* same texture column of the same wall face -- widen the pending post */
-        wallheight[pixx] = wallheight[pixx - 1];
-        postwidth++;
-        return;
-    }
-    if (lastside != -1)
-        ScalePost ();                   /* flush the post this one ends */
 
     lastside = 1;
     lastintercept = xtile;
@@ -666,6 +653,32 @@ void HitVertWall (void)
 #endif
 }
 
+void HitVertWall (void)
+{
+    int texture;
+
+    texture = ((yintercept - texdelta) >> FIXED2TEXSHIFT) & TEXTUREMASK;
+
+    if (xtilestep == -1)
+    {
+        texture = TEXTUREMASK - texture;
+        xintercept += TILEGLOBAL;
+    }
+
+    if (lastside == 1 && lastintercept == xtile && lasttilehit == tilehit
+        && lasttexture == texture)
+    {
+        /* same texture column of the same wall face -- widen the pending post */
+        wallheight[pixx] = wallheight[pixx - 1];
+        postwidth++;
+        return;
+    }
+    if (lastside != -1)
+        ScalePost ();                   /* flush the post this one ends */
+
+    StartVertPost (texture);
+}
+
 
 /*
 ====================
@@ -678,27 +691,10 @@ void HitVertWall (void)
 ====================
 */
 
-void HitHorizWall (void)
+/* Open a new horizontal post -- see StartVertPost. */
+static __attribute__((noinline)) void StartHorizPost (int texture)
 {
     int wallpic;
-    int texture;
-
-    texture = ((xintercept - texdelta) >> FIXED2TEXSHIFT) & TEXTUREMASK;
-
-    if (ytilestep == -1)
-        yintercept += TILEGLOBAL;
-    else
-        texture = TEXTUREMASK - texture;
-
-    if (lastside == 0 && lastintercept == ytile && lasttilehit == tilehit
-        && lasttexture == texture)
-    {
-        wallheight[pixx] = wallheight[pixx - 1];
-        postwidth++;
-        return;
-    }
-    if (lastside != -1)
-        ScalePost ();
 
     lastside = 0;
     lastintercept = ytile;
@@ -726,6 +722,30 @@ void HitHorizWall (void)
 #ifdef USE_SKYWALLPARALLAX
     postsourcesky = postsource - texture;
 #endif
+}
+
+void HitHorizWall (void)
+{
+    int texture;
+
+    texture = ((xintercept - texdelta) >> FIXED2TEXSHIFT) & TEXTUREMASK;
+
+    if (ytilestep == -1)
+        yintercept += TILEGLOBAL;
+    else
+        texture = TEXTUREMASK - texture;
+
+    if (lastside == 0 && lastintercept == ytile && lasttilehit == tilehit
+        && lasttexture == texture)
+    {
+        wallheight[pixx] = wallheight[pixx - 1];
+        postwidth++;
+        return;
+    }
+    if (lastside != -1)
+        ScalePost ();
+
+    StartHorizPost (texture);
 }
 
 //==========================================================================
