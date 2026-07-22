@@ -303,6 +303,7 @@ void IN_ReadControl (ControlInfo *info)
 	info->button1 = (buttons & (1 << 1)) != 0;
 	info->button2 = (buttons & (1 << 2)) != 0;
 	info->button3 = (buttons & (1 << 3)) != 0;
+	info->start   = (pad & WV_PAD_MENU) != 0;
 	info->dir = DirTable[((my + 1) * 3) + (mx + 1)];
 }
 

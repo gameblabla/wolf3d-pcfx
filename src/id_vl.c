@@ -253,41 +253,45 @@ void VL_GetColor	(int color, int *red, int *green, int *blue)
 =
 = VL_SetPalette
 =
-= PC-FX: this port has one static VGA palette baked to hardware YUV at boot
-= (wolf_palette_yuv[], see wolf_video.h); there's no per-call RGB->YUV
-= reconversion. Runtime "palette sets" (fades, flashes, redshifts) are
-= approximated as a brightness fade against that fixed table via
-= WV_SetPaletteFade -- close enough for the mostly-monochrome flash effects
-= this engine uses SetPalette for (damage red flash, bonus flash), and the
-= common `VL_SetPalette(gamepal, ...)` "back to normal" call maps exactly to
-= full brightness. curpal[] is still tracked (for VL_GetColor / VL_GetPalette
-= readers) even though only its overall brightness actually reaches hardware.
+= PC-FX: uploads `palette` to the VCE as the colours every subsequent fade
+= level is derived from (WV_SetPaletteRGB), so whole-palette effects land
+= faithfully instead of being flattened into a brightness change.
+=
+= This used to approximate any palette set as a fade level, by comparing the
+= incoming palette's total r+g+b against gamepal's. That cannot represent the
+= two effects the engine actually uses VL_SetPalette for: wl_play.c's damage
+= red-shift and bonus white-shift push colour toward red/yellow at roughly
+= CONSTANT total brightness, so the heuristic computed a fade of ~1.0 and the
+= flashes were invisible -- and where they did move the sum, the screen dimmed
+= rather than tinted. Converting the palette for real is both correct and, at
+= 256 analytic RGB->YUV conversions on a transition frame, cheap enough.
+=
+= `forceupdate` is NOT honoured as an upload gate. In Wolf4SDL it only decides
+= whether to also push the framebuffer (VH_UpdateScreen); the palette itself
+= always reaches hardware. Gating on it here is what kept UpdatePaletteShifts
+= -- which passes false on every one of its three paths -- from ever showing a
+= flash at all.
 =
 =================
 */
 
 void VL_SetPalette (wolf_rgb_t *palette, bool forceupdate)
 {
-    memcpy(curpal, palette, sizeof(wolf_rgb_t) * 256);
+    (void)forceupdate;
 
-    if (forceupdate)
-    {
-        /* Approximate: if this is the plain gamepal (normal, unshifted),
-         * that's full brightness; anything else (redshift/whiteshift
-         * flashes) is approximated as a partial fade -- see comment above.
-         * Cheap heuristic: compare the whole-palette midpoint brightness. */
-        int i, sum = 0, basesum = 0;
-        for (i = 0; i < 256; i++)
-        {
-            sum += palette[i].r + palette[i].g + palette[i].b;
-            basesum += gamepal[i].r + gamepal[i].g + gamepal[i].b;
-        }
-        if (basesum == 0) basesum = 1;
-        int fade = (sum * WV_PALETTE_FADE_FULL) / basesum;
-        if (fade > WV_PALETTE_FADE_FULL) fade = WV_PALETTE_FADE_FULL;
-        if (fade < 0) fade = 0;
-        WV_SetPaletteFade (fade);
-    }
+    /* UpdatePaletteShifts re-sets the same palette every frame for the
+     * duration of a flash (the shift INDEX only changes every few tics), and
+     * re-sets gamepal every frame once one has decayed. Skip the conversion
+     * and the 256-entry VCE upload when nothing actually changed. */
+    if (!memcmp (curpal, palette, sizeof(wolf_rgb_t) * 256))
+        return;
+
+    memcpy (curpal, palette, sizeof(wolf_rgb_t) * 256);
+
+    if (palette == gamepal)
+        WV_RestorePalette ();      /* exact baked colours, no round-trip loss */
+    else
+        WV_SetPaletteRGB ((const unsigned char *)palette, sizeof(wolf_rgb_t));
 }
 
 
@@ -316,6 +320,22 @@ void VL_GetPalette (wolf_rgb_t *palette)
 =
 = Fades the current palette to the given color in the given number of steps
 =
+= PC-FX: the target colour is ignored (every caller but two fades to black,
+= and WV_FadeTo only ramps brightness), but the fade is made to actually
+= REACH black. Two things otherwise survive it:
+=
+=  - Any active flash tint. A fade-out that starts while a damage red-shift
+=    is up would ramp the RED palette down and land on a dark red, not black.
+=    Dropping the tint first puts the ramp back on the real colours.
+=  - The two HuC6270 VDC layers (weapon sprites, font/HUD tiles). They
+=    composite from their own VCE palette banks, which no amount of KING
+=    fading touches, so the weapon and status bar stayed at full brightness
+=    over the blacked-out scene -- most visible fading off a level exit.
+=    Blanked at the BOTTOM of the ramp rather than the top, so they dim with
+=    the scene for the whole fade and only wink out once everything else is
+=    already black; VL_FadeIn (or WV_SceneFrameTick, for the gameplay ramp)
+=    brings them back.
+=
 =================
 */
 
@@ -323,7 +343,10 @@ void VL_FadeOut (int start, int end, int red, int green, int blue, int steps)
 {
     (void)start; (void)end; (void)red; (void)green; (void)blue;
 
+    VL_SetPalette (gamepal, false);   /* drop any flash tint; ramp real colours */
+
     WV_FadeTo (0, steps);
+    WV_VdcBlank (1);
     screenfaded = true;
 }
 
@@ -340,6 +363,12 @@ void VL_FadeIn (int start, int end, wolf_rgb_t *palette, int steps)
 {
     (void)start; (void)end; (void)palette;
 
+    /* Deliberately does NOT unblank the VDC layers. Static screens (menus,
+     * intermission, the end screens) draw entirely into KING BG0 and never
+     * use them, so bringing them back here would only let a stale weapon SAT
+     * or HUD tilemap from the level we just left pop up over the new screen.
+     * Gameplay re-shows them itself, on its next drawn frame -- see
+     * WV_BeginFrame. */
     WV_FadeTo (WV_PALETTE_FADE_FULL, steps);
     screenfaded = false;
 }

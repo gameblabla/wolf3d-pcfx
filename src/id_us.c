@@ -484,6 +484,60 @@ char USL_RotateChar(char ch, int dir)
     return charSet[i];
 }
 
+//
+//	USL_EnsureCharAt() - Makes s[cursor] a real, writable character, extending
+//		the string by one if the cursor is currently sitting on its
+//		terminator. Returns false if there is no room to extend (the string is
+//		already at maxchars, or at maxwidth pixels).
+//
+//		Factored out of US_LineInput's up/down/right branches, which each had
+//		this open-coded against an UNINITIALISED `len` -- the limit test read
+//		stack garbage, so growing the string either wrongly refused (garbage >=
+//		maxchars, the common case: no letter past the first could be entered)
+//		or wrongly allowed. Measuring the string here is what makes the limits
+//		mean anything.
+//
+static boolean
+USL_EnsureCharAt(char *s,int cursor,int maxchars,int maxwidth)
+{
+	word	w,h;
+
+	if (s[cursor])
+		return true;
+	if (cursor >= MaxString - 1)
+		return false;
+
+	USL_MeasureString(s,&w,&h);
+	if ((int) strlen(s) >= maxchars || (maxwidth && w >= maxwidth))
+		return false;
+
+	s[cursor + 1] = '\0';
+	return true;
+}
+
+//
+//	USL_AdvanceCursor() - Moves the cursor one character right, extending the
+//		string with a space if it is at the end. Returns false if it could not
+//		move. Shared by the d-pad's East direction and (PC-FX) the FIRE
+//		button's "next character" step -- see US_LineInput.
+//
+static boolean
+USL_AdvanceCursor(char *s,int *cursor,int maxchars,int maxwidth)
+{
+	if (*cursor >= MaxString - 1)
+		return false;
+
+	if (!s[*cursor])
+	{
+		if (!USL_EnsureCharAt(s,*cursor,maxchars,maxwidth))
+			return false;
+		s[*cursor] = ' ';
+	}
+
+	(*cursor)++;
+	return true;
+}
+
 ///////////////////////////////////////////////////////////////////////////
 //
 //	US_LineInput() - Gets a line of user input at (x,y), the string defaults
@@ -492,6 +546,21 @@ char USL_RotateChar(char ch, int dir)
 //		true), nothing is copied into buf, and false is returned. If the
 //		user hits return, the current string is copied into buf, and true is
 //		returned
+//
+//		PC-FX pad mapping (this is the high-score name entry, so it has to be
+//		usable with no keyboard attached):
+//
+//		  UP / DOWN     cycle the character under the cursor through
+//		                USL_RotateChar's set (space, A-Z, punctuation, 0-9)
+//		  FIRE          accept it and step to the next character
+//		  LEFT / RIGHT  move between characters without changing them
+//		  SELECT        backspace
+//		  RUN           commit the name and leave
+//
+//		FIRE used to commit, which left no way to enter more than the first
+//		letter without a keyboard, and RUN only ever reached here as a
+//		synthesised Escape (i.e. discard). ci.start (see id_in.h) is what
+//		separates RUN from Escape.
 //
 ///////////////////////////////////////////////////////////////////////////
 boolean
@@ -511,6 +580,9 @@ US_LineInput(int x,int y,char *buf,const char *def,boolean escok,
 	longword	curtime, lasttime, lastdirtime, lastbuttontime, lastdirmovetime;
 	ControlInfo ci;
 	byte        lastdir = dir_None;
+	/* Edge state for the two PC-FX pad actions -- see the button block below.
+	 * Both start "down" so a button held on entry must be released first. */
+	boolean     lastb0 = true, laststart = true;
 
 	if (def)
 		snprintf (s,sizeof(s),"%s",def);
@@ -564,43 +636,22 @@ US_LineInput(int x,int y,char *buf,const char *def,boolean escok,
 					checkkey = false;
 					break;
 				case dir_East:
-					if(cursor >= MaxString - 1) break;
-
-					if(!s[cursor])
-					{
-						USL_MeasureString(s,&w,&h);
-						if (len >= maxchars || (maxwidth && w >= maxwidth))
-                            break;
-
-						s[cursor] = ' ';
-						s[cursor + 1] = 0;
-					}
-					cursor++;
+					USL_AdvanceCursor(s,&cursor,maxchars,maxwidth);
 					cursormoved = true;
 					checkkey = false;
 					break;
 
 				case dir_North:
-					if(!s[cursor])
-					{
-						USL_MeasureString(s,&w,&h);
-						if (len >= maxchars || (maxwidth && w >= maxwidth))
-                            break;
-						s[cursor + 1] = 0;
-					}
+					if(!USL_EnsureCharAt(s,cursor,maxchars,maxwidth))
+						break;
 					s[cursor] = USL_RotateChar(s[cursor], 1);
 					redraw = true;
 					checkkey = false;
 					break;
 
 				case dir_South:
-					if(!s[cursor])
-					{
-						USL_MeasureString(s,&w,&h);
-						if (len >= maxchars || (maxwidth && w >= maxwidth))
-                            break;
-						s[cursor + 1] = 0;
-					}
+					if(!USL_EnsureCharAt(s,cursor,maxchars,maxwidth))
+						break;
 					s[cursor] = USL_RotateChar(s[cursor], -1);
 					redraw = true;
 					checkkey = false;
@@ -608,15 +659,47 @@ US_LineInput(int x,int y,char *buf,const char *def,boolean escok,
 			}
 		}
 
-		if((int)(curtime - lastbuttontime) > TickBase / 4)   // 250 ms
+		//
+		// PC-FX pad entry (see the function comment): FIRE steps to the next
+		// character, RUN commits the whole name. These are edge-triggered on
+		// the press, not level-triggered like the d-pad above -- at ~20fps a
+		// held button would otherwise repeat every frame, running the cursor
+		// off the end of the field on a single tap. The "was down" flags start
+		// true so a button still held from the screen before (RUN, invariably,
+		// since that is what dismissed it) must be released before it counts.
+		//
+		// The ACTION is edge-triggered (a tap must not run the cursor off the
+		// end of the field at ~20fps), but the checkkey suppression lasts as
+		// long as the button is HELD. IN_UpdateVirtualKeyboard synthesises
+		// sc_Return from FIRE and sc_Escape from RUN on every poll, so a
+		// press held past its own edge frame would otherwise fall straight
+		// through to the sc_Return/sc_Escape cases below -- committing (or
+		// cancelling) the name on the very button that is supposed to be
+		// stepping through it.
+		if(ci.button0)                 // FIRE: next character
 		{
-			if(ci.button0)             // acts as return
+			if(!lastb0)
+			{
+				USL_AdvanceCursor(s,&cursor,maxchars,maxwidth);
+				cursormoved = true;
+			}
+			checkkey = false;
+		}
+		if(ci.start)                   // RUN: commit
+		{
+			if(!laststart)
 			{
 				snprintf (buf,maxchars + 1,"%s",s);
 				done = true;
 				result = true;
-				checkkey = false;
 			}
+			checkkey = false;
+		}
+		lastb0 = ci.button0;
+		laststart = ci.start;
+
+		if((int)(curtime - lastbuttontime) > TickBase / 4)   // 250 ms
+		{
 			if(ci.button1 && escok)    // acts as escape
 			{
 				done = true;

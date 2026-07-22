@@ -69,6 +69,32 @@ void WV_SetPaletteFade(int fade);
  * damage-flash type transitions. */
 void WV_FadeTo(int target_fade, int steps);
 
+/* Replace the colours the palette is derived from with an engine-supplied
+ * RGB888 table (`stride` bytes per entry, WOLF_PALETTE_COUNT entries, the
+ * first three bytes of each being R,G,B -- so a wolf_rgb_t[] can be passed
+ * straight in). This is what makes the engine's whole-palette wash effects
+ * actually reach the screen: wl_play.c's damage red-shift and bonus
+ * white-shift rebuild all 256 colours rather than dimming them, so they
+ * cannot be expressed as a fade level. Composes with the fade -- a flash
+ * during a fade-out stays correctly dimmed -- and retints the RAINBOW
+ * floor/ceiling entries too, so the sky washes red with the walls.
+ * Comparatively expensive (256 RGB->YUV conversions + a full VCE upload);
+ * intended for flash transitions, not per-frame use. */
+void WV_SetPaletteRGB(const unsigned char *rgb, int stride);
+
+/* Undo WV_SetPaletteRGB, returning to the baked wolf_palette_yuv[] table (a
+ * closer match to the original VGA palette than converting gamepal[] back
+ * would be). Cheap no-op when no tint is active. */
+void WV_RestorePalette(void);
+
+/* Blank (1) or re-show (0) BOTH HuC6270 VDC layers -- the weapon sprites and
+ * the font/HUD BG tiles. Those composite from VCE palette banks the 0..255
+ * KING fade never touches, so without this a "fade to black" leaves the
+ * weapon and status bar fully lit over an otherwise black screen. Idempotent
+ * and cheap (two register writes, and only when the state actually changes).
+ * See the block comment in wolf_video.c for the bracketing convention. */
+void WV_VdcBlank(int blank);
+
 /* Program the RAINBOW floor/ceiling layer's two colors (palette indices into
  * the normal 0..255 game palette, same values the old flat-fill used). Cheap
  * (two VCE palette writes); no-ops if ceil_idx hasn't changed since the last

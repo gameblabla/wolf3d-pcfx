@@ -67,6 +67,13 @@ enum Direction
 typedef	struct
 {
     boolean     button0,button1,button2,button3;
+    /* PC-FX addition: the FX-Pad's RUN button, which has no ControlInfo
+     * equivalent in the original (there it is only ever synthesised as
+     * Escape, see IN_UpdateVirtualKeyboard). Surfaced separately so a screen
+     * can use RUN as a positive "commit" without inheriting Escape's
+     * cancel-and-discard meaning -- US_LineInput's name entry is the one
+     * caller that needs the distinction. */
+    boolean     start;
     int16_t     x,y;
     int16_t     xaxis,yaxis;
     byte        dir;

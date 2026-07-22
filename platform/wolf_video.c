@@ -18,6 +18,7 @@
 
 #include <pcfx/king.h>
 #include <pcfx/tetsu.h>
+#include <pcfx/vdc.h>       /* VDC_REG_CR / VDC_CR_SB / VDC_CR_BB: WV_VdcBlank */
 #include <pcfx/contrlr.h>
 #include <eris/cd.h>
 #include <eris/cdda.h>
@@ -198,14 +199,19 @@ static int s_rainbow_fade      = 0;
 static int s_rainbow_ramp_steps = 0;   /* frames left in the active ramp, 0 = none */
 static int s_rainbow_ramp_total = 1;   /* total steps of the active ramp          */
 
-static uint16_t fade_yuv(uint16_t c, int level);   /* defined below, in the palette-fade section */
+/* Both defined below, in the palette-fade section. s_base_yuv is the (possibly
+ * flash-tinted) colour table every palette upload reads -- RAINBOW included,
+ * so a damage red-shift washes the sky and floor along with everything else. */
+static uint16_t fade_yuv(uint16_t c, int level);
+static uint16_t s_base_yuv[WOLF_PALETTE_COUNT];
+static int      s_palette_fade = WV_PALETTE_FADE_FULL;
 
 static void upload_rainbow_palette(void)
 {
     tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_CEIL_INDEX),
-                       fade_yuv(wolf_palette_yuv[s_rainbow_ceil_idx], s_rainbow_fade));
+                       fade_yuv(s_base_yuv[s_rainbow_ceil_idx], s_rainbow_fade));
     tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_FLOOR_INDEX),
-                       fade_yuv(wolf_palette_yuv[s_rainbow_floor_idx], s_rainbow_fade));
+                       fade_yuv(s_base_yuv[s_rainbow_floor_idx], s_rainbow_fade));
 }
 
 /* HuC6271 RAINBOW decoder control ports 0x200..0x214 (direct out.b/out.h,
@@ -334,6 +340,8 @@ void WV_SceneFrameTick(void)
         WV_SetPaletteFade(level);
     }
     s_rainbow_ramp_steps--;
+    /* The unblank is left to the next tick's fully-lit check above, so every
+     * path back into gameplay goes through the same one rule. */
 }
 
 static void rainbow_init(void)
@@ -413,7 +421,21 @@ void pcfx_present_flush(void)
 
 /* -------------------------------------------------------------- palette ---- */
 #define PAL_COUNT WOLF_PALETTE_COUNT
-static int s_palette_fade = WV_PALETTE_FADE_FULL;
+
+/* s_palette_fade and s_base_yuv are both declared further up, next to
+ * upload_rainbow_palette(), their other reader.
+ *
+ * s_base_yuv is the colours every upload fades FROM. Normally a verbatim copy of the baked
+ * wolf_palette_yuv[] table, but WV_SetPaletteRGB() can retint it in place for
+ * the engine's full-palette effects (wl_play.c's damage red-shift and bonus
+ * white-shift, which rebuild all 256 entries rather than dimming them). Kept
+ * separate from s_palette_fade so a flash and a fade compose correctly: the
+ * flash decides the colours, the fade decides how bright they are, and
+ * upload_palette() below always applies both. Also feeds the RAINBOW
+ * floor/ceiling entries (upload_rainbow_palette), so the sky and floor take
+ * the same tint as the walls instead of staying stubbornly unflashed.
+ * (Declared up with upload_rainbow_palette, its other reader.) */
+static int s_base_tinted = 0;   /* 0 = s_base_yuv is the baked table verbatim */
 
 /* Linear per-channel fade of a Y8U4V4 word toward neutral black (0x0088),
  * same shape as doom-pcfx's fade_yuv -- generic Y/U/V interpolation, no
@@ -435,7 +457,7 @@ static uint16_t fade_yuv(uint16_t c, int level)
 static void upload_palette(void)
 {
     for (int i = 0; i < PAL_COUNT; i++)
-        tetsu_set_palette((uint16_t)i, fade_yuv(wolf_palette_yuv[i], s_palette_fade));
+        tetsu_set_palette((uint16_t)i, fade_yuv(s_base_yuv[i], s_palette_fade));
 }
 
 void WV_SetPaletteFade(int fade)
@@ -444,6 +466,54 @@ void WV_SetPaletteFade(int fade)
     if (fade > WV_PALETTE_FADE_FULL) fade = WV_PALETTE_FADE_FULL;
     s_palette_fade = fade;
     upload_palette();
+}
+
+/* Analytic RGB888 -> Y8U4V4, the seed step of tools/wolf_assets.py's
+ * rgb_to_yuv() with its +/-3 refinement search dropped. The search buys a
+ * closer match to the original VGA colour, which is worth doing offline for
+ * the one palette the game spends all its time in; it is not worth 49
+ * candidate evaluations x 256 entries at runtime for a flash that is on
+ * screen for a few frames and is overwhelmingly one hue anyway. The seed
+ * alone lands within a step or two of the searched answer, which is
+ * imperceptible under a saturated red/white wash. */
+static uint16_t rgb_to_yuv_fast(int r, int g, int b)
+{
+    int y = (77 * r + 150 * g + 29 * b) >> 8;
+    int u4 = 8 + (b - y) / 32;
+    int v4 = 8 + (r - y) / 18;
+
+    if (u4 < 0) u4 = 0; else if (u4 > 15) u4 = 15;
+    if (v4 < 0) v4 = 0; else if (v4 > 15) v4 = 15;
+    if (y < 1) y = 1; else if (y > 255) y = 255;
+
+    return (uint16_t)((y << 8) | (u4 << 4) | v4);
+}
+
+/* See wolf_video.h. Retints the base palette from an engine-side RGB table,
+ * then re-uploads through the current fade level. */
+void WV_SetPaletteRGB(const unsigned char *rgb, int stride)
+{
+    for (int i = 0; i < PAL_COUNT; i++, rgb += stride)
+        s_base_yuv[i] = rgb_to_yuv_fast(rgb[0], rgb[1], rgb[2]);
+    s_base_tinted = 1;
+    upload_palette();
+    upload_rainbow_palette();   /* keep the sky/floor in step with the wash */
+}
+
+/* See wolf_video.h. Drops any tint and goes back to the baked table, which is
+ * a better reproduction of the VGA palette than round-tripping gamepal[]
+ * through rgb_to_yuv_fast() would be. Cheap no-op when no tint is active --
+ * UpdatePaletteShifts calls the "back to normal" path every frame once a
+ * flash has decayed. */
+void WV_RestorePalette(void)
+{
+    if (!s_base_tinted)
+        return;
+    for (int i = 0; i < PAL_COUNT; i++)
+        s_base_yuv[i] = wolf_palette_yuv[i];
+    s_base_tinted = 0;
+    upload_palette();
+    upload_rainbow_palette();
 }
 
 /* Blocking step fade, one vsync per step (mirrors doom-pcfx's I_FadePalette_e32).
@@ -606,7 +676,48 @@ void WV_Init(void)
 
     rainbow_init();
 
+    /* Seed the (untinted) base colour table before the first upload -- every
+     * palette write from here on goes through s_base_yuv, not the baked table
+     * directly, so that WV_SetPaletteRGB can retint it later. */
+    for (int i = 0; i < PAL_COUNT; i++)
+        s_base_yuv[i] = wolf_palette_yuv[i];
+    s_base_tinted = 0;
+
     WV_SetPaletteFade(0);  /* start black; caller fades in explicitly via WV_FadeTo */
+}
+
+/* -------------------------------------------------------------- VDC blank --
+ * The weapon sprites (pcfx_weapon.c) and the font/HUD BG tiles (pcfx_text.c)
+ * are composited by the two HuC6270 VDCs from VCE palette banks of their own,
+ * NOT from the 0..255 KING palette every fade here drives. So a "fade to
+ * black" that only ramps s_palette_fade takes the walls, sprites and floor
+ * down to nothing and leaves the weapon and the status bar sitting at full
+ * brightness on an otherwise black screen -- which is exactly what a fade off
+ * a gameplay frame must not look like.
+ *
+ * Rather than duplicate the fade ramp across three different palette banks,
+ * blank the VDC layers outright for the duration: CR bits 6/7 (sprite-blank /
+ * background-blank) gate both chips' output in hardware, cost two register
+ * writes, and restore instantly. Callers bracket a fade with blank(1) at the
+ * bottom of the fade-out and blank(0) once the next screen has faded back in;
+ * see VL_FadeOut/VL_FadeIn in src/id_vl.c and WV_SceneFrameTick above for the
+ * gameplay-side re-show. Idempotent, so call sites don't have to track state.
+ *
+ * CR is written directly rather than through a read-modify-write: it is
+ * partly write-only, which is the same reason pcfx_weapon_init/pcfx_text_init
+ * set it with a bare vdc_setreg. 0xC0 (SB|BB) is the value both of those
+ * settle on, so restoring it here matches boot state exactly. */
+static int s_vdc_blanked = 0;
+
+void WV_VdcBlank(int blank)
+{
+    blank = blank ? 1 : 0;
+    if (blank == s_vdc_blanked)
+        return;
+    s_vdc_blanked = blank;
+
+    for (int chip = 0; chip < 2; chip++)
+        vdc_setreg(chip, VDC_REG_CR, blank ? 0 : (VDC_CR_SB | VDC_CR_BB));
 }
 
 /* -------------------------------------------------------------- present ---- */
@@ -622,6 +733,19 @@ void WV_BeginFrame(void)
         g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
     }
     s_gameplay_frame = 1;
+
+    /* Gameplay is drawing, so whatever a fade-out blanked is wanted again --
+     * the weapon and the status bar belong to the level, not to the static
+     * screen we just came back from. This is deliberately keyed to "a
+     * gameplay frame is starting" rather than to any particular fade call:
+     * VW_FadeOut has ~30 call sites and there is more than one way back into
+     * a level (the scene ramp at level start, PlayLoop's own blocking
+     * VW_FadeIn when returning from the menu, the `died` respawn path that
+     * fades nothing at all). Pairing the unblank with the one function every
+     * one of those must go through makes "blanked forever" unreachable
+     * instead of merely unlikely. Costs one compare per frame -- WV_VdcBlank
+     * early-outs when the state already matches. */
+    WV_VdcBlank(0);
 
     /* Cheap opportunistic poll: if the previous frame's flip is still pending
      * and the raster happens to already be in its window, service it now
