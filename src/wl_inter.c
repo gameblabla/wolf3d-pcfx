@@ -12,44 +12,63 @@ int32_t lastBreathTime = 0;
  *
  * Every string on these screens is composed by Write() out of the 16x16
  * L_APIC..L_ZPIC / L_NUM0PIC.. lump pics (8x16 for ':' '!' '\''), so all the
- * DOS coordinates below are in 8-PIXEL CELLS and a character advances TWO of
- * them. The original layout runs right out to x=312 (e.g. "treasure ratio %"
- * from cell 1 is 19 chars = 304px, and the ratio numbers right-align to cell
- * 37 = x296), which this port's KING plane -- 256px wide, see id_vl.c's
- * screenWidth -- simply doesn't have. VL_MemToScreenScaledCoord clips rather
- * than asserting, so the DOS layout didn't crash: it silently lost everything
- * past x=256, which is most of the numbers.
+ * coordinates below are in 8-PIXEL CELLS and a character advances TWO of them.
+ * The DOS layout runs right out to x=312 (e.g. "treasure ratio    %" from cell
+ * 1 is 19 chars = 304px, and the ratio numbers right-align to cell 37 = x296),
+ * which this port's KING plane -- 256px wide, see id_vl.c's screenWidth --
+ * simply doesn't have. VL_MemToScreenScaledCoord clips rather than asserting,
+ * so the DOS layout didn't crash: it silently lost everything past x=256,
+ * which is most of the numbers. Everything here targets a right edge of x=240,
+ * i.e. a 16px margin on every line.
  *
- * Horizontally everything is pulled in to fit 32 cells. Vertically there is
- * MORE room than DOS had (208 usable rows above the 32-row VDC HUD strip, vs
- * DOS's 160), which is spent giving the bonus counter its own line -- at
- * 256 wide a six-digit bonus right-aligned to the screen edge would otherwise
- * run back into the "bonus" label.
+ * The art stays at its ORIGINAL resolution, and that is what drives the rest:
+ * a 104px-wide BJ portrait leaves only 136px beside it (cell 13 = x104..240),
+ * and 136px is exactly what a label and its value need side by side with no
+ * gap at all ("time" is 64px, mm:ss is 72px). So DOS's label-then-value rows
+ * don't survive here, and two things move:
  *
- * The ratio rows use foreign.h's SHORT (Victory-style) STR_RAT* labels rather
- * than the long STR_RAT2* "... ratio ..." ones: "treasure ratio" alone is 14
- * chars = 224px, which leaves no room for the number. Their start cells are
- * staggered (13/9/5) exactly the way DOS staggers its own, so the trailing
- * '%' of all three lands in the same column -- here cell 29 (x=232), with the
- * number right-aligned to butt up against it.
+ *   - The headline ("floor N" / "completed", 144px, or the secret floor's
+ *     152px "completed!") doesn't fit beside the portrait at all. It is
+ *     centred across the full width ABOVE the portrait, which in turn sits
+ *     lower than DOS's y=16.
+ *   - Every stat VALUE goes on its own row under its label rather than to the
+ *     right of it. That also solves the bonus counter, where a six-digit total
+ *     right-aligned to x=240 would have run back into the "bonus" label.
+ *
+ * Both are paid for out of vertical room DOS didn't have: 208 usable rows
+ * above the 32-row VDC HUD strip, against DOS's 160.
+ *
+ * The ratio rows sit below the portrait and use foreign.h's SHORT
+ * (Victory-style) STR_RAT* labels rather than the long STR_RAT2* "... ratio
+ * ..." ones: "treasure ratio" alone is 14 chars = 224px, which leaves no room
+ * for the number. Their start cells are staggered (12/8/4) exactly the way DOS
+ * staggers its own, so the trailing '%' of all three lands in the same column
+ * -- here cell 28 (x=224..240), with the number right-aligned against it.
  * ------------------------------------------------------------------------ */
-#define IX_TEXT_C       11      /* first text column clear of the BJ portrait gutter */
-#define IX_NUM_C        21      /* time / par-time digit column (ends at x=240) */
-#define IX_LEVELNUM_C   22      /* floor number, just right of "floor" */
-#define IX_RIGHT_C      30      /* bonus numbers right-align here (x=240) */
+#define IX_HEAD_C        7      /* "completed" (144px) centred across 256      */
+#define IX_HEADFLOOR_C   9      /* "floor" + its number, centred as a pair     */
+#define IX_LEVELNUM_C   20
+#define IX_SECRET_C      4      /* "secret floor" (192px) centred              */
+#define IX_SECRETDONE_C  6      /* "completed!" (152px) centred                */
+#define IX_TEXT_C       13      /* stat labels, in the 136px beside the portrait */
+#define IX_NUM_C        21      /* time / par-time digits: x168..240           */
+#define IX_RIGHT_C      30      /* bonus numbers right-align here (x=240)      */
 #define IX_RATIO_C      28      /* ratio numbers right-align here (x=224), '%' follows */
 #define IX_RATKILL_C    12      /* start cells that put each STR_RAT*'s '%' in */
-#define IX_RATSECRET_C   8      /* column IX_RATIO_C -- 9/11/13 chars long */
+#define IX_RATSECRET_C   8      /* column IX_RATIO_C -- 9/11/13 chars long     */
 #define IX_RATTREASURE_C 4
 
-/* The breathing-BJ portrait (72x61 after tools/wolf_assets.py's LUMP_PIC_SCALE)
- * centred in the 0..IX_TEXT_C gutter: (88-72)/2 = 8 either side. VWB_DrawPic
- * masks x to a multiple of 8, so 8 is exact. IX_GUY_Y centres it against the
- * upper text block (rows 2..14, y16..128) rather than top-aligning it the way
- * the DOS 104px pic did. */
-#define IX_GUY_X         8
-#define IX_GUY_Y        40
-#define IX_BJWINS_X      8      /* Victory's 72x72 L_BJWINSPIC, same gutter */
+/* The BJ portrait, at its full 104x88, below the headline and above the ratio
+ * rows. VWB_DrawPic masks x to a multiple of 8, so IX_GUY_X must be one. */
+#define IX_GUY_X         0
+#define IX_GUY_Y        32
+#define IX_GUY_W       104
+#define IX_GUY_H        88
+/* BJ_Breathe's bob amplitude in pixels -- see the comment there for why the
+ * breathing can't be done by swapping pics on this data set. */
+#define IX_GUY_BOB       2
+
+#define IX_BJWINS_X      8      /* Victory's 88x88 L_BJWINSPIC */
 #define IX_BJWINS_Y      8
 
 
@@ -163,15 +182,14 @@ Victory (void)
 
 /* PC-FX 256-wide layout, same reasoning as the IX_* block at the top of this
  * file: RATIOX 4 puts the ratio numbers' right edge (RATIOX+24) in the shared
- * IX_RATIO_C column, and the rows move down into the taller screen so nothing
- * collides with L_BJWINSPIC. */
+ * IX_RATIO_C column, and the rows move below the 88x88 L_BJWINSPIC. Only 136px
+ * are free beside that portrait, so STR_TOTALTIME's "total time" (160px) is
+ * written as two lines rather than one. */
 #define RATIOX  4
-#define RATIOY  19
-#define TIMEX   11              /* the mm:ss digits (72px wide) -- roughly centred */
-#define TIMEY   14
-#define TOTALTIMEX 6            /* its label: "total time" is 160px, so cell 6 centres it.
-                                 * Separate from TIMEX because at 256 wide, starting the
-                                 * label at the digit column would run it to x=248. */
+#define RATIOY  16
+#define TIMEX   IX_NUM_C        /* the mm:ss digits: x168..240, same column as
+                                 * LevelCompleted's */
+#define TIMEY   9
 
 
 #ifdef SPEAR
@@ -212,9 +230,9 @@ Victory (void)
 #else
     Write (IX_TEXT_C, 2, STR_YOUWIN);
 
-    Write (TOTALTIMEX, TIMEY - 2, STR_TOTALTIME);
+    Write (IX_TEXT_C, TIMEY - 4, "total\ntime");
 
-    Write (6, RATIOY - 2, "averages");
+    Write (8, RATIOY - 3, "averages");
 
 #ifdef SPANISH
     Write (RATIOX + 2, RATIOY, STR_RATKILL);
@@ -257,7 +275,7 @@ Victory (void)
     if (min > 99)
         min = sec = 99;
 
-    i = TIMEX * 8 + 1;
+    i = TIMEX * 8;
     VWB_DrawPic (i, TIMEY * 8, L_NUM0PIC + (min / 10));
     i += 2 * 8;
     VWB_DrawPic (i, TIMEY * 8, L_NUM0PIC + (min % 10));
@@ -450,7 +468,18 @@ BJ_Breathe (void)
     if ((int32_t) GetTimeCount () - lastBreathTime > max)
     {
         which ^= 1;
-        VWB_DrawPic (IX_GUY_X, IX_GUY_Y, pics[which]);
+        /* PC-FX: the pic swap alone animates NOTHING on this data set.
+         * L_GUYPIC (chunk 43) and L_GUY2PIC (chunk 84) are byte-identical in
+         * VGAGRAPH.WL6 -- not just after decoding: VGAHEAD points both at
+         * 5314-byte runs whose compressed bytes compare equal, so id shipped
+         * the same portrait twice and DOS's own BJ_Breathe (see
+         * wolf3d/WOLFSRC/WL_INTER.C, identical logic) has nothing to show
+         * either. To make BJ visibly breathe, the alternate frame is also
+         * offset IX_GUY_BOB pixels down; the bar clears the full swept height
+         * first so the previous frame leaves no sliver behind. The pic swap is
+         * kept as-is so a data set with two REAL frames animates properly. */
+        VWB_Bar (IX_GUY_X, IX_GUY_Y, IX_GUY_W, IX_GUY_H + IX_GUY_BOB, VIEWCOLOR);
+        VWB_DrawPic (IX_GUY_X, IX_GUY_Y + (which ? IX_GUY_BOB : 0), pics[which]);
         VW_UpdateScreen ();
         lastBreathTime = GetTimeCount();
         max = 35;
@@ -637,21 +666,21 @@ LevelCompleted (void)
     {
 #ifndef JAPAN
         /* PC-FX layout -- see the IX_* block at the top of this file. */
-        Write (IX_TEXT_C, 2, "floor\ncompleted");
+        Write (IX_HEADFLOOR_C, 0, "floor");
+        Write (IX_LEVELNUM_C,  0, itoa (gamestate.mapon + 1, tempstr, 10));
+        Write (IX_HEAD_C,      2, "completed");
 
-        Write (IX_TEXT_C, 7, STR_BONUS);
-        Write (IX_RIGHT_C - 2, 9, "0");
-        Write (IX_TEXT_C, 12, STR_TIME);
+        Write (IX_TEXT_C, 4, STR_BONUS);
+        Write (IX_RIGHT_C - 2, 6, "0");
+        Write (IX_TEXT_C, 9, STR_TIME);
         Write (IX_TEXT_C, 14, STR_PAR);
 
-        Write (IX_RATKILL_C,     17, STR_RATKILL);
-        Write (IX_RATSECRET_C,   19, STR_RATSECRET);
-        Write (IX_RATTREASURE_C, 21, STR_RATTREASURE);
-
-        Write (IX_LEVELNUM_C, 2, itoa (gamestate.mapon + 1, tempstr, 10));
+        Write (IX_RATKILL_C,     19, STR_RATKILL);
+        Write (IX_RATSECRET_C,   21, STR_RATSECRET);
+        Write (IX_RATTREASURE_C, 23, STR_RATTREASURE);
 #endif
 
-        Write (IX_NUM_C, 14, parTimes[gamestate.episode * 10 + gamestate.mapon].timestr);
+        Write (IX_NUM_C, 16, parTimes[gamestate.episode * 10 + gamestate.mapon].timestr);
 
         //
         // PRINT TIME
@@ -668,15 +697,15 @@ LevelCompleted (void)
         sec %= 60;
 
         i = IX_NUM_C * 8;
-        VWB_DrawPic (i, 12 * 8, L_NUM0PIC + (min / 10));
+        VWB_DrawPic (i, 11 * 8, L_NUM0PIC + (min / 10));
         i += 2 * 8;
-        VWB_DrawPic (i, 12 * 8, L_NUM0PIC + (min % 10));
+        VWB_DrawPic (i, 11 * 8, L_NUM0PIC + (min % 10));
         i += 2 * 8;
-        Write (i / 8, 12, ":");
+        Write (i / 8, 11, ":");
         i += 1 * 8;
-        VWB_DrawPic (i, 12 * 8, L_NUM0PIC + (sec / 10));
+        VWB_DrawPic (i, 11 * 8, L_NUM0PIC + (sec / 10));
         i += 2 * 8;
-        VWB_DrawPic (i, 12 * 8, L_NUM0PIC + (sec % 10));
+        VWB_DrawPic (i, 11 * 8, L_NUM0PIC + (sec % 10));
 
         VW_UpdateScreen ();
         VW_FadeIn ();
@@ -704,7 +733,7 @@ LevelCompleted (void)
             {
                 ltoa ((int32_t) i * PAR_AMOUNT, tempstr, 10);
                 x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-                Write (x, 9, tempstr);
+                Write (x, 6, tempstr);
                 if (!(i % (PAR_AMOUNT / 10)))
                     SD_PlaySound (ENDBONUS1SND);
                 VW_UpdateScreen ();
@@ -731,7 +760,7 @@ LevelCompleted (void)
         {
             itoa (i, tempstr, 10);
             x = RATIOXX - (int) strlen(tempstr) * 2;
-            Write (x, 17, tempstr);
+            Write (x, 19, tempstr);
             if (!(i % 10))
                 SD_PlaySound (ENDBONUS1SND);
             VW_UpdateScreen ();
@@ -748,7 +777,7 @@ LevelCompleted (void)
             bonus += PERCENT100AMT;
             ltoa (bonus, tempstr, 10);
             x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-            Write (x, 9, tempstr);
+            Write (x, 6, tempstr);
             VW_UpdateScreen ();
             SD_PlaySound (PERCENT100SND);
         }
@@ -773,7 +802,7 @@ LevelCompleted (void)
         {
             itoa (i, tempstr, 10);
             x = RATIOXX - (int) strlen(tempstr) * 2;
-            Write (x, 19, tempstr);
+            Write (x, 21, tempstr);
             if (!(i % 10))
                 SD_PlaySound (ENDBONUS1SND);
             VW_UpdateScreen ();
@@ -790,7 +819,7 @@ LevelCompleted (void)
             bonus += PERCENT100AMT;
             ltoa (bonus, tempstr, 10);
             x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-            Write (x, 9, tempstr);
+            Write (x, 6, tempstr);
             VW_UpdateScreen ();
             SD_PlaySound (PERCENT100SND);
         }
@@ -814,7 +843,7 @@ LevelCompleted (void)
         {
             itoa (i, tempstr, 10);
             x = RATIOXX - (int) strlen(tempstr) * 2;
-            Write (x, 21, tempstr);
+            Write (x, 23, tempstr);
             if (!(i % 10))
                 SD_PlaySound (ENDBONUS1SND);
             VW_UpdateScreen ();
@@ -830,7 +859,7 @@ LevelCompleted (void)
             bonus += PERCENT100AMT;
             ltoa (bonus, tempstr, 10);
             x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-            Write (x, 9, tempstr);
+            Write (x, 6, tempstr);
             VW_UpdateScreen ();
             SD_PlaySound (PERCENT100SND);
         }
@@ -852,15 +881,15 @@ LevelCompleted (void)
         //
 done:   itoa (kr, tempstr, 10);
         x = RATIOXX - (int) strlen(tempstr) * 2;
-        Write (x, 17, tempstr);
+        Write (x, 19, tempstr);
 
         itoa (sr, tempstr, 10);
         x = RATIOXX - (int) strlen(tempstr) * 2;
-        Write (x, 19, tempstr);
+        Write (x, 21, tempstr);
 
         itoa (tr, tempstr, 10);
         x = RATIOXX - (int) strlen(tempstr) * 2;
-        Write (x, 21, tempstr);
+        Write (x, 23, tempstr);
 
         bonus = (int32_t) timeleft *PAR_AMOUNT +
             (PERCENT100AMT * (kr >= 100)) +
@@ -869,7 +898,7 @@ done:   itoa (kr, tempstr, 10);
         GivePoints (bonus);
         ltoa (bonus, tempstr, 10);
         x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-        Write (x, 9, tempstr);
+        Write (x, 6, tempstr);
 
         //
         // SAVE RATIO INFORMATION FOR ENDGAME
@@ -906,13 +935,13 @@ done:   itoa (kr, tempstr, 10);
         }
 #endif
 #else
-        /* PC-FX: three short lines instead of DOS's two -- at 16px per
-         * character "secret floor" is 192px, and this text has to start clear
-         * of the 104px BJ portrait. */
-        Write (IX_TEXT_C, 2, "secret\nfloor\ncompleted!");
+        /* PC-FX: centred across the full width above the portrait, same as
+         * the normal floor's headline. */
+        Write (IX_SECRET_C,     0, "secret floor");
+        Write (IX_SECRETDONE_C, 2, "completed!");
 #endif
 
-        Write (1, 16, "15000 bonus!");
+        Write (IX_SECRET_C, 16, "15000 bonus!");
 
         VW_UpdateScreen ();
         VW_FadeIn ();

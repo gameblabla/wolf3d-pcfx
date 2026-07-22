@@ -470,10 +470,38 @@ void WV_FadeTo(int target_fade, int steps)
     if (start == target_fade)
         return;
 
+    /* A fade that DARKENS takes RAINBOW down with it; a fade that brightens
+     * leaves RAINBOW alone. Both halves matter.
+     *
+     * Darkening: this is the fade off a gameplay frame (level exit ->
+     * LevelCompleted/Victory, death, menu). The ceiling and floor of that
+     * frame are not in the KING plane at all -- they're the free-running
+     * RAINBOW layer showing through BG0's index-0 colour key (see
+     * rainbow_rearm/KingClear). Ramping only the KING palette faded the walls,
+     * sprites and HUD to black while the sky and floor stayed at FULL
+     * brightness until the next screen overwrote them.
+     *
+     * Brightening: static screens deliberately paint index-0 BLACK and rely on
+     * RAINBOW being dark behind it (PreloadGraphics' "NOW LOADING", the menu
+     * VL_ClearScreen(0) calls). Letting VW_FadeIn light RAINBOW back up would
+     * show the previous level's stale sky colour through every one of them.
+     * Fading INTO gameplay is not this path anyway -- GameLoop arms
+     * WV_SceneFadeIn, which ramps both layers together per drawn frame.
+     *
+     * So the invariant is: RAINBOW is never brighter than the scene, and only
+     * WV_SceneFadeIn ever brightens it. Any ramp in flight is cancelled when
+     * we pull RAINBOW down, so a stale one can't resurrect it mid-fade. */
+    if (target_fade < s_rainbow_fade)
+        s_rainbow_ramp_steps = 0;
+
     for (int step = 1; step <= steps; step++) {
         wv_wait_vsync();
         s_palette_fade = start + ((target_fade - start) * step) / steps;
         upload_palette();
+        if (s_palette_fade < s_rainbow_fade) {
+            s_rainbow_fade = s_palette_fade;
+            upload_rainbow_palette();
+        }
     }
 }
 

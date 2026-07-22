@@ -99,19 +99,11 @@ ICON_PICS = list(range(91, 133))  # KNIFEPIC(91) .. MUTANTBJPIC(132), inclusive
 # them 1:1 and id_ca.c decompresses straight into the resident icon arena.
 LUMP_PICS = list(range(43, 86))   # L_GUYPIC(43) .. L_BJWINSPIC(85), inclusive
 
-# The three big portraits are baked SMALLER than the DOS originals. They sit in
-# a left-hand gutter whose width is set by where the text can start, and at 256
-# instead of 320 that gutter has to give up 64px: at their native 104px the
-# breathing-BJ pair pushed the first text column out to x=104, which left
-# "completed!" (152px) ending exactly on the right screen edge. Scaled down,
-# the text starts at x=88 and every line keeps a 16px right margin -- see the
-# IX_* layout block in src/wl_inter.c, which places these. Nearest-neighbour,
-# so no palette index is invented (scale_image).
-LUMP_PIC_SCALE = {
-    43: (72, 61),   # L_GUYPIC   104x88, aspect kept
-    84: (72, 61),   # L_GUY2PIC  (the exhale frame -- must match L_GUYPIC)
-    85: (72, 72),   # L_BJWINSPIC 88x88
-}
+# Everything here is baked at its ORIGINAL resolution -- the portraits are not
+# scaled down to buy horizontal room. At 256 wide a 104px portrait leaves only
+# 136px beside it, which is under the 144px "completed" needs, so src/
+# wl_inter.c moves that headline off the portrait's row instead of shrinking
+# the art. See the IX_* layout block there.
 
 
 def rgb_to_yuv(r, g, b):
@@ -367,10 +359,6 @@ def build_bootpack(wl6dir, vg, pt, out_path, pal=None, hud_png=None):
         if r is None:
             continue
         w, h, px = r
-        if chunk in LUMP_PIC_SCALE:
-            nw, nh = LUMP_PIC_SCALE[chunk]
-            px = scale_image(w, h, px, nw, nh)
-            w, h = nw, nh
         px = bytes(px)
         if safe_black and 0 in px:
             n_zero += px.count(0)
