@@ -1860,3 +1860,114 @@ the project directive) or a genuine restructuring of the hot cluster's
 code organization (not just its address, its actual size/shape), which
 would need to be planned and verified as its own dedicated effort, not
 another quick pass drawing from the current profile.
+
+## 2026-07-22 pass: hot-cluster icache footprint -- proved it's a capacity problem, not a placement problem (investigation only, no code change)
+
+Per the project owner's explicit authorization after the plateau above:
+attempt a larger-scope, address-controlled restructuring to genuinely
+shrink the per-column hot cluster's icache footprint below the point where
+it thrashes the 1 KB direct-mapped cache, going beyond the quick
+reorder-and-hope passes that had exhausted themselves. HEAD was `c5361b2`,
+20.64 fps (movement 1050/3050 fields, static(3000)=508) throughout.
+
+**Step 1: pin down the exact hardware cache model from source, not
+description.** Prior entries in this file describe the icache informally
+("1 KB direct-mapped", "846 of 1024 sets"). The actual model is in
+`pcfxemu/mednafen/hw_cpu/v810/v810_cpu.c`'s `V810_RDCACHE()` (this is the
+real V810 CPU's instruction-fetch path used for every build, not a
+profiler-only shadow model): `CI = (addr>>3)&0x7F` (128 lines), `SBI =
+(addr&4)>>2` (2 four-byte sub-blocks per line -> 8-byte lines, 128*8=1024
+bytes total, confirming the 1 KB direct-mapped description is exact), tag
+compare is `addr>>10` -- i.e. any two addresses whose low 10 bits match
+alias to the exact same line regardless of arrangement elsewhere. This
+confirms the earlier "1024" language was describing byte-granularity
+address-mod-1024 aliasing correctly, just informally.
+
+**Step 2: measure the REAL total footprint of the fully-hot (executed
+essentially every rendered column) subset, exactly, via `v810-nm`.**
+
+| function | bytes | mod-1024 range |
+|---|---|---|
+| WallRefresh | 1446 | [740..137] (wraps) |
+| ScalePost | 416 | [1016..407] (wraps) |
+| ScalePost_Build | 320 | [640..959] |
+| StartVertPost | 314 | [788..77] (wraps) |
+| StartHorizPost | 310 | [80..389] |
+| HitVertWall | 222 | [408..629] |
+| HitHorizWall | 222 | [632..853] |
+| CalcHeight | 132 | [400..531] |
+| FixedMul | 108 | [532..639] |
+| ScalePost_Blast | 96 | [960..31] (wraps) |
+| **total** | **3586** | |
+
+A byte-level occupancy simulation (each function's mod-1024 byte range
+marked, then counted) shows **all 1024 of 1024 cache-byte positions are
+covered by 2 or more of these ten functions simultaneously** -- there is
+no gap anywhere for a non-colliding placement, and this holds for ANY
+permutation of where each function is linked, since it's a pigeonhole
+result: 3586 bytes of code cannot occupy less than 3586 distinct
+mod-1024 slots' worth of *demand*, against only 1024 *available* slots.
+**`WallRefresh` alone (1446 bytes) already exceeds the entire cache's
+capacity (1024 bytes)** -- even in total isolation, with every other
+function in the program removed from the cache entirely, a single call to
+WallRefresh cannot fully reside in the icache; it necessarily begins
+evicting its own earlier instructions before it finishes executing once
+(let alone across the 256 calls/frame that also interleave calls to the
+other nine functions above).
+
+**Conclusion: this is a genuine capacity problem, not a placement
+problem, and no amount of deliberate linker-script address control (the
+approach authorized this pass) can fix it.** The earlier "2026-07-21
+investigation: ScalePost_Column icache placement" entry's finding --
+"shrinking the cluster itself... would have to come first" -- is now
+precisely quantified: the required cut is not a trim, it's a **~71%
+reduction (3586 -> ~1024 bytes or less) in the combined instruction count
+of these ten functions** to have any chance of full residency, and even a
+partial cut only produces a proportionally partial reduction in the
+guaranteed-miss floor, not a qualitative fix. That is not a linker-script
+task; it is a from-scratch reduction in the actual ray-cast/scale
+algorithm's instruction count, on code this project's own history already
+flags as its highest-bug-risk surface (2 prior real shipped bugs: the r20
+clobber, the add-immediate silent wrap).
+
+**Why no implementation was attempted this pass.** Given (a) the
+mathematical result above -- there is no safe, incremental, verifiable
+step that meaningfully closes a 71%-of-cache-capacity gap without a
+substantial rewrite of WallRefresh/ScalePost's core logic, which is far
+outside a single pass's safe scope on this file; and (b) this session's
+own direct experience -- FOUR independent, well-reasoned, individually
+plausible size/placement changes in this exact cluster (HitHorizDoor/
+HitVertDoor consolidation, WOLF_COLHOT extension, the branch-polarity
+fix, and by extension this investigation's own originally-envisioned
+"shrink + pin" plan) have each regressed on measurement despite passing
+every available pre-check -- attempting a partial, necessarily
+under-verified cut here would very likely repeat that pattern while
+carrying materially higher correctness risk than any of those four, since
+it requires touching WallRefresh's/ScalePost's actual ray-cast logic, not
+just reordering or relocating already-correct code. Per this pass's own
+explicit instructions, a clear, accurately-quantified negative result is
+the right outcome here, not a forced, low-confidence change to
+high-bug-risk code.
+
+**No wolf_pcfx source or build artifacts were touched this pass; HEAD is
+unchanged (`c5361b2`), fps unchanged (20.64), no milestone folder
+created.** This commit is documentation-only.
+
+**Where this leaves the goal.** The icache-cluster lever is now not just
+"deprioritized" but **quantitatively closed off** for anything short of a
+dedicated multi-pass rewrite effort that would need to cut roughly 2500+
+bytes of instructions from WallRefresh/ScalePost/Hit*Wall/StartVertPost/
+StartHorizPost/CalcHeight combined while re-verifying ray-cast correctness
+from scratch -- a different scale of project than any pass run this
+session, and one that should be scoped and approved as such before
+attempting, not backed into via another "focused pass." Combined with the
+`OUT_H` hardware floor (the other named structural cost, ~12-20% of a
+field, unreachable without a resolution/overdraw change this project's
+directive rules out) and the now-exhausted instruction-level-polish
+category (11 of the prior 12 passes), **20.64 fps looks like a genuine
+local optimum for this renderer's current algorithmic shape** -- closing
+the remaining gap to 30 fps needs either the icache rewrite described
+above, or revisiting one of the two constraints the original directive
+fixed in place (resolution/overdraw, or accepting a different
+image-quality tradeoff), not further micro-passes in the style already
+tried.
