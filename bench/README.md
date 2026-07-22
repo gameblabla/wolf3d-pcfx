@@ -2400,3 +2400,67 @@ frame-to-frame-state optimisation. Two conclusions for whoever picks this up:
 
 The elision implementation is preserved in the reverted commit `d427aa6`
 (`git show d427aa6`) should it be retried under the gate above.
+
+## 2026-07-23, part 2: window re-landed under the fwdback gate; elision still out (three probes clean, not reproduced)
+
+Following the revert (`fcb4017`), the two halves of `d427aa6` were re-tested
+separately against the new `bench/fwdback.cmds` gate. **HEAD is `0cab1c6`:
+static(3000)=546, movement 21.42 fps, fwdback 406 presents (16.22 fps).**
+
+### Landed: the KRAM direct-write window (`0cab1c6`)
+
+| signal | before | after | |
+|---|---|---|---|
+| static(3000) | 546 | 546 | pixel-exact |
+| movement fps | 20.26 | 21.42 | **+5.7%** |
+| fwdback presents 1350->2850 | 403 | 406 | +0.7% |
+
+**Why a frozen-camera gate is sufficient for THIS change but was not for the
+elision.** `ScalePost_Blast` holds no state between frames -- its output is a
+function of `(src, nwords)` and the cursor alone -- and in this build `nwords`
+is always `viewheight/2 = 104`. The static run therefore exercises the only
+input the routine ever receives, so byte-exactness there is *complete*
+coverage, not a sample. The elision's correctness depended on frame history,
+which is precisely the property a frozen-camera run cannot probe. Classify a
+change as stateless or stateful BEFORE choosing its gate.
+
+### Not landed: zero-fill elision. Three probes, all clean, bug not reproduced
+
+The elision glitches on real playback (project owner, E1M1, moving forward and
+backward). It could not be reproduced headlessly. Three independent probes,
+all run on `bench/fwdback.cmds`:
+
+1. **Stale-pixel invariant** (the gate specified in the previous entry): after
+   the frame is drawn, read KRAM back via `FB_read_pair_at` and assert every
+   pair word outside `s_prev[page][x]` is zero. **0 violations / 227 frames.**
+   Placed after the sprite pass, so it also validates the sprite dirty
+   widening.
+2. **Band-coverage invariant**: with no texture exhaustion the band must span
+   exactly rows `[toprow, botrow]`, i.e. `nband == (botrow>>1)-(toprow>>1)+1`.
+   This catches the failure the first invariant structurally cannot -- a SHORT
+   band leaves a hole showing the colour key, and "nothing outside the range"
+   still holds. **0 mismatches / 45389 posts.**
+3. **Displayed-frame anomaly scan** across the forward/back direction
+   reversal (fields 1596-1636, every 2nd field): stranded-pixel counts stay in
+   the same band as the baseline's.
+
+Also ruled out: `ScalePost` has no early return in the compiled path (both
+`return`s are inside `USE_SKYWALLPARALLAX`/`USE_SHADING`, neither defined);
+the weapon and HUD are VDC layers that never touch the plane;
+`g_pcfx_fb_base` is only written by `WV_BeginFrame`/`WV_PresentFrame`, so the
+render page cannot change under the mid-frame `pcfx_present_tick()` polls.
+
+**Leading unverified hypothesis for whoever retries.** Every probe above
+inspects the frame at a *quiescent* point -- end of frame, or the displayed
+buffer. The elision changed the frame's *construction order*: a column used to
+be painted completely (wall + fill) in one pass, and is now painted in two
+phases separated by the whole of `DrawPosts` (bands first, then
+`ViewClearDeltas`). Between those phases the page legitimately holds new walls
+mixed with three-frame-old residue. Nothing observed proves that intermediate
+state is ever visible -- the presenter draws into a page that is neither shown
+nor pending -- but it is the one difference no probe here can see, and it
+would present as movement-dependent flicker. Testing it needs a
+raster-position-aware probe, not an end-of-frame one.
+
+The implementation remains in `d427aa6`. Do not re-land it on the strength of
+the two invariants above: they are necessary, demonstrably not sufficient.
