@@ -41,11 +41,14 @@
 #define STR_MOVEJOY2 "Move joystick to\nlower right and\npress button 1\n"
 #define STR_ESCEXIT	"ESC to exit"
 
+/* The sound menu is two volume sliders, not a device picker -- the PC Speaker /
+   AdLib / Sound Blaster / Disney Sound Source names it used to list have no
+   PC-FX counterpart (see src/id_sd.h). STR_NONE and STR_MAX label the ends of
+   a slider. */
 #define STR_NONE	"None"
-#define	STR_PC		"PC Speaker"
-#define	STR_ALSB	"AdLib/Sound Blaster"
-#define	STR_DISNEY	"Disney Sound Source"
-#define	STR_SB		"Sound Blaster"
+#define	STR_MAX		"Max"
+#define	STR_SNDVOL	"Sound Volume"
+#define	STR_MUSVOL	"Music Volume"
 
 #define	STR_MOUSEEN	"Mouse Enabled"
 #define	STR_JOYEN	"Joystick Enabled"

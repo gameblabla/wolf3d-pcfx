@@ -16,6 +16,7 @@
 
 #include "wl_def.h"
 #include "wolf_video.h"
+#include "wolf_sound.h"   /* WSND_Ready: the intro screen's sound-detected row */
 
 //
 // PRIVATE PROTOTYPES
@@ -71,36 +72,6 @@ CP_itemtype MainMenu[] = {
     {1, STR_VS, CP_ViewScores},
     {1, STR_BD, 0},
     {1, STR_QT, 0}
-#endif
-};
-
-CP_itemtype SndMenu[] = {
-#ifdef JAPAN
-    {1, "", 0},
-    {1, "", 0},
-    {1, "", 0},
-    {0, "", 0},
-    {0, "", 0},
-    {1, "", 0},
-    {1, "", 0},
-    {1, "", 0},
-    {0, "", 0},
-    {0, "", 0},
-    {1, "", 0},
-    {1, "", 0},
-#else
-    {1, STR_NONE, 0},
-    {1, STR_PC, 0},
-    {1, STR_ALSB, 0},
-    {0, "", 0},
-    {0, "", 0},
-    {1, STR_NONE, 0},
-    {0, STR_DISNEY, 0},
-    {1, STR_SB, 0},
-    {0, "", 0},
-    {0, "", 0},
-    {1, STR_NONE, 0},
-    {1, STR_ALSB, 0}
 #endif
 };
 
@@ -228,7 +199,6 @@ CP_itemtype CusMenu[] = {
 
 // CP_iteminfo struct format: short x, y, amount, curpos, indent;
 CP_iteminfo MainItems = { MENU_X, MENU_Y, lengthof(MainMenu), STARTITEM, WL_SX(24) },
-            SndItems  = { SM_X, SM_Y1, lengthof(SndMenu), 0, WL_SX(52) },
             LSItems   = { LSM_X, LSM_Y, lengthof(LSMenu), 0, WL_SX(24) },
             CtlItems  = { CTL_X, CTL_Y, lengthof(CtlMenu), -1, WL_SX(56) },
             CusItems  = { WL_SX(8), CST_Y + 13 * 2, lengthof(CusMenu), -1, 0},
@@ -1032,227 +1002,164 @@ DrawNewGameDiff (int w)
 
 ////////////////////////////////////////////////////////////////////
 //
-// HANDLE SOUND MENU
+// SOUND MENU -- two volume sliders
+//
+// The original screen was three radio groups picking a sound DEVICE for
+// effects, digitized sound and music. None of those choices exist on this
+// machine (see src/id_sd.h), so the screen is now what the choice was really
+// standing in for: how loud each of the two things is. "None" is volume 0.
+//
+// Driven directly rather than through HandleMenu, which only understands
+// north/south item selection -- a slider needs west/east too. The interaction
+// is the one MouseSensitivity already established on this port, so it reads
+// the same to a pad: UP/DOWN picks the row, LEFT/RIGHT moves the bar, FIRE or
+// RUN leaves.
 //
 ////////////////////////////////////////////////////////////////////
+
+#define SND_ROWS        2
+#define SND_ROW_SFX     0
+#define SND_ROW_MUSIC   1
+
+#define SND_BAR_X       WL_SX(60)
+#define SND_BAR_W       WL_SX(200)
+#define SND_BAR_H       WL_SY(10)
+
+static const char *SndRowLabel[SND_ROWS] = { STR_SNDVOL, STR_MUSVOL };
+
+static int SndRowY (int row)
+{
+    return WL_SY(64) + row * WL_SY(52);
+}
+
+//
+// One row: its title, the None/Max end labels and the slider itself.
+//
+// The bar is a trough with the filled part drawn over it, rather than the
+// single marked cell the mouse-sensitivity slider uses -- a volume reads as an
+// amount, and a fill shows 0 unambiguously as an empty trough where a marker
+// would just sit at the far left looking like any other value. The fill is
+// scaled so SD_MAX_VOLUME exactly fills the trough; dividing by the number of
+// STEPS rather than the maximum would leave a permanent gap at the top of the
+// range and make full volume look like not-quite-full.
+//
+// `selected` drives the title colour, which is how the rest of the menus mark
+// the active line (SetTextColor). Marking it on the bar's outline instead was
+// tried and is invisible: the outline is one pixel against a bar that is
+// already bordered.
+//
+static void DrawSndRow (int row, int value, boolean selected)
+{
+    int y = SndRowY (row);
+    int fill = (value * SND_BAR_W) / SD_MAX_VOLUME;
+
+    SETFONTCOLOR (selected ? READHCOLOR : READCOLOR, BKGDCOLOR);
+    WindowX = 0;
+    WindowW = screenWidth;
+    PrintY = y - WL_SY(15);
+    US_CPrint (SndRowLabel[row]);
+
+    SETFONTCOLOR (TEXTCOLOR, BKGDCOLOR);
+    PrintX = WL_SX(14);
+    PrintY = y;
+    US_Print (STR_NONE);
+    PrintX = WL_SX(266);
+    PrintY = y;
+    US_Print (STR_MAX);
+
+    VWB_Bar (SND_BAR_X, y, SND_BAR_W, SND_BAR_H, TEXTCOLOR);
+    if (fill > 1)
+        VWB_Bar (SND_BAR_X + 1, y + 1, fill - 2, SND_BAR_H - 2, READHCOLOR);
+    DrawOutline (SND_BAR_X, y, SND_BAR_W, SND_BAR_H, 0, HIGHLIGHT);
+}
+
+void
+DrawSoundMenu (void)
+{
+    int row;
+
+    ClearMScreen ();
+
+    for (row = 0; row < SND_ROWS; row++)
+        DrawWindow (WL_SX(8), SndRowY (row) - WL_SY(19), WL_SX(304),
+                    WL_SY(32), BKGDCOLOR);
+}
+
 int
 CP_Sound (int blank)
 {
-    int which;
+    ControlInfo ci;
+    int row = SND_ROW_SFX, exit = 0;
+
+    (void)blank;
 
     DrawSoundMenu ();
+    DrawSndRow (SND_ROW_SFX,   SfxVolume,   row == SND_ROW_SFX);
+    DrawSndRow (SND_ROW_MUSIC, MusicVolume, row == SND_ROW_MUSIC);
+    VW_UpdateScreen ();
     MenuFadeIn ();
     WaitKeyUp ();
 
     do
     {
-        which = HandleMenu (&SndItems, &SndMenu[0], NULL);
-        //
-        // HANDLE MENU CHOICES
-        //
-        switch (which)
+        int oldrow = row, delta = 0;
+
+        SDL_Delay(5);
+        ReadAnyControl (&ci);
+
+        switch (ci.dir)
         {
-                //
-                // SOUND EFFECTS
-                //
-            case 0:
-                if (SoundMode != sdm_Off)
-                {
-                    SD_WaitSoundDone ();
-                    SD_SetSoundMode (sdm_Off);
-                    DrawSoundMenu ();
-                }
-                break;
-            case 1:
-                if (SoundMode != sdm_PC)
-                {
-                    SD_WaitSoundDone ();
-                    SD_SetSoundMode (sdm_PC);
-                    CA_LoadAllSounds ();
-                    DrawSoundMenu ();
-                    ShootSnd ();
-                }
-                break;
-            case 2:
-                if (SoundMode != sdm_AdLib)
-                {
-                    SD_WaitSoundDone ();
-                    SD_SetSoundMode (sdm_AdLib);
-                    CA_LoadAllSounds ();
-                    DrawSoundMenu ();
-                    ShootSnd ();
-                }
-                break;
-
-                //
-                // DIGITIZED SOUND
-                //
-            case 5:
-                if (DigiMode != sds_Off)
-                {
-                    SD_SetDigiDevice (sds_Off);
-                    DrawSoundMenu ();
-                }
-                break;
-            case 6:
-/*                if (DigiMode != sds_SoundSource)
-                {
-                    SD_SetDigiDevice (sds_SoundSource);
-                    DrawSoundMenu ();
-                    ShootSnd ();
-                }*/
-                break;
-            case 7:
-                if (DigiMode != sds_SoundBlaster)
-                {
-                    SD_SetDigiDevice (sds_SoundBlaster);
-                    DrawSoundMenu ();
-                    ShootSnd ();
-                }
-                break;
-
-                //
-                // MUSIC
-                //
-            case 10:
-                if (MusicMode != smm_Off)
-                {
-                    SD_SetMusicMode (smm_Off);
-                    DrawSoundMenu ();
-                    ShootSnd ();
-                }
-                break;
-            case 11:
-                if (MusicMode != smm_AdLib)
-                {
-                    SD_SetMusicMode (smm_AdLib);
-                    DrawSoundMenu ();
-                    ShootSnd ();
-                    StartCPMusic (MENUSONG);
-                }
-                break;
+            case dir_North: if (row > 0) row--;             break;
+            case dir_South: if (row < SND_ROWS - 1) row++;  break;
+            case dir_West:  delta = -1;                     break;
+            case dir_East:  delta = +1;                     break;
+            default: break;
         }
-    }
-    while (which >= 0);
 
+        if (delta)
+        {
+            int v = (row == SND_ROW_SFX ? SfxVolume : MusicVolume) + delta;
+
+            if (v >= 0 && v <= SD_MAX_VOLUME)
+            {
+                if (row == SND_ROW_SFX)
+                    SD_SetSfxVolume (v);
+                else
+                    SD_SetMusicVolume (v);
+
+                DrawSndRow (row, v, true);
+                VW_UpdateScreen ();
+                /* After SD_SetSfxVolume, so the blip is at the new level and
+                 * the slider is audible while you drag it. */
+                SD_PlaySound (MOVEGUN1SND);
+            }
+            TicDelay (20);
+        }
+        else if (row != oldrow)
+        {
+            DrawSndRow (oldrow, oldrow == SND_ROW_SFX ? SfxVolume : MusicVolume, false);
+            DrawSndRow (row,    row    == SND_ROW_SFX ? SfxVolume : MusicVolume, true);
+            VW_UpdateScreen ();
+            SD_PlaySound (MOVEGUN1SND);
+            TicDelay (20);
+        }
+
+        if (ci.button0 || ci.start || Keyboard[sc_Space] || Keyboard[sc_Enter])
+            exit = 1;
+        else if (ci.button1 || Keyboard[sc_Escape])
+            exit = 2;
+    }
+    while (!exit);
+
+    SD_PlaySound (exit == 2 ? ESCPRESSEDSND : SHOOTSND);
+
+    WaitKeyUp ();
     MenuFadeOut ();
 
     return 0;
 }
 
 
-//////////////////////
-//
-// DRAW THE SOUND MENU
-//
-void
-DrawSoundMenu (void)
-{
-    int i, on;
-
-
-#ifdef JAPAN
-    VWB_DrawPic (0,0,S_SOUNDPIC);
-#else
-    //
-    // DRAW SOUND MENU
-    //
-    ClearMScreen ();
-    VWB_DrawPic (112, 184, C_MOUSELBACKPIC);
-
-    DrawWindow (SM_X - 8, SM_Y1 - 3, SM_W, SM_H1, BKGDCOLOR);
-    DrawWindow (SM_X - 8, SM_Y2 - 3, SM_W, SM_H2, BKGDCOLOR);
-    DrawWindow (SM_X - 8, SM_Y3 - 3, SM_W, SM_H3, BKGDCOLOR);
-#endif
-
-    //
-    // IF NO ADLIB, NON-CHOOSENESS!
-    //
-    if (!AdLibPresent && !SoundBlasterPresent)
-    {
-        SndMenu[2].active = SndMenu[10].active = SndMenu[11].active = 0;
-    }
-
-    if (!SoundBlasterPresent)
-        SndMenu[7].active = 0;
-
-    if (!SoundBlasterPresent)
-        SndMenu[5].active = 0;
-
-    DrawMenu (&SndItems, &SndMenu[0]);
-#ifndef JAPAN
-    VWB_DrawPic (100, SM_Y1 - 20, C_FXTITLEPIC);
-    VWB_DrawPic (100, SM_Y2 - 20, C_DIGITITLEPIC);
-    VWB_DrawPic (100, SM_Y3 - 20, C_MUSICTITLEPIC);
-#endif
-
-    for (i = 0; i < SndItems.amount; i++)
-#ifdef JAPAN
-        if (i != 3 && i != 4 && i != 8 && i != 9)
-#else
-        if (SndMenu[i].string[0])
-#endif
-        {
-            //
-            // DRAW SELECTED/NOT SELECTED GRAPHIC BUTTONS
-            //
-            on = 0;
-            switch (i)
-            {
-                    //
-                    // SOUND EFFECTS
-                    //
-                case 0:
-                    if (SoundMode == sdm_Off)
-                        on = 1;
-                    break;
-                case 1:
-                    if (SoundMode == sdm_PC)
-                        on = 1;
-                    break;
-                case 2:
-                    if (SoundMode == sdm_AdLib)
-                        on = 1;
-                    break;
-
-                    //
-                    // DIGITIZED SOUND
-                    //
-                case 5:
-                    if (DigiMode == sds_Off)
-                        on = 1;
-                    break;
-                case 6:
-//                    if (DigiMode == sds_SoundSource)
-//                        on = 1;
-                    break;
-                case 7:
-                    if (DigiMode == sds_SoundBlaster)
-                        on = 1;
-                    break;
-
-                    //
-                    // MUSIC
-                    //
-                case 10:
-                    if (MusicMode == smm_Off)
-                        on = 1;
-                    break;
-                case 11:
-                    if (MusicMode == smm_AdLib)
-                        on = 1;
-                    break;
-            }
-
-            if (on)
-                VWB_DrawPic (SM_X + 24, SM_Y1 + i * 13 + 2, C_SELECTEDPIC);
-            else
-                VWB_DrawPic (SM_X + 24, SM_Y1 + i * 13 + 2, C_NOTSELECTEDPIC);
-        }
-
-    DrawMenuGun (&SndItems);
-    VW_UpdateScreen ();
-}
 
 
 //
@@ -2809,14 +2716,12 @@ IntroScreen (void)
     if (IN_JoyPresent())
         VWB_Bar (164, 105, 12, 2, FILLCOLOR);
 
-    if (AdLibPresent && !SoundBlasterPresent)
-        VWB_Bar (164, 128, 12, 2, FILLCOLOR);
-
-    if (SoundBlasterPresent)
+    /* The original ticked an AdLib row and a SoundBlaster row separately. This
+     * machine has one sound device, so only the digitized (SoundBlaster) row is
+     * ticked, and only if the ADPCM bank actually loaded off the CD -- which
+     * makes this screen a real report of whether the game will have sound. */
+    if (WSND_Ready ())
         VWB_Bar (164, 151, 12, 2, FILLCOLOR);
-
-//    if (SoundSourcePresent)
-//        VWB_Bar (164, 174, 12, 2, FILLCOLOR);
 }
 
 
@@ -2890,9 +2795,7 @@ SetupControlPanel (void)
     if(screenHeight % 200 != 0)
         VL_ClearScreen(0);
 
-    if (!ingame)
-        CA_LoadAllSounds ();
-    else
+    if (ingame)
         MainMenu[savegame].active = 1;
 
     IN_CenterMouse ();
@@ -3683,7 +3586,6 @@ StartCPMusic (int song)
 
     lastmusic = song;
     lastoffs = SD_MusicOff ();
-    UNCACHEAUDIOCHUNK (STARTMUSIC + lastmusic);
 
     SD_StartMusic(STARTMUSIC + song);
     return lastoffs;
@@ -3692,7 +3594,8 @@ StartCPMusic (int song)
 void
 FreeMusic (void)
 {
-    UNCACHEAUDIOCHUNK (STARTMUSIC + lastmusic);
+    /* Music chunks were AUDIOT lumps cached in main RAM; nothing is cached
+     * now (see src/id_sd.c), so there is nothing to release. */
 }
 
 

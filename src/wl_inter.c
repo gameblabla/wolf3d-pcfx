@@ -1572,7 +1572,6 @@ CopyProtection (void)
 
     attempt = 0;
     VW_FadeOut ();
-    CA_LoadAllSounds ();
     StartCPMusic (COPYPRO_MUS);
     US_InitRndT (true);
 
@@ -1760,22 +1759,8 @@ CopyProtection (void)
         }
         else
         {
-            int start;
-
             SD_PlaySound (BONUS1UPSND);
             SD_WaitSoundDone ();
-
-            switch (SoundMode)
-            {
-                case sdm_Off:
-                    return;
-                case sdm_PC:
-                    start = STARTPCSOUNDS;
-                    break;
-                case sdm_AdLib:
-                    start = STARTADLIBSOUNDS;
-            }
-
             return;
         }
     }

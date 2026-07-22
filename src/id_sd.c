@@ -11,20 +11,21 @@
 //      -> DigiMap -> digi index, plus the lefttable/righttable stereo position)
 //      onto those two voices.
 //
-//      What is still stubbed, and why:
+//      The DOS sound-device model is gone -- see the comment at the top of
+//      id_sd.h for why. There is one sound path and two volumes.
 //
-//        AdLib / PC speaker (SoundMode).  Both need a synth: an OPL2 emulation
-//        for the AdLib sounds, square-wave generation for the PC speaker.
-//        Neither has PC-FX hardware behind it, and the AUDIOT.WL6 chunks they
-//        read are not even loaded by this port (CAL_SetupAudioFile is a no-op --
-//        see src/id_ca.c), so SoundMode stays sdm_Off and SD_PlaySound only ever
-//        consults DigiMap. In practice this loses little: the sounds with no
-//        digitized version are almost all menu and tally-screen blips.
+//      Sounds with no digitized version simply do not play. The original would
+//      have fallen back to an AdLib or PC-speaker rendition of them, but both
+//      of those want a synth this machine has no hardware for, and the AUDIOT
+//      lumps they read are not shipped on the disc at all. In practice the loss
+//      is small: the DigiMap-less sounds are almost all menu and tally blips.
 //
-//        Music (MusicMode).  Wolf3D's score is AdLib IMF, so it wants the same
-//        missing synth. doom-pcfx solves the equivalent problem with Red Book
-//        CD-DA tracks; that is a separate asset decision for this port, not
-//        something this file can fake.
+//      Music is likewise silent. Wolf3D's score is AdLib IMF, so it wants the
+//      same missing synth; doom-pcfx solves the equivalent problem with Red Book
+//      CD-DA tracks, which is an asset decision for this port rather than
+//      something this file can fake. MusicVolume is still real and still drives
+//      the hardware's CD-DA level (WSND_SetMusicVolume) so the control is wired
+//      end to end the day a soundtrack is added.
 //
 
 #include "wl_def.h"
@@ -35,14 +36,10 @@
 globalsoundpos channelSoundPos[MIX_CHANNELS];
 
 //      Global variables
-        boolean         AdLibPresent,
-                        SoundBlasterPresent,SBProPresent,
-                        SoundPositioned;
-        byte            SoundMode;
-        byte            MusicMode;
-        byte            DigiMode;
+        boolean         SoundPositioned;
+        int             SfxVolume, MusicVolume;
         int             DigiMap[LASTSOUND];
-        int             DigiChannel[STARTMUSIC - STARTDIGISOUNDS];
+        int             DigiChannel[LASTSOUND];
 
         word                    NumDigi;
         digiinfo                *DigiList;
@@ -63,15 +60,32 @@ static  int             VoiceSound[WSND_VOICES];
 static  unsigned        VoiceSeq[WSND_VOICES];
 static  unsigned        VoiceSeqNext;
 
-//      Voice assignment. KING has exactly two ADPCM voices and Wolf's
-//      DigiChannel[] wants three classes (0 = player weapons, 1 = boss weapons,
-//      -1 = anything else), so the split has to lose one distinction. Keeping
-//      the PLAYER's weapon on a voice of its own is the one that matters: with a
-//      single shared voice, shooting a guard makes its death scream cut off the
-//      gunshot that caused it. Boss fire joins the world voice, where it is just
-//      another loud thing happening in front of you.
-#define VOICE_PLAYER  0
-#define VOICE_WORLD   1
+//      Voice assignment. KING has exactly two ADPCM voices, so the split has to
+//      be chosen rather than inherited: the original's DigiChannel[] classes
+//      (0 = player weapons, 1 = boss weapons, -1 = anything else) assume a mixer
+//      with room for all three plus overlap.
+//
+//      The split here is by SOURCE: the world's machinery on one voice, the
+//      things that are alive on the other.
+//
+//        VOICE_OBJECT  guns, doors, pushwalls, pickups, the level-exit switch --
+//                      everything the player operates or that the map does.
+//        VOICE_ACTOR   every enemy: shouts, sighting lines, attacks, deaths,
+//                      the dog, boss weapons and footsteps.
+//
+//      A new sound still cuts the previous one WITHIN its group, which is the
+//      original's behaviour, but the two groups never cut each other. That is
+//      the pairing that happens constantly and sounds wrong when it collides:
+//      shooting a guard used to have its death scream truncate the gunshot that
+//      caused it, and opening a door on top of a shout used to swallow one of
+//      the two. Note this deliberately puts BOSS fire on the actor voice rather
+//      than with the player's guns -- a boss firing is the boss, and keeping it
+//      away from the player's own weapon is what stops the two gunshots that
+//      matter most in a boss fight from cancelling each other.
+#define VOICE_OBJECT  0
+#define VOICE_ACTOR   1
+
+static int SD_PlayOnVoice (int voice, word which, int leftpos, int rightpos);
 
 /*
 =============================================================================
@@ -94,28 +108,26 @@ void SD_Startup (void)
     if (SD_Started)
         return;
 
-    AdLibPresent = false;
-    SBProPresent = false;
     SoundPositioned = false;
 
-    /* Load the ADPCM bank off the CD. This is the only sound device the port
-     * has, so it stands in for the SoundBlaster in every "is there digitized
-     * sound?" test the engine makes -- including ReadConfig's device pick,
-     * which is what actually turns DigiMode on (see wl_main.c). A failed CD
-     * read leaves it false and the game runs silent rather than not at all. */
-    SoundBlasterPresent = WSND_Init () ? true : false;
+    /* Load the ADPCM bank off the CD. A failed read leaves WSND_Ready() false
+     * and every call below becomes a no-op, so the game runs silent rather than
+     * not at all. Volumes start at full either way -- there is no device to
+     * detect and nothing for the player to configure before sound works. */
+    WSND_Init ();
 
-    SoundMode = sdm_Off;
-    MusicMode = smm_Off;
-    DigiMode = sds_Off;
+    SfxVolume = SD_MAX_VOLUME;
+    MusicVolume = SD_MAX_VOLUME;
+    WSND_SetMusicVolume (MusicVolume, SD_MAX_VOLUME);
 
     NumDigi = (word)WSND_Count ();
     DigiList = NULL;
 
     for (i = 0; i < LASTSOUND; i++)
+    {
         DigiMap[i] = -1;
-    for (i = 0; i < STARTMUSIC - STARTDIGISOUNDS; i++)
         DigiChannel[i] = -1;
+    }
     for (i = 0; i < MIX_CHANNELS; i++)
         channelSoundPos[i].valid = 0;
     for (i = 0; i < WSND_VOICES; i++)
@@ -167,15 +179,30 @@ void SD_Shutdown (void)
 //      narrow register range because the underlying curve really is gentle --
 //      6 dB across the whole table, all of it in the register's top few steps.
 //
+//      SfxVolume rides on top of the same register, and because the register is
+//      logarithmic a volume control is just a subtraction: two steps per notch
+//      is 3 dB, so the slider spans 45 dB across its 15 notches. Volume 0 never
+//      gets here (SD_PlaySound refuses to start anything) but is floored to a
+//      silent register value anyway, so a live voice muted by SD_SetSfxVolume
+//      really does go quiet.
+//
+#define SFX_STEPS_PER_NOTCH 2
+
 static int PositionToVolume (int pos)
 {
     static const unsigned char voltab[16] = {
         63, 63, 62, 62, 61, 61, 60, 60, 59, 58, 57, 56, 55, 53, 51, 47
     };
+    int v;
+
+    if (SfxVolume <= 0)
+        return 0;
 
     if (pos < 0)  pos = 0;
     if (pos > 15) pos = 15;
-    return voltab[pos];
+
+    v = voltab[pos] - (SD_MAX_VOLUME - SfxVolume) * SFX_STEPS_PER_NOTCH;
+    return (v < 0) ? 0 : v;
 }
 
 //
@@ -197,15 +224,62 @@ static void SD_ReapVoices (void)
     }
 }
 
+//
+//      Which voice a sound belongs on -- see the VOICE_* comment above for the
+//      rule. Keyed on soundnames rather than on the digi index because that is
+//      what the classification actually means; the digi numbering is a VSWAP
+//      layout detail that differs between Wolf3D and Spear, and every case
+//      below would silently point at a different sample under the other one.
+//
+//      Listed positively (objects) with enemies as the default, because the
+//      object set is small, closed and unlikely to grow, whereas every sound
+//      added to this game from here is overwhelmingly likely to be a new enemy
+//      noise. Sounds with no digitized version never reach this.
+//
+static int VoiceForSound (int sound)
+{
+    switch (sound)
+    {
+        //
+        // The player's own weapons.
+        //
+        case ATKKNIFESND:
+        case ATKPISTOLSND:
+        case ATKMACHINEGUNSND:
+        case ATKGATLINGSND:
+        //
+        // The map's own machinery, and the player acting on it.
+        //
+        case OPENDOORSND:
+        case CLOSEDOORSND:
+        case PUSHWALLSND:
+        case LEVELDONESND:
+        //
+        // Feedback about the player rather than about an enemy: being hit, and
+        // the food/health slurp. These belong with the player's own sounds --
+        // taking damage while a guard is shouting must not silence either.
+        //
+        case TAKEDAMAGESND:
+        case SLURPIESND:
+            return VOICE_OBJECT;
+
+        default:
+            return VOICE_ACTOR;
+    }
+}
+
 int SD_GetChannelForDigi (int which)
 {
-    /* DigiChannel[] is the original's per-sound reservation: 0 = player
-     * weapons, 1 = boss weapons, -1 = no preference. Only class 0 gets a voice
-     * of its own here; see the VOICE_* comment above. */
-    if ((unsigned)which < (unsigned)(STARTMUSIC - STARTDIGISOUNDS)
-        && DigiChannel[which] == 0)
-        return VOICE_PLAYER;
-    return VOICE_WORLD;
+    /* The fallback for a bare digi index, which carries no soundname to
+     * classify. DigiChannel[] is the original's per-sound reservation (0 =
+     * player weapons, 1 = boss weapons, -1 = no preference), and its class 0 is
+     * exactly the player-weapon subset of VOICE_OBJECT -- so it gives the right
+     * answer for the one case it can distinguish, and everything else falls to
+     * the actor voice. SD_PlaySound does not go through here; it knows the
+     * soundname and uses VoiceForSound. */
+    if ((unsigned)which < (unsigned)LASTSOUND && DigiChannel[which] == 0)
+        return VOICE_OBJECT;
+    return VOICE_ACTOR;
 }
 
 void SD_PositionSound (int leftvol, int rightvol)
@@ -228,18 +302,18 @@ boolean SD_PlaySound (int sound)
     ispos = nextsoundpos;
     nextsoundpos = false;
 
-    if (sound == -1 || DigiMode == sds_Off)
+    if (sound == -1 || SfxVolume <= 0)
         return 0;
 
-    /* Digi-only: no SoundTable/AdLib fallback exists on this port (see the file
-     * header), so a sound with no digitized version is simply not played.
-     * Returning 0 rather than true matters here -- PlaySoundLocGlobal reads the
-     * result as "channel + 1" and would otherwise start tracking channel -1. */
+    /* Digi-only: a sound with no digitized version is simply not played (see
+     * the file header). Returning 0 rather than true matters here --
+     * PlaySoundLocGlobal reads the result as "channel + 1" and would otherwise
+     * start tracking channel -1. */
     which = DigiMap[sound];
     if (which == -1)
         return 0;
 
-    channel = SD_PlayDigitized ((word)which, lp, rp);
+    channel = SD_PlayOnVoice (VoiceForSound (sound), (word)which, lp, rp);
     if (channel < 0)
         return 0;
 
@@ -298,22 +372,37 @@ void SD_WaitSoundDone (void)
     }
 }
 
-void SD_SetDigiDevice (byte mode)
+void SD_SetSfxVolume (int volume)
 {
-    /* There is exactly one digitized device here, so any request for digitized
-     * sound resolves to it -- including sds_PC, the DOS "Disney Sound Source"
-     * path, which the options menu can still select. Going silent for that
-     * choice would look like a bug rather than a faithful absence. */
-    if (mode != sds_Off)
-        mode = SoundBlasterPresent ? sds_SoundBlaster : sds_Off;
+    int v;
 
-    if (mode == DigiMode)
+    if (volume < 0) volume = 0;
+    if (volume > SD_MAX_VOLUME) volume = SD_MAX_VOLUME;
+    if (volume == SfxVolume)
         return;
 
-    if (mode == sds_Off)
-        SD_StopDigitized ();
+    SfxVolume = volume;
 
-    DigiMode = mode;
+    /* Apply to whatever is already decoding, so dragging the slider is audible
+     * against the menu's own sounds rather than only from the next one. Each
+     * live voice is re-panned at its stored position; PositionToVolume folds
+     * the new volume in. */
+    for (v = 0; v < WSND_VOICES; v++)
+    {
+        if (VoiceSound[v] == -1 || !WSND_Busy (v))
+            continue;
+        if (channelSoundPos[v].valid)
+            continue;   /* UpdateSoundLoc re-pans this one every frame anyway */
+        WSND_SetVolume (v, PositionToVolume (0), PositionToVolume (0));
+    }
+}
+
+void SD_SetMusicVolume (int volume)
+{
+    if (volume < 0) volume = 0;
+    if (volume > SD_MAX_VOLUME) volume = SD_MAX_VOLUME;
+    MusicVolume = volume;
+    WSND_SetMusicVolume (volume, SD_MAX_VOLUME);
 }
 
 void SD_PrepareSound (int which)
@@ -322,25 +411,32 @@ void SD_PrepareSound (int which)
     /* Nothing to do: the whole bank is resident in KRAM from SD_Startup. */
 }
 
-int SD_PlayDigitized (word which, int leftpos, int rightpos)
+//
+//      Start `which` on a caller-chosen voice. SD_PlaySound knows the soundname
+//      and so can classify properly (VoiceForSound); SD_PlayDigitized has only
+//      the digi index and falls back to SD_GetChannelForDigi.
+//
+static int SD_PlayOnVoice (int voice, word which, int leftpos, int rightpos)
 {
-    int channel;
-
-    if (DigiMode == sds_Off || which >= NumDigi)
+    if (SfxVolume <= 0 || which >= NumDigi)
         return -1;
 
-    channel = SD_GetChannelForDigi ((int)which);
-
-    if (!WSND_Play (channel, (int)which,
+    if (!WSND_Play (voice, (int)which,
                     PositionToVolume (leftpos), PositionToVolume (rightpos)))
         return -1;
 
-    /* SD_PlaySound overwrites this with the real soundnames id. A direct caller
-     * (there are none today) leaves the voice anonymous rather than letting
+    /* SD_PlaySound overwrites this with the real soundnames id. A direct
+     * SD_PlayDigitized caller leaves the voice anonymous rather than letting
      * SD_SoundPlaying keep reporting whatever the voice played last. */
-    VoiceSound[channel] = -1;
-    VoiceSeq[channel] = VoiceSeqNext++;
-    return channel;
+    VoiceSound[voice] = -1;
+    VoiceSeq[voice] = VoiceSeqNext++;
+    return voice;
+}
+
+int SD_PlayDigitized (word which, int leftpos, int rightpos)
+{
+    return SD_PlayOnVoice (SD_GetChannelForDigi ((int)which),
+                           which, leftpos, rightpos);
 }
 
 void SD_StopDigitized (void)
@@ -382,31 +478,6 @@ int SD_MusicOff (void)
 boolean SD_MusicPlaying (void)
 {
     return false;
-}
-
-/*
-=============================================================================
-
-                        MODE SETTING
-
-=============================================================================
-*/
-
-boolean SD_SetSoundMode (byte mode)
-{
-    /* No AdLib/PC-speaker synth on this port -- see the file header. Accepting
-     * the call and staying sdm_Off keeps the options menu working (it just has
-     * no audible effect) instead of failing in a way callers don't expect. */
-    (void)mode;
-    SoundMode = sdm_Off;
-    return true;
-}
-
-boolean SD_SetMusicMode (byte mode)
-{
-    (void)mode;
-    MusicMode = smm_Off;
-    return true;
 }
 
 word SD_SoundPlaying (void)

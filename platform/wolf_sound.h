@@ -50,6 +50,16 @@ void WSND_SetVolume(int voice, int lvol, int rvol);
 void WSND_Stop(int voice);
 void WSND_StopAll(void);
 
+/* Set the CD-DA output level from `volume` out of `scale`.
+ *
+ * This port has no music yet -- Wolf3D's score is AdLib IMF, which wants a synth
+ * this machine has no hardware for -- so today this attenuates silence. It is
+ * wired anyway because the register is real and shared: KING's CD-DA level is
+ * the same one a Red Book soundtrack would play through (that is how doom-pcfx
+ * does its music), so the menu's music slider drives the actual hardware
+ * control rather than a variable that would have to be re-plumbed later. */
+void WSND_SetMusicVolume(int volume, int scale);
+
 /* Is `voice` still decoding? Modelled off the tic clock rather than read back
  * from the hardware -- see the comment on wsnd_busy() in wolf_sound.c for why
  * the status register is the wrong source here. Errs towards "free". */

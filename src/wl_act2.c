@@ -1258,7 +1258,7 @@ void SpawnTrans (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (SoundBlasterPresent && DigiMode != sds_Off)
+    if (SfxVolume)
         s_transdie01.tictime = 105;
 
     newobj = SpawnNewObj(tilex,tiley,&s_transstand);
@@ -1339,7 +1339,7 @@ void SpawnUber (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (SoundBlasterPresent && DigiMode != sds_Off)
+    if (SfxVolume)
         s_uberdie01.tictime = 70;
 
     newobj = SpawnNewObj(tilex,tiley,&s_uberstand);
@@ -1438,7 +1438,7 @@ void SpawnWill (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (SoundBlasterPresent && DigiMode != sds_Off)
+    if (SfxVolume)
         s_willdie2.tictime = 70;
 
     newobj = SpawnNewObj(tilex,tiley,&s_willstand);
@@ -1617,7 +1617,7 @@ void SpawnDeath (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (SoundBlasterPresent && DigiMode != sds_Off)
+    if (SfxVolume)
         s_deathdie2.tictime = 105;
 
     newobj = SpawnNewObj(tilex,tiley,&s_deathstand);
@@ -1807,7 +1807,7 @@ void SpawnAngel (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (SoundBlasterPresent && DigiMode != sds_Off)
+    if (SfxVolume)
         s_angeldie11.tictime = 105;
 
     newobj = SpawnNewObj(tilex,tiley,&s_angelstand);
@@ -2223,7 +2223,7 @@ void SpawnSchabbs (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (DigiMode != sds_Off)
+    if (SfxVolume)
         s_schabbdie2.tictime = 140;
     else
         s_schabbdie2.tictime = 5;
@@ -2252,7 +2252,7 @@ void SpawnGift (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (DigiMode != sds_Off)
+    if (SfxVolume)
         s_giftdie2.tictime = 140;
     else
         s_giftdie2.tictime = 5;
@@ -2281,7 +2281,7 @@ void SpawnFat (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (DigiMode != sds_Off)
+    if (SfxVolume)
         s_fatdie2.tictime = 140;
     else
         s_fatdie2.tictime = 5;
@@ -2861,7 +2861,7 @@ void SpawnHitler (int tilex, int tiley)
 {
     objtype *newobj = NULL;
 
-    if (DigiMode != sds_Off)
+    if (SfxVolume)
         s_hitlerdie2.tictime = 140;
     else
         s_hitlerdie2.tictime = 5;

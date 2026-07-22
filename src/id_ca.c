@@ -67,7 +67,6 @@ typedef struct
 
 word    *mapsegs[MAPPLANES];
 maptype *mapheaderseg[NUMMAPS];
-byte    *audiosegs[NUMSNDCHUNKS];
 byte    *grsegs[NUMCHUNKS];
 
 mapfiletype *tinf;
@@ -82,7 +81,6 @@ mapfiletype *tinf;
 
 char extension[5]; // Need a string, not constant to change cache files
 char graphext[5];
-char audioext[5];
 static const char gheadname[] = "vgahead.";
 static const char gfilename[] = "vgagraph.";
 static const char gdictname[] = "vgadict.";
@@ -96,7 +94,6 @@ static const char aheadname[] = "audiohed.";
 static const char afilename[] = "audiot.";
 
 static int32_t  grstarts[NUMCHUNKS + 1];
-static int32_t* audiostarts; // array of offsets in audio / audiot
 
 #ifdef GRHEADERLINKED
 huffnode *grhuffman;
@@ -104,11 +101,8 @@ huffnode *grhuffman;
 huffnode grhuffman[255];
 #endif
 
-FILE   *audiofile;
-
 int32_t   chunkcomplen,chunkexplen;
 
-byte   oldsoundmode;
 
 
 static int32_t GRFILEPOS(const size_t idx)
@@ -692,26 +686,6 @@ void CAL_SetupMapFile (void)
 /*
 ======================
 =
-= CAL_SetupAudioFile
-=
-======================
-*/
-
-void CAL_SetupAudioFile (void)
-{
-    /* Audio is out of scope for this port (id_sd.c is already gutted -- its
-     * init never calls into here, SoundMode never leaves sdm_Off, so this
-     * is dead code in practice); kept as a clean no-op rather than the old
-     * audiohed/audiot.WL6 fopen calls so it can't crash if something ever
-     * does reach it. */
-}
-
-//==========================================================================
-
-
-/*
-======================
-=
 = CA_Startup
 =
 = Open all files and load in headers
@@ -723,7 +697,6 @@ void CA_Startup (void)
 {
     CAL_SetupMapFile ();
     CAL_SetupGrFile ();
-    CAL_SetupAudioFile ();
 }
 
 //==========================================================================
@@ -741,10 +714,7 @@ void CA_Startup (void)
 
 void CA_Shutdown (void)
 {
-    int i,start;
-
-    if (audiofile)
-        fclose (audiofile);
+    int i;
 
     /* PC-FX: grsegs[] entries now point inside the static boot-pack arenas
      * (s_bootArena/s_bootIconArena above), not individual SafeMalloc'd
@@ -770,167 +740,8 @@ void CA_Shutdown (void)
 
     free (tinf);
     tinf = NULL;
-
-    switch(oldsoundmode)
-    {
-        case sdm_Off:
-            return;
-        case sdm_PC:
-            start = STARTPCSOUNDS;
-            break;
-        case sdm_AdLib:
-            start = STARTADLIBSOUNDS;
-            break;
-    }
-
-    for(i=0; i<NUMSOUNDS; i++,start++)
-        UNCACHEAUDIOCHUNK(start);
 }
 
-//===========================================================================
-
-/*
-======================
-=
-= CA_CacheAudioChunk
-=
-======================
-*/
-
-int32_t CA_CacheAudioChunk (int chunk)
-{
-    int32_t pos = audiostarts[chunk];
-    int32_t size = audiostarts[chunk+1]-pos;
-
-    if (audiosegs[chunk])
-        return size;                        // already in memory
-
-    audiosegs[chunk] = SafeMalloc(size);
-
-    fseek (audiofile,pos,SEEK_SET);
-    fread (audiosegs[chunk],size,1,audiofile);
-
-    return size;
-}
-
-void CA_CacheAdlibSoundChunk (int chunk)
-{
-    byte    *bufferseg;
-    byte    *ptr;
-    int32_t pos = audiostarts[chunk];
-    int32_t size = audiostarts[chunk+1]-pos;
-
-    if (audiosegs[chunk])
-        return;                        // already in memory
-
-    fseek (audiofile,pos,SEEK_SET);
-
-    bufferseg = SafeMalloc(ORIG_ADLIBSOUND_SIZE - 1);
-    ptr = bufferseg;
-
-    fread (ptr,ORIG_ADLIBSOUND_SIZE - 1,1,audiofile);   // without data[1]
-
-    AdLibSound *sound = SafeMalloc(size + sizeof(*sound) - ORIG_ADLIBSOUND_SIZE);
-
-    sound->common.length = ReadLong(ptr);
-    ptr += 4;
-
-    sound->common.priority = ReadShort(ptr);
-    ptr += 2;
-
-    sound->inst.mChar = *ptr++;
-    sound->inst.cChar = *ptr++;
-    sound->inst.mScale = *ptr++;
-    sound->inst.cScale = *ptr++;
-    sound->inst.mAttack = *ptr++;
-    sound->inst.cAttack = *ptr++;
-    sound->inst.mSus = *ptr++;
-    sound->inst.cSus = *ptr++;
-    sound->inst.mWave = *ptr++;
-    sound->inst.cWave = *ptr++;
-    sound->inst.nConn = *ptr++;
-    sound->inst.voice = *ptr++;
-    sound->inst.mode = *ptr++;
-    sound->inst.unused[0] = *ptr++;
-    sound->inst.unused[1] = *ptr++;
-    sound->inst.unused[2] = *ptr++;
-    sound->block = *ptr++;
-
-    fread (sound->data,size - ORIG_ADLIBSOUND_SIZE + 1,1,audiofile);  // + 1 because of byte data[1]
-
-    audiosegs[chunk]=(byte *) sound;
-
-    free (bufferseg);
-}
-
-//===========================================================================
-
-/*
-======================
-=
-= CA_LoadAllSounds
-=
-= Purges all sounds, then loads all new ones (mode switch)
-=
-======================
-*/
-
-void CA_LoadAllSounds (void)
-{
-    unsigned start,i;
-
-    /* PC-FX: CAL_SetupAudioFile no longer opens an audio file (out of scope,
-     * see its comment) so audiofile is always NULL here -- without this
-     * guard the sdm_Off case below still falls into CA_CacheAdlibSoundChunk
-     * (kept that way upstream "for priorities"), which would fseek/fread a
-     * NULL FILE*. AdLibPresent/SoundBlasterPresent are always false (id_sd.c
-     * is a full stub) so most call sites never even reach here, but a couple
-     * (wl_game.c/wl_inter.c/wl_menu.c) call this unconditionally. */
-    if (!audiofile)
-        return;
-
-    if (oldsoundmode != sdm_Off)
-    {
-        switch (oldsoundmode)
-        {
-            case sdm_PC:
-                start = STARTPCSOUNDS;
-                break;
-            case sdm_AdLib:
-                start = STARTADLIBSOUNDS;
-                break;
-        }
-
-        for (i=0;i<NUMSOUNDS;i++,start++)
-            UNCACHEAUDIOCHUNK(start);
-    }
-
-    oldsoundmode = SoundMode;
-
-    switch (SoundMode)
-    {
-        case sdm_Off:
-            start = STARTADLIBSOUNDS;   // needed for priorities...
-            break;
-        case sdm_PC:
-            start = STARTPCSOUNDS;
-            break;
-        case sdm_AdLib:
-            start = STARTADLIBSOUNDS;
-            break;
-    }
-
-    if(start == STARTADLIBSOUNDS)
-    {
-        for (i=0;i<NUMSOUNDS;i++,start++)
-            CA_CacheAdlibSoundChunk(start);
-    }
-    else
-    {
-        for (i=0;i<NUMSOUNDS;i++,start++)
-            CA_CacheAudioChunk(start);
-    }
-}
 
 //===========================================================================
 

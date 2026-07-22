@@ -4,108 +4,34 @@
 //      Version for Wolfenstein
 //      By Jason Blochowiak
 //
+//      PC-FX: the DOS sound-DEVICE model is gone. The original picked between a
+//      PC speaker, an AdLib (OPL2 FM) and a SoundBlaster, and the menu made the
+//      player choose one per category; this machine has exactly one sound path
+//      (KING's ADPCM voices, see id_sd.c / platform/wolf_sound.c) so there is
+//      nothing to choose between. Everything that expressed that choice --
+//      SDMode/SMMode/SDSMode, SoundMode/MusicMode/DigiMode, AdLibPresent and
+//      friends, and the PCSound/AdLibSound/Instrument lump layouts the two
+//      synths read out of AUDIOT.WL6 -- has been deleted rather than stubbed,
+//      because a stub still invites call sites to branch on a distinction that
+//      does not exist here.
+//
+//      What replaces it is two volumes, 0..SD_MAX_VOLUME. Zero means off, which
+//      is what the old "device = none" settings really meant to the player.
+//
 
 #ifndef __ID_SD_H_
 #define __ID_SD_H_
 
-#define alOut(n,b) YM3812Write(oplChip, n, b)
-
 #define TickBase        70      // 70Hz per tick - used as a base for timer 0
 
-/* PC-FX: was SDL_mixer's channel count; kept as a plain constant since
- * id_sd.c is a no-op stub with no real mixer (see that file), but
- * channelSoundPos[] and a few callers (wl_game.c UpdateSoundLoc) still size
- * against / iterate this. */
+/* PC-FX: was SDL_mixer's channel count. Kept as a plain constant -- the real
+ * voice count is WSND_VOICES (2), but channelSoundPos[] and its iterators
+ * (wl_game.c UpdateSoundLoc) are still sized against this. */
 #define MIX_CHANNELS    16
 
-enum SDMode
-{
-    sdm_Off,
-    sdm_PC,sdm_AdLib,
-};
-
-enum SMMode
-{
-    smm_Off,smm_AdLib
-};
-
-enum SDSMode
-{
-    sds_Off,sds_PC,sds_SoundBlaster
-};
-
-typedef struct
-{
-    longword        length;
-    word            priority;
-} SoundCommon;
-
-#define ORIG_SOUNDCOMMON_SIZE 6
-
-//      PC Sound stuff
-#define pcTimer         0x42
-#define pcTAccess       0x43
-#define pcSpeaker       0x61
-
-#define pcSpkBits       3
-
-typedef struct
-{
-    SoundCommon     common;
-    byte            data[1];
-} PCSound;
-
-//      Register addresses
-// Operator stuff
-#define alChar          0x20
-#define alScale         0x40
-#define alAttack        0x60
-#define alSus           0x80
-#define alWave          0xe0
-// Channel stuff
-#define alFreqL         0xa0
-#define alFreqH         0xb0
-#define alFeedCon       0xc0
-// Global stuff
-#define alEffects       0xbd
-
-typedef struct
-{
-    byte    mChar,cChar,
-            mScale,cScale,
-            mAttack,cAttack,
-            mSus,cSus,
-            mWave,cWave,
-            nConn,
-
-            // These are only for Muse - these bytes are really unused
-            voice,
-            mode;
-    byte    unused[3];
-} Instrument;
-
-#define ORIG_INSTRUMENT_SIZE 16
-
-typedef struct
-{
-    SoundCommon     common;
-    Instrument      inst;
-    byte            block;
-    byte            data[1];
-} AdLibSound;
-
-#define ORIG_ADLIBSOUND_SIZE (ORIG_SOUNDCOMMON_SIZE + ORIG_INSTRUMENT_SIZE + 2)
-
-//
-//      Sequencing stuff
-//
-#define sqMaxTracks     10
-
-typedef struct
-{
-    word    length;
-    word    values[1];
-} MusicGroup;
+/* Volume scale for both sliders. 0 = silent; the sound menu shows 0..15 as a
+ * 16-segment bar (CP_Sound in wl_menu.c). */
+#define SD_MAX_VOLUME   15
 
 typedef struct
 {
@@ -122,12 +48,8 @@ typedef struct
 extern globalsoundpos channelSoundPos[];
 
 // Global variables
-extern  boolean         AdLibPresent,
-                        SoundBlasterPresent,
-                        SoundPositioned;
-extern  byte            SoundMode;
-extern  byte            DigiMode;
-extern  byte            MusicMode;
+extern  boolean         SoundPositioned;
+extern  int             SfxVolume, MusicVolume;
 extern  word            NumDigi;
 extern  digiinfo        *DigiList;
 extern  int             DigiMap[];
@@ -155,11 +77,13 @@ extern  void    SD_MusicOn(void),
 extern  int     SD_MusicOff(void);
 
 extern  boolean SD_MusicPlaying(void);
-extern  boolean SD_SetSoundMode(byte mode);
-extern  boolean SD_SetMusicMode(byte mode);
 extern  word    SD_SoundPlaying(void);
 
-extern  void    SD_SetDigiDevice(byte);
+/* Both clamp to 0..SD_MAX_VOLUME and take effect immediately, including on
+ * whatever is already playing. */
+extern  void    SD_SetSfxVolume(int volume);
+extern  void    SD_SetMusicVolume(int volume);
+
 extern  void	SD_PrepareSound(int which);
 extern  int     SD_PlayDigitized(word which,int leftpos,int rightpos);
 extern  void    SD_StopDigitized(void);

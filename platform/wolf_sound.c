@@ -231,6 +231,21 @@ void WSND_StopAll(void)
         WSND_Stop(v);
 }
 
+/* See wolf_sound.h. Unlike the ADPCM voice registers this one is linear in the
+ * emulator's model and in libpcfx's contract (0..CDDA_VOLUME_MAX applied to
+ * both channels), so it is a straight proportional scale -- no log conversion
+ * like PositionToVolume in src/id_sd.c needs. Deliberately does not depend on
+ * s_ready: the ADPCM bank failing to load says nothing about the CD-DA path. */
+void WSND_SetMusicVolume(int volume, int scale)
+{
+    if (scale <= 0)
+        return;
+    if (volume < 0) volume = 0;
+    if (volume > scale) volume = scale;
+
+    eris_cdda_music_set_volume((uint8_t)((volume * CDDA_VOLUME_MAX) / scale));
+}
+
 int WSND_Busy(int voice)
 {
     if (!s_ready || (unsigned)voice >= WSND_VOICES)

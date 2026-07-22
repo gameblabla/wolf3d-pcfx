@@ -901,11 +901,7 @@ void RemoveObj (objtype * gone)
 */
 int StopMusic (void)
 {
-    int lastoffs = SD_MusicOff ();
-
-    UNCACHEAUDIOCHUNK (STARTMUSIC + lastmusicchunk);
-
-    return lastoffs;
+    return SD_MusicOff ();
 }
 
 //==========================================================================

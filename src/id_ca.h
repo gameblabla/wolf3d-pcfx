@@ -6,8 +6,6 @@
 #define NUMMAPS         60
 #define MAPPLANES       3
 
-#define UNCACHEAUDIOCHUNK(chunk) {if(audiosegs[chunk]) {free(audiosegs[chunk]); audiosegs[chunk]=NULL;}}
-
 //===========================================================================
 
 typedef struct
@@ -22,12 +20,10 @@ typedef struct
 
 extern  word    *mapsegs[MAPPLANES];
 extern  maptype *mapheaderseg[NUMMAPS];
-extern  byte    *audiosegs[NUMSNDCHUNKS];
 extern  byte    *grsegs[NUMCHUNKS];
 
 extern  char  extension[5];
 extern  char  graphext[5];
-extern  char  audioext[5];
 
 //===========================================================================
 
@@ -40,9 +36,6 @@ void CA_RLEWexpand (word *source, word *dest, int32_t length, word rlewtag);
 
 void CA_Startup (void);
 void CA_Shutdown (void);
-
-int32_t CA_CacheAudioChunk (int chunk);
-void CA_LoadAllSounds (void);
 
 void CA_CacheGrChunks (FILE *file);
 void CA_CacheMap (int mapnum);

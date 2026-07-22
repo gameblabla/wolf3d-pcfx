@@ -787,11 +787,9 @@ void SetupGameLevel (void)
     SetParallaxStartTexture ();
 #endif
 
-//
-// have the caching manager load and purge stuff to make sure all marks
-// are in memory
-//
-    CA_LoadAllSounds ();
+// The original re-cached the AUDIOT sound lumps here, for the AdLib/PC-speaker
+// synths. Nothing to do now: the ADPCM bank is resident in KRAM for the whole
+// run (see src/id_sd.c).
 }
 
 
@@ -1446,12 +1444,7 @@ void GameLoop (void)
         {
             SD_StopSound();
             SD_PlaySound(GETSPEARSND);
-            if (DigiMode != sds_Off)
-            {
-                Delay(150);
-            }
-            else
-                SD_WaitSoundDone();
+            SD_WaitSoundDone();
 
             ClearMemory ();
             gamestate.oldscore = gamestate.score;

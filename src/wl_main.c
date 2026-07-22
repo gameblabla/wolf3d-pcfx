@@ -136,9 +136,14 @@ boolean param_ignorenumchunks = false;
 
 void ReadConfig(void)
 {
-    byte  sd;
-    byte  sm;
-    byte sds;
+    /* PC-FX: the three device bytes the original stored here (SoundMode,
+     * MusicMode, DigiMode) are gone -- there is one sound path and no device
+     * to pick, see src/id_sd.h. The slots keep their place and their width in
+     * the file so the layout after them does not shift; they now hold the two
+     * volumes, with the third left as padding. */
+    byte  sfxvol;
+    byte  musvol;
+    byte  unused;
     FILE *file;
 
     char configpath[300];
@@ -170,9 +175,9 @@ void ReadConfig(void)
 
         fread (Scores,sizeof(Scores),1,file);
 
-        fread (&sd,sizeof(sd),1,file);
-        fread (&sm,sizeof(sm),1,file);
-        fread (&sds,sizeof(sds),1,file);
+        fread (&sfxvol,sizeof(sfxvol),1,file);
+        fread (&musvol,sizeof(musvol),1,file);
+        fread (&unused,sizeof(unused),1,file);
 
         fread (&mouseenabled,sizeof(mouseenabled),1,file);
         fread (&joystickenabled,sizeof(joystickenabled),1,file);
@@ -193,17 +198,10 @@ void ReadConfig(void)
 
         fclose (file);
 
-        if ((sd == sdm_AdLib || sm == smm_AdLib) && !AdLibPresent
-                && !SoundBlasterPresent)
-        {
-            sd = sdm_PC;
-            sm = smm_Off;
-        }
-
-        if ((sds == sds_SoundBlaster && !SoundBlasterPresent))
-            sds = sds_Off;
-
         // make sure values are correct
+
+        if (sfxvol > SD_MAX_VOLUME) sfxvol = SD_MAX_VOLUME;
+        if (musvol > SD_MAX_VOLUME) musvol = SD_MAX_VOLUME;
 
         if(mouseenabled) mouseenabled=true;
         if(joystickenabled) joystickenabled=true;
@@ -227,21 +225,8 @@ void ReadConfig(void)
         // no config file, so select by hardware
         //
 noconfig:
-        if (SoundBlasterPresent || AdLibPresent)
-        {
-            sd = sdm_AdLib;
-            sm = smm_AdLib;
-        }
-        else
-        {
-            sd = sdm_PC;
-            sm = smm_Off;
-        }
-
-        if (SoundBlasterPresent)
-            sds = sds_SoundBlaster;
-        else
-            sds = sds_Off;
+        sfxvol = SD_MAX_VOLUME;
+        musvol = SD_MAX_VOLUME;
 
         if (MousePresent)
             mouseenabled = true;
@@ -253,9 +238,8 @@ noconfig:
         mouseadjustment=5;
     }
 
-    SD_SetMusicMode (sm);
-    SD_SetSoundMode (sd);
-    SD_SetDigiDevice (sds);
+    SD_SetSfxVolume (sfxvol);
+    SD_SetMusicVolume (musvol);
 }
 
 /*
@@ -288,9 +272,10 @@ void WriteConfig(void)
         fwrite (&tmp,sizeof(tmp),1,file);
         fwrite (Scores,sizeof(Scores),1,file);
 
-        fwrite (&SoundMode,sizeof(SoundMode),1,file);
-        fwrite (&MusicMode,sizeof(MusicMode),1,file);
-        fwrite (&DigiMode,sizeof(DigiMode),1,file);
+        byte sfxvol = (byte)SfxVolume, musvol = (byte)MusicVolume, unused = 0;
+        fwrite (&sfxvol,sizeof(sfxvol),1,file);
+        fwrite (&musvol,sizeof(musvol),1,file);
+        fwrite (&unused,sizeof(unused),1,file);
 
         fwrite (&mouseenabled,sizeof(mouseenabled),1,file);
         fwrite (&joystickenabled,sizeof(joystickenabled),1,file);
@@ -1178,8 +1163,6 @@ void DoJukebox(void)
         };
 
     IN_ClearKeysDown();
-    if (!AdLibPresent && !SoundBlasterPresent)
-        return;
 
     MenuFadeOut();
 
@@ -1192,8 +1175,6 @@ void DoJukebox(void)
 #else
     start = 0;
 #endif
-
-    CA_LoadAllSounds ();
 
     fontnumber=1;
     ClearMScreen ();
