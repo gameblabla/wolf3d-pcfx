@@ -2105,3 +2105,101 @@ unfixable capacity ceiling -- the interleaving really was worth 19.5% of the
 renderer's icache misses -- but on this machine that headroom is smaller than
 the bookkeeping needed to claim it, which keeps the honest remaining levers
 where the previous entry put them: workload-side (overdraw/resolution).
+
+## Cast-then-draw split, round 2: ADOPTED (record-pointer ScalePost + pinned hot sections)
+
+The previous entry measured the deferred-post-list split and rejected it
+(static +2.2%, movement -5.3%). Re-adjudicating that verdict found three
+flaws, each of which changed the conclusion, so the experiment was re-run
+with the fixes below and the split is now **adopted**: **static 508 -> 546
+(+7.5%), pure-rotation 521 -> 555 (+6.5%)**, and the draw phase now runs
+essentially icache-miss-free (ScalePost_Build 4.68M -> 0.04M misses on the
+static run, 3.97M -> 0.09M on movement).
+
+**Corrections to the previous entry's record, in order of consequence.**
+
+1. *Its central cost argument used a spin-contaminated metric.* The "+5.7%
+   instructions/field to buy the misses" claim counts the vsync busy-spin
+   (see "Cycles attributed" note above: freed cycles show up as MORE spin
+   iterations, so a faster build inflates instructions/field). The
+   legitimate accounting -- per-symbol cycles via `prof_symbols.py`, which
+   existed and was not used -- shows the bookkeeping never came close to
+   outweighing the miss savings. Per-frame draw-layer cost went DOWN ~50%.
+2. *"Implemented all three milestones" was false.* M3 (cast-phase icache
+   work) was never done; the claimed "WallRefresh 1978 -> 1442" was just
+   un-inlining DrawPosts back to its baseline size. The split was benched
+   with the cast phase's layout left to luck -- see the placement hazard
+   below, which turned out to be most of the movement regression.
+3. *The merge-path A/B enshrined in the patch comment (pointer-chase beats
+   ClosePost, "534 -> 524 / 20.05 -> 19.83") ran with the NULL-door-source
+   bug present in BOTH builds* -- a corrupted workload; that comparison is
+   void. (The adopted code widens through `s_postend[-1]`, chosen for
+   simplicity, not on the strength of that measurement.)
+
+**What the adopted implementation does differently from the measured patch.**
+
+- `ScalePost()` takes `const postrec_t *` directly (the suggestion the
+  previous pass recorded but never tried). The `postx`/`postwidth`/
+  `postsource` globals are deleted outright; `DrawPosts()` passes each
+  record, and the one debug caller (wl_debug.c ShapeTest) builds a local
+  record. No 3-global republish per post, no global reloads after the
+  `ScalePost_Build` call inside ScalePost.
+- Post bookkeeping is a single cursor: open = `p = s_postend++`, merge =
+  `s_postend[-1].width++`, count falls out as `s_postend - s_postlist`.
+- M2 (texture-page bucketing) is dropped, not compiled out -- measured dead
+  on its own account last pass; code preserved in
+  `bench/deferred-post-list.patch`.
+- **`.wolf_draw_hot`**: DrawPosts + ScalePost + ScalePost_Build/Blast are
+  pinned into a 1 KB-ALIGNED section (platform/pcfx_hot.ld) totalling 1002
+  bytes, with a link-time ASSERT <= 1024. A contiguous <= 1 KB cluster on a
+  1 KB boundary cannot conflict with itself in the 1 KB direct-mapped
+  icache, so the draw phase is miss-free BY CONSTRUCTION -- the previous
+  attempt never verified where the asm halves landed relative to the C loop.
+- **`.wolf_cast_hot`**: WallRefresh + Hit*/Start* handlers + CalcHeight
+  pinned contiguously at a 1 KB boundary (~3.7 KB, so it still self-aliases
+  -- no ASSERT -- but the conflict pattern is now a deliberate constant).
+
+**The placement hazard, measured.** Moving ScalePost out of .text shifted
+every downstream function's cache alignment; with the cast chain unpinned,
+WallRefresh's movement-run icache misses went +28% (15.6M -> 20.1M) from
+layout luck alone while the static scene's went DOWN -- that dice-roll, not
+per-post bookkeeping, was the bulk of the movement regression both times.
+Pinning the cast chain recovered it: movement 19.65 -> 20.26 fps, static
+536 -> 546. Any future section/layout change should re-check per-symbol
+misses on BOTH workloads.
+
+**Results (deterministic emulator, matched clean builds).**
+
+| signal | baseline 21a0f92 | adopted | |
+|---|---|---|---|
+| static(3000) presents | 508 | 546 | **+7.5%** |
+| pure rotation (bench/turn.cmds, 2000 fields) | 521 | 555 | **+6.5%** |
+| movement fps (1300-4350) | 20.64 | 20.26 | -1.8% |
+| movement presents, windows 1300->2700 | 449 | 457 | +1.8% |
+
+The pure-rotation run is new (`bench/turn.cmds`): turning maximizes post
+count / minimizes the merge rate, i.e. it is the exact case the previous
+entry blamed for the movement loss -- and the adopted split WINS it by 6.5%.
+
+**On the one negative number.** The full movement run's deficit lives
+entirely in the 2700->4350 tail: through field 2700 the adopted build is
++1.8% ahead window-by-window. By the tail, game state has diverged (AI
+decisions and load events track rendered frames, not just position --
+lz4_depack executes 48% MORE instructions in the adopted run's tail:
+different loads, i.e. different WORK, not renderer cost). Static, rotation,
+and pre-divergence windows all agree on the sign; the tail is the one
+signal contaminated by state divergence, and it is the only negative one.
+
+**Correctness gate (passed).** 3D view rows 0-207 byte-identical vs baseline
+at static fields 1400/2000/3000; only the status-bar counter box differs
+(faster build, documented benign artifact).
+
+**Still on the table.** The cast phase self-aliases (~3.7 KB resident chain,
+WallRefresh alone is 1452 bytes and wraps the whole cache): WallRefresh
+still eats ~20M misses on the movement run -- roughly half of ALL remaining
+icache misses. Real M3 -- outlining WallRefresh's per-frame setup and
+cold branches so the per-column trace loop + merge-path handler heads fit
+inside one non-conflicting 1 KB window -- is the designed next step, now
+with the section machinery already in place. `pcfx_present_poll` (~18M
+cycles, 2M self-misses on movement) inevitably collides with the full-cache
+draw cluster when polled mid-batch and is worth a look after M3.

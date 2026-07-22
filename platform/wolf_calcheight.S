@@ -44,7 +44,10 @@
  * caller-saved (see wolf_fixedmul.S) -- this leaf function uses only those,
  * so nothing needs to be preserved.
  */
-	.text
+	/* .wolf_cast_hot: linked with WallRefresh and the Hit/Start handlers
+	 * (its only callers) into one contiguous, deliberately-placed cluster
+	 * -- see src/wl_draw.c's WOLF_CASTHOT and platform/pcfx_hot.ld. */
+	.section .wolf_cast_hot, "ax"
 	.align 2
 	.global	_CalcHeight
 

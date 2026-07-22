@@ -1197,15 +1197,22 @@ extern  fixed   *costable;
 extern  fixed   viewx,viewy;                    // the focal point
 extern  fixed   viewsin,viewcos;
 
-extern  int     postx;
-extern  byte    *postsource;
-
 extern  short   midangle;
 
 extern  word    horizwall[MAXWALLTILES],vertwall[MAXWALLTILES];
 
+/* One coalesced wall/door post, recorded during the cast phase and drawn by
+ * DrawPosts() after all 256 columns are cast -- see src/wl_draw.c's
+ * deferred-post-list comment. `source` stays valid from cast to draw because
+ * this port has no demand paging behind PM_GetPage() (see id_pm.h). */
+typedef struct
+{
+    int16_t  x;                         /* first screen column of the post   */
+    int16_t  width;                     /* columns it covers                 */
+    byte    *source;                    /* texture column                    */
+} postrec_t;
 
-void    ScalePost (void);
+void    ScalePost (const postrec_t *post);
 void    ThreeDRefresh (void);
 void    CalcTics (void);
 

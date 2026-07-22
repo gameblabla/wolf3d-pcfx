@@ -1,0 +1,5 @@
+# Pure in-place rotation, fields 1350-3350: max post count / min merge rate
+# (worst case for per-post overhead), no doors opened, no new rooms entered,
+# no pickups -- renderer-only stress with minimal game-state divergence.
+1350 +RIGHT
+3350 -RIGHT

@@ -103,7 +103,12 @@
  * every register this file touches still stays inside the caller-saved r6..r19
  * range (see the REGISTER SAFETY note above).
  */
-	.text
+	/* .wolf_draw_hot: linked contiguously with ScalePost/DrawPosts (their
+	 * only callers) into a 1 KB-aligned, <= 1 KB text cluster so the draw
+	 * phase cannot conflict with itself in the 1 KB direct-mapped icache --
+	 * see src/wl_draw.c's deferred-post-list comment and platform/
+	 * pcfx_hot.ld. */
+	.section .wolf_draw_hot, "ax"
 	.align 2
 	.global	_ScalePost_Build
 	.global	_ScalePost_Blast

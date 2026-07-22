@@ -277,22 +277,28 @@ void ShapeTest (void)
                 if (!vbuf)
                     Quit ("ShapeTest: Unable to create surface for walls!");
 
-                postx = (screenWidth / 2) - ((TEXTURESIZE / 2) * scaleFactor);
-                postsource = addr;
+                /* One width-1 post per screen column (the old code called
+                 * ScalePost() through the postx/postsource globals, leaving
+                 * whatever stale post width the renderer last used). */
+                postrec_t r;
+                r.x = (int16_t)((screenWidth / 2)
+                                - ((TEXTURESIZE / 2) * scaleFactor));
+                r.width = 1;
+                r.source = addr;
 
                 centery = screenHeight / 2;
                 oldviewheight = viewheight;
                 viewheight = 0x7fff;            // quick hack to skip clipping
 
-                for (x = 0, j = 0; x < TEXTURESIZE * scaleFactor; x++, j++, postx++)
+                for (x = 0, j = 0; x < TEXTURESIZE * scaleFactor; x++, j++, r.x++)
                 {
-                    wallheight[postx] = 256 * scaleFactor;
-                    ScalePost ();
+                    wallheight[r.x] = 256 * scaleFactor;
+                    ScalePost (&r);
 
                     if (j == scaleFactor)
                     {
                         j = 0;
-                        postsource += TEXTURESIZE;
+                        r.source += TEXTURESIZE;
                     }
                 }
 

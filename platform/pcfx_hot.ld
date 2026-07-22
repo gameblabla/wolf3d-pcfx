@@ -30,6 +30,41 @@ SECTIONS
   }
 } INSERT AFTER .text;
 
+/* .wolf_draw_hot: the renderer's draw phase -- DrawPosts + ScalePost
+ * (src/wl_draw.c) + ScalePost_Build/Blast (platform/wolf_scalepost.S).
+ * ALIGN(1024) starts the cluster on a V810 icache-index-0 boundary; the
+ * ASSERT keeps it <= 1 KB total. A contiguous <= 1 KB stretch starting on a
+ * 1 KB boundary maps to distinct lines of the 1 KB direct-mapped icache, so
+ * the draw phase can never evict itself -- see src/wl_draw.c's
+ * deferred-post-list comment. */
+SECTIONS
+{
+  .wolf_draw_hot ALIGN(1024) :
+  {
+    __wolf_draw_hot_start = .;
+    *(.wolf_draw_hot)
+    __wolf_draw_hot_end = .;
+  }
+} INSERT AFTER .text;
+
+ASSERT(__wolf_draw_hot_end - __wolf_draw_hot_start <= 1024,
+       ".wolf_draw_hot exceeds the 1 KB icache -- draw phase would self-evict")
+
+/* .wolf_cast_hot: the cast phase's per-column chain -- WallRefresh + the
+ * Hit/Start handlers (src/wl_draw.c) + CalcHeight (platform/
+ * wolf_calcheight.S). At ~3.7 KB it cannot fit the 1 KB icache, so no <= 1 KB
+ * ASSERT here; the win is that the cluster is contiguous at a FIXED 1 KB
+ * boundary, making its intra-phase conflict pattern a deliberate constant
+ * instead of a re-roll every time unrelated code shifts link addresses (see
+ * src/wl_draw.c's WOLF_CASTHOT comment for the measured motivation). */
+SECTIONS
+{
+  .wolf_cast_hot ALIGN(1024) :
+  {
+    *(.wolf_cast_hot)
+  }
+} INSERT AFTER .text;
+
 /* .wolf_col_hot: WallRefresh's per-column hot scalar/pointer control block
  * (wallheight/pixelangle pointers, postsource, viewangle, midangle,
  * finetangent[]; see src/wl_draw.c's WOLF_COLHOT). 2 KiB-aligned so the whole
