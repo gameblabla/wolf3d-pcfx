@@ -1,0 +1,17 @@
+# Pure forward/backward translation on E1M1 -- the case the adopted-then-
+# reverted zero-fill elision glitched on, and the case neither the static
+# (frozen camera) nor the rotation (in-place turn) gate exercised: wall
+# heights change fast in BOTH directions, every column, every frame.
+1350 +UP
+1600 -UP
+1600 +DOWN
+1850 -DOWN
+1850 +UP
+2100 -UP
+2100 +DOWN
+2350 -DOWN
+2350 +UP
+2600 -UP
+2600 +DOWN
+2850 -DOWN
+2850 NONE

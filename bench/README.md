@@ -2302,3 +2302,101 @@ must improve) says NOT adopted.
 
 No renderer code was changed by this pass' final state: revert verified by
 static present count 546 == baseline exactly.
+
+## 2026-07-23 pass: KRAM direct-write window (real win) + zero-fill elision (ADOPTED, then REVERTED on a user-visible glitch)
+
+Committed as `d427aa6`, reverted in `fcb4017` after the project owner
+reported graphical glitches on E1M1 when simply **moving forward and
+backward** -- a case none of this file's gates covered. Reverted tree
+re-verified: static(3000)=546, movement 20.26 fps, reproducing `c2ff69f`
+exactly. Both halves are described below because one of them is a real,
+independently-verified win worth re-landing, and because the way the other
+one passed every gate and still shipped a defect is the most useful thing
+this pass produced.
+
+### The part that worked: the 0xBC000000 KRAM direct-write window (+5.7%)
+
+The PC-FX maps four **write-only burst windows** into upper memory --
+`0xB0`=VCE data, `0xB4`=VDC-A, `0xB8`=VDC-B, **`0xBC`=KING KRAM_DATA (reg
+0x0e)** (pcfxemu `mem-handler.inc:227`). A store to any address in
+`0xBC000000-0xBFFFFFFF` pushes a halfword through the *same*
+auto-incrementing KRAM write cursor `out.h ..., 0x604[r0]` uses; the address
+bits are ignored, so it is a data-port mirror and `FB_at()` seeking and the
+KRAM mapping are unchanged. The window is on the 16-bit bus, so the V810
+splits a 32-bit `ST.W` into two halfword bus cycles -- **one instruction,
+two KRAM words, low half first**, exactly the order the old
+`out.h`/`shr 16`/`out.h` triplet produced. `ScalePost_Blast` went 19
+instructions per 8 words -> 11. Movement **20.26 -> 21.42 fps**, static
+unchanged at 546, 3D view byte-identical at static fields 1400/2000/3000.
+
+This half is independent of the elision, was measured and verified on its
+own, and is the recommended thing to re-land first (with the new gate below
+applied).
+
+**Do NOT apply it to `ScalePost_Build`** -- measured *worse*, static
+546 -> 530 / movement 21.42 -> **20.85**. The V810 charges +1 when a store
+immediately follows a store (`v810_oploop.inc`, `lastop == LASTOP_ST`;
+likewise +1/+3 for back-to-back OUT.H/OUT.W), and only against the
+IMMEDIATELY preceding op -- any ALU op in between resets the interlock.
+Build's loops interleave a RAM-buffer `st.h` with the KRAM write, so the
+existing `st.h`/`out.h` alternation pays nothing, while a buffer-store +
+window-store pair pays on every word. An `out.w`-paired fill was a wash
+(21.40). Blast wins only because its `ld.w`/`st.w` alternation never puts
+two stores adjacent.
+
+### The part that broke: zero-fill elision
+
+Premise (still believed correct): floor and ceiling are the RAINBOW layer
+showing through BG0's index-0 colour key, not pixels in the plane, so the
+per-column zero-fill -- **~20% of every KRAM word the renderer writes** --
+only ever ERASED the previous frame's wall out of that page. Implementation
+tracked, per page and column, the pair-word range currently non-zero;
+`ScalePost_Build` emitted only the wall band, a `ViewClearDeltas()` phase
+zeroed old-range minus new-range, sprites widened the range afterwards.
+
+Measured static 546 -> 621 (+13.7%), rotation 559 -> 642 (+14.8%), movement
+windows 1300->2700 level (478 vs 478), movement fps 21.42 -> 20.99.
+
+**It is buggy during forward/backward translation and the cause was not
+localised.** Post-revert investigation could not reproduce it headlessly:
+frames sampled from `bench/fwdback.cmds` (added this pass) show no stranded
+pixels above or below the drawn band, and blank-column counts occur in the
+BASELINE too. Two ruled out: `ScalePost` has no early return in the compiled
+path (both `return`s are inside `USE_SKYWALLPARALLAX`/`USE_SHADING`, neither
+defined), and the weapon/HUD are VDC layers that never touch the plane.
+
+### The methodology hole -- the actually valuable result
+
+Every gate this file uses passed, and the change still shipped a defect:
+
+- **static run**: 3D view byte-identical at three fields. Frozen camera, so
+  the bands never move -- it cannot exercise a delta clear at all.
+- **rotation run**: byte-identical at field 3000 mid-rotation. In-place
+  turning changes *which* wall a column sees but keeps the height
+  distribution roughly stationary.
+- **a structural "stranded pixel" check** over five rotation frames: zero
+  hits. It skips columns with no drawn pixels, so a blanked column -- one
+  plausible failure shape -- was invisible to it by construction.
+
+None of the three covers **translation**, where wall heights change fast in
+both directions in every column. `bench/movement.cmds` does contain forward
+segments, but this file only ever reads *present counts* off it, never
+pixels, because differing fps makes cross-build screenshots diverge.
+
+**That divergence is the trap.** It makes cross-build screenshot comparison
+invalid for any change that alters fps, which silently removes the only
+pixel gate from exactly the workload most likely to break a
+frame-to-frame-state optimisation. Two conclusions for whoever picks this up:
+
+1. `bench/fwdback.cmds` (new) is the missing stress case: pure forward/back
+   translation, no turning, on E1M1.
+2. For any optimisation that carries state BETWEEN frames, cross-build
+   screenshot diffing is the wrong tool. The right one is a **self-checking
+   debug build**: after `ViewClearDeltas()`, read KRAM back through
+   `FB_read_pair_at` and assert that every word outside the tracked range is
+   zero. That validates the invariant directly inside one build, with no
+   trajectory confound, and would have caught this on the first run. Do that
+   BEFORE re-attempting the elision.
+
+The elision implementation is preserved in the reverted commit `d427aa6`
+(`git show d427aa6`) should it be retried under the gate above.
