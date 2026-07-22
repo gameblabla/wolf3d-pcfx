@@ -1393,3 +1393,70 @@ field ceiling, single-symbol, root cause understood), then `WallRefresh`
 (19% of the genuine total, likely `tilemap`/`spotvis`/`actorat` per the
 prior pass's hypothesis, not yet individually confirmed), well ahead of
 anything else on the list.
+
+## 2026-07-22 pass: ScalePost_Build texture-column prefetch (measured, NOT adopted)
+
+The natural next step from the PC-bucketed DRAM data-penalty pass above:
+`ScalePost_Build`'s texel stepper reads `texptr` (walking backward through a
+VSWAP wall-texture column, up to `TEXTURESIZE`=64 bytes) interleaved with
+`st.h` writes to `dst` (the RAM post buffer) and `out.h` to the fixed KRAM
+port -- exactly the page-ping-pong the prior pass's profiling pinned as 59.2%
+of all genuine (non-icache-induced) DRAM data-page-penalty cycles, ~7643
+cyc/field (~2.14% of a field) of theoretical ceiling if eliminated.
+
+**Implemented** (platform/wolf_scalepost.S, src/wl_draw.c): a new
+`.Ltex_entry` prologue copies exactly `remaining` bytes --
+`texptr[-(remaining-1)..0]`, i.e. `postsource[0..yw]` -- into a small fixed
+64-byte scratch buffer (`g_scalepost_texscratch`) in ONE tight sequential
+read/write burst, then re-points `r11` at the copy's last byte (mirroring
+texptr's original highest-index position) so the stepper below is completely
+unmodified: same backward walk, same `remaining` (r12) countdown, same
+exhaustion logic, just against the scratch copy instead of VSWAP. Uses only
+already-caller-saved r13/r14/r15/r18 as scratch (r18 restored to 0
+immediately after, matching the existing unconditional `pending=0` init).
+
+**Correctness: verified pixel-exact.** `--screenshot` byte-compare (static,
+3000 fields) against a freshly rebuilt pre-change baseline: 158 diff pixels,
+ALL confined to rows 217-236 (inside the documented benign HUD blink-cycle
+strip, rows 217-239) -- the 3D view (rows 0-207) is bit-for-bit identical.
+`v810-objdump` confirmed the generated code matches the intended register
+plan exactly (do-while copy loop, no register outside r6..r19 touched,
+`remaining` itself never modified before the stepper starts).
+
+**Result: real, substantial regression -- reverted.** `bash bench/measure.sh`:
+movement 1050->881 presents/3050 fields, **20.64 -> 17.31 fps (-16.1%)**.
+Static 508->435. A follow-up profile explains why: `ScalePost_Build`'s own
+share of RAM-code cycles rose from 35.21% to **43.23%** (CPI 1.84->2.07,
+icache misses 3.7M->4.77M from the routine's larger body). The fix's own
+fixed cost dominates: the copy loop is ~6 instructions (ld.b/st.b/three
+add/bgt) per byte, paid on EVERY `ScalePost_Build` call (once per coalesced
+post, not once per column) for up to 64 bytes -- at a typical `remaining` in
+the tens, that is easily hundreds of extra cycles per post, dwarfing the
+theoretical ~2%-of-a-field ceiling the interleaved-access penalty it targets
+could ever have saved. The prior pass's 7643 cyc/field figure was a ceiling
+on the COST BEING ELIMINATED (occasional +3cyc page-crossing penalties), not
+a budget available to spend on eliminating it -- this pass conflated the two.
+Confirmed the regression is real and reproducible (not measurement noise) by
+rebuilding a clean revert and re-measuring: **508/1050 (20.64 fps) exactly
+reproduced**, matching the pre-pass baseline bit for bit.
+
+**Lesson for future DRAM-data-penalty work:** any fix must cost less, per
+execution, than the page-crossing penalty it removes (`+3 cyc`, paid only
+at an actual page boundary, not per byte). A per-byte copy/relocation scheme
+can only pay off if the copy is either (a) done far less often than the
+scattered accesses it replaces (not the case here -- one copy per post,
+same call frequency as the stepper it feeds), or (b) cheaper per byte than
+the stepper's own per-byte cost, which a 6-instruction copy is not against
+a 2-3 cyc/byte-amortized `+3` occasional penalty. This is the same shape of
+lesson as the door-consolidation and ScalePost_Column-placement negative
+results above: a plausible, profiler-identified cost is not automatically a
+safely fixable one without modeling the fix's own overhead against it first.
+
+**No milestone folder created** (nothing shipped this pass -- HEAD is
+unchanged from the PC-bucketed-profiling commit above). `WallRefresh`'s 19%
+share of the genuine DRAM data-penalty total (the prior pass's other named
+target, via `tilemap`/`spotvis`/`actorat`, not yet individually confirmed)
+remains the best next lever in this category -- but any implementation
+there should budget for the same fixed-cost-vs-penalty-saved check this
+pass skipped, ideally BEFORE writing the asm, not after measuring a
+regression.
