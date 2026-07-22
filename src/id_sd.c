@@ -3,9 +3,11 @@
 //      ID_SD.c - Sound Manager for Wolfenstein 3D
 //      PC-FX port
 //
-//      Digitized sound is real: VSWAP.WL6's 46 digi sounds are baked offline
-//      into a single KING ADPCM bank (tools/gen_wolf_sfx.py), loaded off the CD
-//      into KRAM page 1 at startup, and played by the two hardware ADPCM voices
+//      Digitized sound is real: VSWAP.WL6's 46 digi sounds, PLUS 11 pickup/
+//      treasure sounds the DOS digi set never had (sourced from the 3DO
+//      release instead -- see tools/gen_wolf_sfx.py's EXTRA_DIGI_3DO), are
+//      baked offline into a single KING ADPCM bank, loaded off the CD into
+//      KRAM page 1 at startup, and played by the two hardware ADPCM voices
 //      (platform/wolf_sound.c). This file is the engine-facing half: it keeps
 //      every Wolf4SDL id_sd.h signature, and maps Wolf's sound model (soundnames
 //      -> DigiMap -> digi index, plus the lefttable/righttable stereo position)
@@ -17,8 +19,8 @@
 //      Sounds with no digitized version simply do not play. The original would
 //      have fallen back to an AdLib or PC-speaker rendition of them, but both
 //      of those want a synth this machine has no hardware for, and the AUDIOT
-//      lumps they read are not shipped on the disc at all. In practice the loss
-//      is small: the DigiMap-less sounds are almost all menu and tally blips.
+//      lumps they read are not shipped on the disc at all. What's left after
+//      the 3DO-sourced extras above is mostly menu blips and score tallies.
 //
 //      Music is Red Book CD-DA -- the 3DO release's soundtrack, baked onto
 //      this disc from ../Music/Song*.wav (cdlink's `cddadir`/`cddaheader` in
@@ -338,13 +340,30 @@ static int VoiceForSound (int sound)
         case CLOSEDOORSND:
         case PUSHWALLSND:
         case LEVELDONESND:
+        case HITWALLSND:
+        case NOWAYSND:
         //
-        // Feedback about the player rather than about an enemy: being hit, and
-        // the food/health slurp. These belong with the player's own sounds --
-        // taking damage while a guard is shouting must not silence either.
+        // Feedback about the player rather than about an enemy: being hit,
+        // dying, the food/health slurp, and every pickup/treasure sound
+        // (keys, ammo, weapons, health, treasure, extra life). These belong
+        // with the player's own sounds -- taking damage while a guard is
+        // shouting must not silence either, and grabbing a key mid-firefight
+        // shouldn't have to fight an enemy bark for the same voice.
         //
         case TAKEDAMAGESND:
+        case PLAYERDEATHSND:
         case SLURPIESND:
+        case GETKEYSND:
+        case GETAMMOSND:
+        case GETMACHINESND:
+        case GETGATLINGSND:
+        case HEALTH1SND:
+        case HEALTH2SND:
+        case BONUS1SND:
+        case BONUS2SND:
+        case BONUS3SND:
+        case BONUS4SND:
+        case BONUS1UPSND:
             return VOICE_OBJECT;
 
         default:

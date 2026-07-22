@@ -1014,6 +1014,32 @@ static int wolfdigimap[] =
         MEINSND,                44, -1,         // EPISODE 6 BOSS DIE
         ROSESND,                45, -1,         // EPISODE 5 BOSS DIE
 
+        // PC-FX: sounds with no DOS digi sample at all (no entry existed
+        // here, so DigiMap[] stayed -1 and every SD_PlaySound call for them
+        // was always silent); the 3DO release digitized all of them, so
+        // tools/gen_wolf_sfx.py appends them to the ADPCM bank past the 46
+        // VSWAP-native indices (see its EXTRA_DIGI_3DO list, same order as
+        // here -- keep both in sync by hand, there is no shared source of
+        // truth between the two files).
+        GETKEYSND,              46, -1,
+        GETAMMOSND,             47, -1,
+        GETMACHINESND,          48, -1,
+        GETGATLINGSND,          49, -1,
+        HEALTH1SND,             50, -1,
+        HEALTH2SND,             51, -1,
+        BONUS1SND,              52, -1,
+        BONUS2SND,              53, -1,
+        BONUS3SND,              54, -1,
+        BONUS4SND,              55, -1,
+        BONUS1UPSND,            56, -1,
+        ATKKNIFESND,            57,  0,        // player weapon, like the other ATKxxx
+        FLAMETHROWERSND,        58, -1,
+        MISSILEFIRESND,         59, -1,
+        MISSILEHITSND,          60, -1,
+        PLAYERDEATHSND,         61, -1,
+        HITWALLSND,             62, -1,
+        NOWAYSND,               63, -1,
+
 #endif
 #else
 //

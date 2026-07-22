@@ -1,10 +1,11 @@
 /* wolf_sound.h -- KING ADPCM sound-effect backend for the Wolf3D PC-FX port.
  *
- * The whole digitized sound set (VSWAP.WL6's 46 sounds, resampled to 8 kHz and
- * encoded to KING 4-bit ADPCM by tools/gen_wolf_sfx.py) lives resident in KRAM
- * page 1 as one bank, loaded straight off the CD by a single SCSI->KRAM DMA at
- * startup. Playback is then free of any further disc access: the two KING
- * ADPCM voices decode from KRAM in hardware.
+ * The whole digitized sound set -- VSWAP.WL6's 46 sounds plus 11 pickup/
+ * treasure extras sourced from the 3DO release (see tools/gen_wolf_sfx.py's
+ * EXTRA_DIGI_3DO), all resampled to 8 kHz and encoded to KING 4-bit ADPCM --
+ * lives resident in KRAM page 1 as one bank, loaded straight off the CD by a
+ * single SCSI->KRAM DMA at startup. Playback is then free of any further
+ * disc access: the two KING ADPCM voices decode from KRAM in hardware.
  *
  * Everything here is indexed by DIGI index -- the 0..NumDigi-1 numbering of the
  * VSWAP sound-info page, which is exactly what the engine's DigiMap[] holds

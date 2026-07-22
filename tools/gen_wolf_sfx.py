@@ -127,7 +127,11 @@ SRC_RATE = 7042
 DIGI_TO_3DO = {
     0:  8,   # HALTSND               -> SND_ESEE2      "Halt!"
     1:  5,   # DOGBARKSND            -> SND_DOGBARK
-    2:  4,   # CLOSEDOORSND          -> SND_OPENDOOR    (no distinct close sample)
+    # 2 (CLOSEDOORSND) deliberately NOT mapped: the 3DO set only has one door
+    # recording (Sound4, "sliding door opening"), but VSWAP.WL6 already has
+    # its own distinct closing-door digi sample at this index -- falling
+    # through to the VSWAP source below is strictly better than flattening
+    # open and close onto the same 3DO clip.
     3:  4,   # OPENDOORSND           -> SND_OPENDOOR
     4:  16,  # ATKMACHINEGUNSND      -> SND_MGUN
     5:  15,  # ATKPISTOLSND          -> SND_GUNSHT
@@ -455,21 +459,48 @@ def main():
 
     bank = bytearray()
     metas = []          # (start_word, word_count)
+    names = []          # comment label per entry, VSWAP indices get '' (see below)
     n_encoded = 0
     n_3do = 0
     kernel_cache = {}
+    do_cache = {}       # 3DO Sound number -> (start_word, word_count), for reuse
+
+    def place_3do(which_3do):
+        """Encode Sound{which_3do}.aiff if not already in the bank, and
+        return its (start_word, word_count) -- shared across every digi
+        index that reuses the same 3DO clip (several do, both among the
+        original 46 and the pickup/treasure extras below), so a repeated
+        clip costs KRAM once, not once per index."""
+        cached = do_cache.get(which_3do)
+        if cached is not None:
+            return cached
+        aiff_path = os.path.join(snddir, f'Sound{which_3do}.aiff')
+        src_samples, src_rate = aiff_pcm16(aiff_path)
+        adpcm = encode_adpcm(resample_s16(src_samples, src_rate, kernel_cache))
+        while len(bank) % ALIGN_BYTES:
+            bank.append(0)
+        if len(bank) + len(adpcm) > BANK_BUDGET_BYTES:
+            sys.exit('gen_wolf_sfx: bank overflows KRAM page 1 budget '
+                     f'({BANK_BUDGET_BYTES} bytes) placing Sound{which_3do}.aiff; '
+                     'lower KRAM_BASE or reintroduce a per-sound duration cap')
+        meta = (len(bank) // 2, len(adpcm) // 2)
+        bank.extend(adpcm)
+        do_cache[which_3do] = meta
+        return meta
+
     for i, pcm in enumerate(sounds):
         which_3do = DIGI_TO_3DO.get(i)
         if which_3do is not None:
-            aiff_path = os.path.join(snddir, f'Sound{which_3do}.aiff')
-            src_samples, src_rate = aiff_pcm16(aiff_path)
-            adpcm = encode_adpcm(resample_s16(src_samples, src_rate, kernel_cache))
+            metas.append(place_3do(which_3do))
+            names.append('')
             n_3do += 1
-        elif pcm:
-            adpcm = encode_adpcm(resample_u8(pcm, SRC_RATE, kernel_cache))
-        else:
-            metas.append((0, 0))
+            n_encoded += 1
             continue
+        if not pcm:
+            metas.append((0, 0))
+            names.append('')
+            continue
+        adpcm = encode_adpcm(resample_u8(pcm, SRC_RATE, kernel_cache))
         while len(bank) % ALIGN_BYTES:
             bank.append(0)
         if len(bank) + len(adpcm) > BANK_BUDGET_BYTES:
@@ -477,7 +508,53 @@ def main():
                      f'({BANK_BUDGET_BYTES} bytes) at sound {i}; lower KRAM_BASE '
                      'or reintroduce a per-sound duration cap')
         metas.append((len(bank) // 2, len(adpcm) // 2))
+        names.append('')
         bank += adpcm
+        n_encoded += 1
+
+    # ---- extras: soundnames with NO VSWAP digi sample at all ---------------
+    # The DOS shareware digi set never digitized these -- see wolfdigimap[]
+    # in src/wl_main.c, which simply has no entry for them, so DigiMap[]
+    # stayed -1 and every SD_PlaySound call for them was always silent, on
+    # DOS and on this port alike. The 3DO release DID digitize all of them,
+    # so they get NEW digi indices here, appended after the 46 VSWAP-native
+    # ones (45 is the last VSWAP index -- see WOLF_SFX_COUNT below).
+    # src/wl_main.c's wolfdigimap[] must list the same soundname/index pairs
+    # in the same order for DigiMap[] to line up; keep the two in sync by
+    # hand (there is no shared source of truth).
+    #
+    # Two groups:
+    #  - pickups/treasure (GetBonus in wl_agent.c): keys, ammo, weapons,
+    #    health, treasure, extra life.
+    #  - combat/world sounds that turned out to have an exact 3DO match
+    #    sitting unused: the knife swing, flamethrower/rocket-enemy attacks
+    #    and their impact, the player's own death, bumping an ordinary wall,
+    #    and trying a locked door without the key.
+    EXTRA_DIGI_3DO = [
+        ('GETKEYSND',       2),    # SND_GETKEY      key pickup
+        ('GETAMMOSND',      13),   # SND_GETAMMO     ammo/clip pickup
+        ('GETMACHINESND',   25),   # SND_THUMBSUP    machine-gun pickup
+        ('GETGATLINGSND',   25),   # SND_THUMBSUP    chaingun pickup (reuse)
+        ('HEALTH1SND',      24),   # SND_HEAL        food/dog-food pickup
+        ('HEALTH2SND',      24),   # SND_HEAL        first-aid kit pickup (reuse)
+        ('BONUS1SND',       3),    # SND_BONUS       treasure: cross
+        ('BONUS2SND',       3),    # SND_BONUS       treasure: chalice (reuse)
+        ('BONUS3SND',       3),    # SND_BONUS       treasure: bible (reuse)
+        ('BONUS4SND',       3),    # SND_BONUS       treasure: crown (reuse)
+        ('BONUS1UPSND',     26),   # SND_EXTRA       full-heal + extra life
+        ('ATKKNIFESND',     14),   # SND_KNIFE       knife swing
+        ('FLAMETHROWERSND', 18),   # SND_FTHROW      flame trooper attack
+        ('MISSILEFIRESND',  19),   # SND_ROCKET      rocket/needle enemy fire
+        ('MISSILEHITSND',   40),   # SND_BOOM        rocket/needle impact
+        ('PLAYERDEATHSND',  29),   # SND_PDIE        player death
+        ('HITWALLSND',      30),   # SND_HITWALL     bumping an ordinary wall
+        ('NOWAYSND',        41),   # SND_LOCKEDDOOR  locked door, no key
+    ]
+    extra_base = len(metas)
+    for name, which_3do in EXTRA_DIGI_3DO:
+        metas.append(place_3do(which_3do))
+        names.append(name)
+        n_3do += 1
         n_encoded += 1
 
     with open(a.out_h, 'w') as f:
@@ -487,14 +564,20 @@ def main():
         f.write(f'#define WOLF_SFX_COUNT {len(metas)}u\n')
         f.write(f'#define WOLF_SFX_BANK_BYTES {len(bank)}u\n')
         f.write(f'#define WOLF_SFX_RATE {DST_RATE}\n\n')
+        f.write(f'/* Indices 0..{extra_base - 1} are VSWAP-native digi sounds (DigiMap[]\n'
+                f' * order, see wolfdigimap[] in src/wl_main.c). Indices {extra_base}..'
+                f'{len(metas) - 1} are\n'
+                ' * pickup/treasure extras with no VSWAP equivalent -- also listed in\n'
+                ' * wolfdigimap[], same order as EXTRA_DIGI_3DO above. */\n')
         f.write('/* start_word is relative to WOLF_SFX_KRAM_BASE_WORD; a\n'
                 ' * word_count of 0 means "no such sound" (the info page had a\n'
                 ' * zero-length entry). Indexed by DIGI index, i.e. by the value\n'
                 ' * DigiMap[] holds -- see SD_PlayDigitized in src/id_sd.c. */\n')
         f.write('typedef struct { unsigned int start_word, word_count; } wolf_sfx_meta_t;\n\n')
         f.write('static const wolf_sfx_meta_t wolf_sfx_meta[WOLF_SFX_COUNT] = {\n')
-        for i, (sw, wc) in enumerate(metas):
-            f.write(f'  {{ {sw}u, {wc}u }},  /* {i} */\n')
+        for i, ((sw, wc), name) in enumerate(zip(metas, names)):
+            label = f'{i} {name}'.rstrip() if name else str(i)
+            f.write(f'  {{ {sw}u, {wc}u }},  /* {label} */\n')
         f.write('};\n\n#endif\n')
 
     with open(a.out_bin, 'wb') as f:
@@ -502,6 +585,7 @@ def main():
 
     print(f'SFX: {n_encoded}/{len(metas)} digi sounds encoded '
           f'({n_3do} from 3DO Sound*.aiff, {n_encoded - n_3do} from VSWAP.WL6), '
+          f'{len(EXTRA_DIGI_3DO)} pickup/treasure extras at index {extra_base}+, '
           f'bank {len(bank)} bytes ({len(bank)//1024} KB, '
           f'{100*len(bank)//BANK_BUDGET_BYTES}% of budget) -> {a.out_h} + {a.out_bin}')
 

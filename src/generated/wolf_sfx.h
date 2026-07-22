@@ -3,10 +3,14 @@
 #define WOLF_SFX_H
 
 #define WOLF_SFX_KRAM_BASE_WORD 0x1000u
-#define WOLF_SFX_COUNT 46u
-#define WOLF_SFX_BANK_BYTES 199852u
+#define WOLF_SFX_COUNT 64u
+#define WOLF_SFX_BANK_BYTES 179512u
 #define WOLF_SFX_RATE 8000
 
+/* Indices 0..45 are VSWAP-native digi sounds (DigiMap[]
+ * order, see wolfdigimap[] in src/wl_main.c). Indices 46..63 are
+ * pickup/treasure extras with no VSWAP equivalent -- also listed in
+ * wolfdigimap[], same order as EXTRA_DIGI_3DO above. */
 /* start_word is relative to WOLF_SFX_KRAM_BASE_WORD; a
  * word_count of 0 means "no such sound" (the info page had a
  * zero-length entry). Indexed by DIGI index, i.e. by the value
@@ -16,16 +20,16 @@ typedef struct { unsigned int start_word, word_count; } wolf_sfx_meta_t;
 static const wolf_sfx_meta_t wolf_sfx_meta[WOLF_SFX_COUNT] = {
   { 0u, 1321u },  /* 0 */
   { 1536u, 2807u },  /* 1 */
-  { 4352u, 4293u },  /* 2 */
-  { 8704u, 4293u },  /* 3 */
-  { 13056u, 1506u },  /* 4 */
-  { 14592u, 1135u },  /* 5 */
-  { 15872u, 2064u },  /* 6 */
-  { 18176u, 1692u },  /* 7 */
-  { 19968u, 2807u },  /* 8 */
-  { 22784u, 949u },  /* 9 */
-  { 23808u, 1135u },  /* 10 */
-  { 25088u, 1506u },  /* 11 */
+  { 4352u, 5699u },  /* 2 */
+  { 10240u, 4293u },  /* 3 */
+  { 14592u, 1506u },  /* 4 */
+  { 16128u, 1135u },  /* 5 */
+  { 17408u, 2064u },  /* 6 */
+  { 19712u, 1692u },  /* 7 */
+  { 21504u, 2807u },  /* 8 */
+  { 24320u, 949u },  /* 9 */
+  { 25344u, 1135u },  /* 10 */
+  { 14592u, 1506u },  /* 11 */
   { 26624u, 1506u },  /* 12 */
   { 28160u, 1878u },  /* 13 */
   { 30208u, 2064u },  /* 14 */
@@ -33,33 +37,51 @@ static const wolf_sfx_meta_t wolf_sfx_meta[WOLF_SFX_COUNT] = {
   { 40704u, 4479u },  /* 16 */
   { 45312u, 949u },  /* 17 */
   { 46336u, 2064u },  /* 18 */
-  { 48640u, 1692u },  /* 19 */
-  { 50432u, 2435u },  /* 20 */
-  { 52992u, 1135u },  /* 21 */
-  { 54272u, 2435u },  /* 22 */
-  { 56832u, 949u },  /* 23 */
-  { 57856u, 1692u },  /* 24 */
-  { 59648u, 2807u },  /* 25 */
-  { 62464u, 3178u },  /* 26 */
-  { 65792u, 2064u },  /* 27 */
-  { 68096u, 1321u },  /* 28 */
-  { 69632u, 2807u },  /* 29 */
-  { 72448u, 2064u },  /* 30 */
-  { 74752u, 1878u },  /* 31 */
-  { 76800u, 2621u },  /* 32 */
-  { 79616u, 1321u },  /* 33 */
-  { 81152u, 1135u },  /* 34 */
-  { 82432u, 949u },  /* 35 */
-  { 83456u, 1878u },  /* 36 */
-  { 85504u, 949u },  /* 37 */
-  { 86528u, 2064u },  /* 38 */
-  { 88832u, 1506u },  /* 39 */
-  { 90368u, 1878u },  /* 40 */
-  { 92416u, 1135u },  /* 41 */
-  { 93696u, 949u },  /* 42 */
-  { 94720u, 1692u },  /* 43 */
-  { 96512u, 1506u },  /* 44 */
-  { 98048u, 1878u },  /* 45 */
+  { 19712u, 1692u },  /* 19 */
+  { 48640u, 2435u },  /* 20 */
+  { 16128u, 1135u },  /* 21 */
+  { 48640u, 2435u },  /* 22 */
+  { 24320u, 949u },  /* 23 */
+  { 19712u, 1692u },  /* 24 */
+  { 51200u, 2807u },  /* 25 */
+  { 54016u, 3178u },  /* 26 */
+  { 46336u, 2064u },  /* 27 */
+  { 0u, 1321u },  /* 28 */
+  { 1536u, 2807u },  /* 29 */
+  { 57344u, 2064u },  /* 30 */
+  { 59648u, 1878u },  /* 31 */
+  { 61696u, 2621u },  /* 32 */
+  { 64512u, 1321u },  /* 33 */
+  { 66048u, 1135u },  /* 34 */
+  { 45312u, 949u },  /* 35 */
+  { 28160u, 1878u },  /* 36 */
+  { 24320u, 949u },  /* 37 */
+  { 46336u, 2064u },  /* 38 */
+  { 26624u, 1506u },  /* 39 */
+  { 28160u, 1878u },  /* 40 */
+  { 66048u, 1135u },  /* 41 */
+  { 45312u, 949u },  /* 42 */
+  { 19712u, 1692u },  /* 43 */
+  { 26624u, 1506u },  /* 44 */
+  { 28160u, 1878u },  /* 45 */
+  { 67328u, 1692u },  /* 46 GETKEYSND */
+  { 69120u, 1321u },  /* 47 GETAMMOSND */
+  { 70656u, 2621u },  /* 48 GETMACHINESND */
+  { 70656u, 2621u },  /* 49 GETGATLINGSND */
+  { 48640u, 2435u },  /* 50 HEALTH1SND */
+  { 48640u, 2435u },  /* 51 HEALTH2SND */
+  { 73472u, 578u },  /* 52 BONUS1SND */
+  { 73472u, 578u },  /* 53 BONUS2SND */
+  { 73472u, 578u },  /* 54 BONUS3SND */
+  { 73472u, 578u },  /* 55 BONUS4SND */
+  { 61696u, 2621u },  /* 56 BONUS1UPSND */
+  { 74240u, 1321u },  /* 57 ATKKNIFESND */
+  { 75776u, 1506u },  /* 58 FLAMETHROWERSND */
+  { 77312u, 1321u },  /* 59 MISSILEFIRESND */
+  { 78848u, 1878u },  /* 60 MISSILEHITSND */
+  { 80896u, 5407u },  /* 61 PLAYERDEATHSND */
+  { 86528u, 1321u },  /* 62 HITWALLSND */
+  { 88064u, 1692u },  /* 63 NOWAYSND */
 };
 
 #endif
