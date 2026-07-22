@@ -400,11 +400,178 @@ extern int  ScalePost_Build(int botrow, int toprow, int ywcount, int yd,
                              const byte *texptr, int remaining, int row_start,
                              uint16_t *dst);
 extern void ScalePost_Blast(const uint16_t *src, int nwords);
+extern void ScalePost_Zero(int nwords);
 
 /* One rendered column, in emission order. viewheight/2 words (120 at
  * viewheight 240); 4-byte aligned and a multiple of 4 words long, both
  * required by ScalePost_Blast's ld.w-based 4-deep unroll. */
 static uint16_t s_postbuf[WV_SCREEN_HEIGHT / 2] __attribute__((aligned(4)));
+
+/* ---- zero-fill elision (2026-07-23) ---------------------------------------
+ *
+ * Floor and ceiling are NOT in the KING plane: they are the free-running
+ * RAINBOW layer showing through BG0's index-0 colour key (see the comment on
+ * ScalePost below, and WV_RainbowSetCeiling() in platform/wolf_video.c). So
+ * the per-column floor/ceiling zero-fill never painted anything -- its only
+ * job was to ERASE the previous frame's wall pixels out of this KRAM page.
+ * A histogram of the movement benchmark put that fill at ~20% of every KRAM
+ * word the renderer writes, and a KRAM word costs ~8.8 cycles against ~1 for
+ * the arithmetic around it, so it was ~20% of the renderer's single largest
+ * cost -- spent writing zeros over words that were, for the most part,
+ * already zero.
+ *
+ * Instead of re-zeroing the whole column, track what is actually non-zero.
+ * Two pieces of state, both indexed by screen column and holding a half-open
+ * range of KRAM PAIR WORDS:
+ *
+ *   s_prev_lo/hi[page][x]  what is currently non-zero in that PAGE's column
+ *   s_cur_lo/hi[x]         what THIS frame has drawn into column x
+ *
+ * and three phases per frame:
+ *
+ *   1. DrawPosts/ScalePost write each post's BAND (the words containing a
+ *      wall texel) and record it in s_cur.
+ *   2. ViewClearDeltas() walks all 256 columns and zeroes s_prev MINUS
+ *      s_cur -- at most two short runs per column, one at each end, which
+ *      during continuous motion are a handful of words. After it, the
+ *      page's non-zero set is exactly this frame's wall bands.
+ *   3. Sprites draw over the bands, widening s_cur (WolfViewDirty). Then
+ *      s_prev[page] = s_cur.
+ *
+ * Words outside both ranges are untouched and provably already zero, which
+ * is the whole win. Three things keep that true:
+ *
+ *   1. The range is a single interval, and every writer UNIONs into it. That
+ *      is conservative -- it can over-estimate what is dirty (clearing more
+ *      than strictly needed) but never under-estimate, so the failure mode
+ *      of any mistake here is a redundant write, not a stale pixel.
+ *   2. The clear runs BEFORE sprites, not after. Sprites read the partner
+ *      byte of a pair at odd run boundaries (FB_read_pair_at in
+ *      wl_scale.c); doing the clears first guarantees that read returns 0
+ *      -- the colour key the floor/ceiling layer shows through -- rather
+ *      than a stale texel from three frames ago.
+ *   3. Anything that writes the view plane outside this path must widen the
+ *      range: the cold VGA-compat layer -- menus, text, bars, loading
+ *      screens -- calls WolfViewDirtyAll(), which marks every column of
+ *      every page fully dirty so the next three frames rebuild from a known
+ *      state.
+ *
+ * s_prev is per PAGE because the presenter triple-buffers (KFB_NUM_BUFS):
+ * the page being rendered into now was last drawn three frames ago, so it is
+ * that page's own residue that has to be cleared, not the previous frame's.
+ * The page index is g_pcfx_fb_base >> 16 (KFB_PAGE_WORDS is 0x10000 and both
+ * centering margins are 0 -- see pcfx_kram.h). */
+#define VIEW_WORDS  (WV_VIEW_HEIGHT / 2)   /* pair words per column: 104 */
+
+static uint8_t s_prev_lo[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
+static uint8_t s_prev_hi[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
+static uint8_t s_cur_lo[WV_SCREEN_WIDTH] __attribute__((aligned(4)));
+static uint8_t s_cur_hi[WV_SCREEN_WIDTH] __attribute__((aligned(4)));
+
+/* Widen column x's dirty range to cover pair words [w0, w1). Called by the
+ * sprite scaler, which paints over the wall band AFTER the clear pass has
+ * already set s_prev[page] = s_cur -- so this widens s_prev directly. s_cur
+ * is scratch for the wall pass only and is rewritten every frame. */
+void WolfViewDirty (unsigned x, unsigned w0, unsigned w1)
+{
+    unsigned page = g_pcfx_fb_base >> 16;
+    uint8_t *plo, *phi;
+
+    if (x >= WV_SCREEN_WIDTH || w0 >= w1)
+        return;
+    if (w1 > VIEW_WORDS)
+        w1 = VIEW_WORDS;
+
+    plo = &s_prev_lo[page][x];
+    phi = &s_prev_hi[page][x];
+    if (*plo >= *phi)                          /* was empty */
+    {
+        *plo = (uint8_t)w0;
+        *phi = (uint8_t)w1;
+        return;
+    }
+    if (w0 < *plo) *plo = (uint8_t)w0;
+    if (w1 > *phi) *phi = (uint8_t)w1;
+}
+
+/* Mark the whole view plane dirty in every page. Any writer into the 3D view
+ * that is not ScalePost or the sprite scaler must call this, so the next
+ * wall pass clears whatever it left behind. Cold paths only. */
+void WolfViewDirtyAll (void)
+{
+    int p, x;
+
+    for (p = 0; p < KFB_NUM_BUFS; p++)
+        for (x = 0; x < WV_SCREEN_WIDTH; x++)
+        {
+            s_prev_lo[p][x] = 0;
+            s_prev_hi[p][x] = VIEW_WORDS;
+        }
+}
+
+/*
+===================
+=
+= ViewClearDeltas
+=
+= Phase 2 of zero-fill elision (see above): zero every pair word this page
+= still holds from an earlier frame that this frame's wall bands do not
+= cover. Runs once per frame, after DrawPosts and BEFORE the sprite pass.
+=
+= Deliberately NOT in .wolf_draw_hot: it is a separate phase from the band
+= writes (the same time-slicing argument as the cast-then-draw split), it
+= touches no code the draw cluster needs resident, and the cluster has no
+= room for it anyway.
+=
+===================
+*/
+/* Reset this frame's wall-band record. WallRefresh emits a post for every
+ * screen column, so ScalePost normally rewrites all of s_cur -- but a column
+ * left unwritten (a post-list overflow, a future renderer change) would
+ * otherwise carry the PREVIOUS frame's band into the clear pass and could
+ * leave a stale pixel. Zeroing first makes the failure mode "clears too
+ * much", the safe direction. */
+extern void mem_zero_words_fast(void *dst, int nwords);   /* wolf_memclear.S */
+
+static void ViewBeginFrame (void)
+{
+    mem_zero_words_fast(s_cur_lo, WV_SCREEN_WIDTH / sizeof(int32_t));
+    mem_zero_words_fast(s_cur_hi, WV_SCREEN_WIDTH / sizeof(int32_t));
+}
+
+static __attribute__((noinline)) void ViewClearDeltas (void)
+{
+    const unsigned page = g_pcfx_fb_base >> 16;
+    uint8_t *plo = s_prev_lo[page], *phi = s_prev_hi[page];
+    uint32_t cb = g_pcfx_fb_base;
+    int x;
+
+    for (x = 0; x < WV_SCREEN_WIDTH; x++, cb += KFB_ROW_WORDS)
+    {
+        unsigned olo = plo[x], ohi = phi[x];
+        unsigned nlo = s_cur_lo[x], nhi = s_cur_hi[x];
+
+        if (olo < ohi)
+        {
+            /* old MINUS new: [olo, min(ohi,nlo)) and [max(olo,nhi), ohi) */
+            unsigned e = (ohi < nlo) ? ohi : nlo;
+            unsigned b = (olo > nhi) ? olo : nhi;
+
+            if (olo < e)
+            {
+                FB_at(cb + olo, 1);
+                ScalePost_Zero((int)(e - olo));
+            }
+            if (b < ohi)
+            {
+                FB_at(cb + b, 1);
+                ScalePost_Zero((int)(ohi - b));
+            }
+        }
+        plo[x] = (uint8_t)nlo;
+        phi[x] = (uint8_t)nhi;
+    }
+}
 
 /*
 ===================
@@ -595,34 +762,60 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
     row = viewheight - 1;
 
     /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S). Build the
-     * column once (bottom zero-fill, wall-texel stepper, top zero-fill --
-     * the single hottest code in the renderer), then blast it into each of
-     * the `width` screen columns this post covers. Visible-pixel-identical
-     * semantics to the per-pixel version, including the "row not decremented
-     * on texture-exhausted break" quirk the trailing zero-fill depends on
-     * (see wolf_scalepost.S's header for the one dropped invisible padding
-     * write). */
-    addr = g_pcfx_fb_base + FB_XOFFSET(px) + ((unsigned)row >> 1);
-    FB_at(addr, -1);
-    ScalePost_Build(botrow, toprow, ywcount, yd, src + yw, yw + 1, row,
-                     s_postbuf);
-
-    /* Build wrote the post's FIRST column straight to KRAM as it went, and a
-     * copy of it into s_postbuf; replay that copy into the remaining columns.
-     * A width-1 post (the common case only for distant walls) therefore never
-     * enters this loop and pays just the extra st.h per word. */
+     * post's wall BAND once (the run of pair words holding a texel), then
+     * blast it into each of the `width` screen columns this post covers.
+     * Since zero-fill elision (see s_dirty_lo/hi above) the floor/ceiling
+     * words are not written at all; each column instead zeroes only what its
+     * OWN previous band covered and this one does not.
+     *
+     * PACKED layout (pcfx_kram.h): the band's first word is the one holding
+     * row botrow, and the asm walks pair words upward (inc -1). If botrow is
+     * even that word also holds the floor row botrow+1, which the stepper
+     * writes as a zero byte -- so the band boundary words are correct
+     * without any fill. */
     {
-        const int nwords = (row + 1) >> 1;      /* = viewheight/2 */
+        const unsigned bot_w = (unsigned)botrow >> 1;
         const int pw = post->width;
-        int i;
-        /* Consecutive columns are exactly KFB_ROW_WORDS apart under the
+        uint8_t nlo, nhi;
+        int nband, i;
+
+        addr = g_pcfx_fb_base + FB_XOFFSET(px) + bot_w;
+        FB_at(addr, -1);
+        nband = ScalePost_Build(botrow, toprow, ywcount, yd, src + yw, yw + 1,
+                                 row, s_postbuf);
+
+        /* The band, as a half-open pair-word range within the column. Build
+         * emits downward from bot_w, so it spans (bot_w - nband, bot_w]. */
+        if (nband > 0)
+        {
+            nhi = (uint8_t)(bot_w + 1);
+            nlo = (uint8_t)(bot_w + 1 - (unsigned)nband);
+        }
+        else
+            nlo = nhi = 0;                      /* no texels: nothing drawn */
+
+        /* Record the band and replay it into the post's remaining columns.
+         * The delta CLEAR is deliberately not done here: it is a separate
+         * frame phase (ViewClearDeltas below), which keeps this per-column
+         * loop small enough for .wolf_draw_hot's 1 KB budget and lets the
+         * clears run as one contiguous pass instead of interleaved with the
+         * band writes.
+         *
+         * Consecutive columns are exactly KFB_ROW_WORDS apart under the
          * transposed layout, so step the cursor address instead of redoing
          * FB_XOFFSET's multiply per column. */
+        s_cur_lo[px] = nlo;
+        s_cur_hi[px] = nhi;
         for (i = 1; i < pw; i++)
         {
-            addr += KFB_ROW_WORDS;
-            FB_at(addr, -1);
-            ScalePost_Blast(s_postbuf, nwords);
+            s_cur_lo[px + i] = nlo;
+            s_cur_hi[px + i] = nhi;
+            if (nband > 0)
+            {
+                addr += KFB_ROW_WORDS;
+                FB_at(addr, -1);
+                ScalePost_Blast(s_postbuf, nband);
+            }
         }
     }
 #endif
@@ -1059,6 +1252,12 @@ void CeilFloorPrepareFrame (void)
 void KingClear (void)
 {
     unsigned n = KFB_PAGE_WORDS / 8u;
+
+    /* Zero-fill elision: this zeroes one whole page behind the per-column
+     * dirty ranges' back. Marking everything dirty (rather than clean) is
+     * the conservative direction -- it costs a few redundant clears on the
+     * next frames and cannot leave a stale pixel. See WolfViewDirtyAll(). */
+    WolfViewDirtyAll ();
 
     FB_at(g_pcfx_fb_base, 1);
     while (n--)
@@ -2105,8 +2304,6 @@ void Setup3DView (void)
  * replacing gcc/libc's generic (byte-loop) memset for this recurring
  * per-frame clear -- see that file's header comment for the profiler
  * evidence (~4.65% of a field's cycle budget under BENCH=1). */
-extern void mem_zero_words_fast(void *dst, int nwords);
-
 void ThreeDRefresh (void)
 {
 //
@@ -2140,7 +2337,15 @@ void ThreeDRefresh (void)
         DrawStarSky();
 #endif
 
+    ViewBeginFrame ();      /* zero-fill elision: reset this frame's bands */
+
     WallRefresh ();
+
+    /* Zero-fill elision phase 2: erase what this PAGE still holds from an
+     * earlier frame that this frame's wall bands don't cover. Must run after
+     * the wall pass (which fills s_cur) and before the sprite pass (whose
+     * boundary merges read back partner bytes). See s_prev_lo/hi above. */
+    ViewClearDeltas ();
 
 #ifdef USE_PARALLAX
 #ifdef USE_FEATUREFLAGS

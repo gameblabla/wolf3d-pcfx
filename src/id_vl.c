@@ -404,6 +404,11 @@ void VL_UnlockSurface(void *surface)
 /* Fill rows [y, y+h) of column x with a solid color. */
 static void VL_FillCol (int x, int y, int h, int color)
 {
+    /* Zero-fill elision: this is a cold VGA-compat write into the KING
+     * plane, outside the wall/sprite bookkeeping. Mark the whole view
+     * dirty so the next gameplay frames clear whatever it leaves.
+     * See WolfViewDirtyAll() in src/wl_draw.c. */
+    WolfViewDirtyAll ();
     uint32_t base = g_pcfx_fb_base + FB_XOFFSET(x);
     int y1 = y + h;
 
@@ -435,6 +440,11 @@ static void VL_FillCol (int x, int y, int h, int color)
  * advances `srcstep` bytes per row. */
 static void VL_ColFromMem (int x, int y, int h, const byte *src, int srcstep)
 {
+    /* Zero-fill elision: this is a cold VGA-compat write into the KING
+     * plane, outside the wall/sprite bookkeeping. Mark the whole view
+     * dirty so the next gameplay frames clear whatever it leaves.
+     * See WolfViewDirtyAll() in src/wl_draw.c. */
+    WolfViewDirtyAll ();
     uint32_t base = g_pcfx_fb_base + FB_XOFFSET(x);
     int y1 = y + h;
 
@@ -474,6 +484,11 @@ static void VL_ColFromMem (int x, int y, int h, const byte *src, int srcstep)
 
 void VL_Plot (int x, int y, int color)
 {
+    /* Zero-fill elision: this is a cold VGA-compat write into the KING
+     * plane, outside the wall/sprite bookkeeping. Mark the whole view
+     * dirty so the next gameplay frames clear whatever it leaves.
+     * See WolfViewDirtyAll() in src/wl_draw.c. */
+    WolfViewDirtyAll ();
     assert(x >= 0 && x < screenWidth
             && y >= 0 && y < screenHeight
             && "VL_Plot: Pixel out of bounds!");
@@ -509,6 +524,11 @@ byte VL_GetPixel (int x, int y)
 
 void VL_Hlin (int x, int y, int width, int color)
 {
+    /* Zero-fill elision: this is a cold VGA-compat write into the KING
+     * plane, outside the wall/sprite bookkeeping. Mark the whole view
+     * dirty so the next gameplay frames clear whatever it leaves.
+     * See WolfViewDirtyAll() in src/wl_draw.c. */
+    WolfViewDirtyAll ();
     int i;
 
     /* PC-FX: several DOS-era 320-wide draw calls (e.g. wl_menu.c's

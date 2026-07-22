@@ -64,6 +64,7 @@ void ScaleLine (int16_t x, int16_t toppix, fixed fracstep, byte *linesrc, byte *
     {
         unsigned pend = 0;    /* high (even-row) byte<<8 of the word in build */
         int      run_y = -1;  /* next row to emit; -1 = no run opened yet     */
+        int      run_lo = 0;  /* first row this segment emitted (dirty range) */
 
         top = ReadShort(linecmds + 2);
         start = ReadShort(linecmds + 4) >> 1;
@@ -102,9 +103,14 @@ void ScaleLine (int16_t x, int16_t toppix, fixed fracstep, byte *linesrc, byte *
             {
                 /* First visible sub-run of this segment: open the cursor
                  * run. An odd start splits a pair -- preserve the wall's
-                 * even byte above via the hot read-only merge. */
+                 * even byte above via the hot read-only merge. Outside the
+                 * wall band that partner byte is 0, the colour key the
+                 * floor/ceiling layer shows through, which is exactly what
+                 * zero-fill elision leaves there (see s_dirty_lo/hi in
+                 * src/wl_draw.c) -- so the merge stays correct. */
                 uint32_t wa = colbase + ((unsigned)startpix >> 1);
                 run_y = startpix;
+                run_lo = startpix;
                 if (startpix & 1)
                     pend = FB_read_pair_at(wa) & 0xFF00u;
                 FB_at(wa, 1);
@@ -130,6 +136,14 @@ void ScaleLine (int16_t x, int16_t toppix, fixed fracstep, byte *linesrc, byte *
             uint16_t old = FB_read_pair_at(colbase + ((unsigned)run_y >> 1));
             FB_put((unsigned short)(pend | (old & 0x00FFu)));
         }
+
+        /* This segment painted over the wall band; widen the column's dirty
+         * range so the NEXT frame that renders into this page clears it (see
+         * the zero-fill-elision comment in src/wl_draw.c). Rows [run_lo,
+         * run_y) map to pair words [run_lo>>1, ((run_y-1)>>1)+1). */
+        if (run_y > run_lo)
+            WolfViewDirty((unsigned)x, (unsigned)run_lo >> 1,
+                          (((unsigned)(run_y - 1)) >> 1) + 1u);
 
         linecmds += 6;                          // next segment list
     }

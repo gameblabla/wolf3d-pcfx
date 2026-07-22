@@ -23,6 +23,11 @@ int	    fontnumber;
  * the original's nested sy/sx upscale loops collapse away. */
 void VWB_DrawPropString(const char* string)
 {
+    /* Zero-fill elision: this is a cold VGA-compat write into the KING
+     * plane, outside the wall/sprite bookkeeping. Mark the whole view
+     * dirty so the next gameplay frames clear whatever it leaves.
+     * See WolfViewDirtyAll() in src/wl_draw.c. */
+    WolfViewDirtyAll ();
 	fontstruct  *font;
 	int		    width, step, height;
 	byte	    *source;
@@ -51,7 +56,7 @@ void VWB_DrawPropString(const char* string)
 			for(i=0; i<height; i++)
 			{
 				if(source[i*step])
-					FB_plot(x, py+i, fontcolor);
+					FB_plot(x, py+i, fontcolor); /* cold: see WolfViewDirtyAll below */
 			}
 
 			source++;
