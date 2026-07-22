@@ -2203,3 +2203,102 @@ inside one non-conflicting 1 KB window -- is the designed next step, now
 with the section machinery already in place. `pcfx_present_poll` (~18M
 cycles, 2M self-misses on movement) inevitably collides with the full-cache
 draw cluster when polled mid-batch and is worth a look after M3.
+
+## 2026-07-22 pass: M3 -- TraceRay extraction + ranked cast subsections (measured, NOT adopted)
+
+Implements bench/wallrefresh-m3-plan.md, the designed follow-up to the
+adopted cast-then-draw split: shrink WallRefresh's resident icache footprint
+so the per-column merge path fits one conflict-free 1 KB window. Executed
+per the plan -- bucket map first, then the split, then ranked placement,
+then the full measurement battery. The result failed every acceptance gate
+and is REVERTED; the complete implementation is preserved in
+bench/wallrefresh-m3-split.patch. What follows is what was learned, because
+the negative result is more informative than the plan was.
+
+**Step 1 finding (bucket map, before any code change).** The 32-byte-bucket
+PC histogram over the baseline `c2ff69f` build corrected two assumptions:
+
+- WallRefresh's per-frame setup is only ~154 bytes (buckets with
+  count == frame count); the plan's "outline the per-frame setup" step had
+  essentially nothing to win. The function is per-column code almost
+  wall-to-wall: angle setup + quadrant arms ~520 B, the two DDA loops +
+  dispatch ~510 B, glue/epilogue the rest.
+- The dominant baseline misses were cross-function aliases, all landing on
+  the DDA core's cache sets (0x200-0x360): CalcHeight (~936K misses/bucket
+  static), HitVertWall (~460K/bucket), HitVertDoor, and FixedMul -- whose
+  plain-.text address (set 0x190) aliased its own WallRefresh call sites,
+  740K movement misses for a 13-instruction leaf.
+
+**What was built.** The DDA trace loop was extracted verbatim into a
+noinline `TraceRay(xstep, ystep)` (724 B compiled); `.wolf_cast_hot` became
+ranked subsections placed explicitly by pcfx_hot.ld: a core of
+[HitVertWall][TraceRay][HitHorizWall] with two link-time ASSERTs (TraceRay
+may not cross the 1 KB window; HitHorizWall's wrapped tail must stay inside
+HitVertWall's sets -- legal because a column hits one wall side, never
+both, so the Hit pair aliasing each other costs a side CHANGE, not a
+column), then FixedMul on HitVertWall's post-open tail, then
+WallRefresh (driver + angle setup, 900 B, cold prologue absorbing the wrap
+onto TraceRay's entry), then CalcHeight, Start*Post, Hit*Door.
+
+**Measured (deterministic emulator, matched clean builds, baseline
+re-verified 546 before and after):**
+
+| signal | baseline c2ff69f | M3 split | |
+|---|---|---|---|
+| static(3000) presents | 546 | 520 | **-4.8%** |
+| pure rotation (turn.cmds, 1350->3350) | 555 | 530 | **-4.5%** |
+| movement presents, windows 1300->2700 | 457 | 440 | **-3.7%** |
+| movement presents, 1300->4350 | ~1031 | 1015 | -1.6% |
+| static cast-cluster icache misses | 25.58M | 31.58M | **+23%** |
+| movement cast instructions (WR+Trace+Hit*) | 60.8M | 76.1M | **+25%** |
+
+Worse on every gate; the plan's own adoption criterion (static AND rotation
+must improve) says NOT adopted.
+
+**Why it lost -- two compounding causes, both now measured:**
+
+1. *Extraction overhead.* TraceRay compiled to a 12-register save/restore
+   prologue/epilogue plus per-call re-materialization of the global-pointer
+   set gcc had been caching once per frame inside WallRefresh -- ~50
+   instructions per column, ~15M extra instructions over the movement run,
+   ~5% of a field at cast CPI. That alone cancels a several-million-miss
+   improvement, and there wasn't one:
+2. *The capacity bound is real and ordering cannot beat it.* The plan's "84%
+   merge path" premise is movement-specific. The bucket map of the static
+   and rotation scenes shows a 40-70% post-OPEN rate (StartVertPost alone
+   executes ~100x/frame static), so Start*Post + CalcHeight are per-column
+   hot exactly when the benchmark gates look. The distinct per-column
+   working set is then setup ~500 + TraceRay 724 + one Hit* 236 +
+   one Start* 358 + CalcHeight 132 + FixedMul 28 ~= 1978 B against a
+   1024-set cache -- ~950 B must self-alias even with perfect
+   mutual-exclusion pairing (HitVert<->HitHoriz, StartVert<->StartHoriz,
+   padding-forced 1024-distance placement included). This is the same
+   pigeonhole the "capacity problem, not a placement one" investigation
+   proved for the pre-split cluster, now re-confirmed at function
+   granularity with the split actually built: the designed layout measured
+   WORSE (31.6M) than the baseline's accidental one (25.6M), because the
+   baseline's luck happened to pair the high-open-rate scenes' hot set
+   slightly better than a layout optimized for the merge-path assumption.
+
+**What survives this pass:**
+
+- The bucket-level map itself (methodology now proven: per-symbol numbers
+  hid all of the above; the 32-byte buckets exposed it in one run).
+- FixedMul's location is a real, isolated defect (740K movement misses +
+  collateral eviction of its call-site buckets), but relocating it is only
+  worth doing as part of a layout that has somewhere cheap to put it; in
+  the saturated baseline layout every candidate set already has 2-3 hot
+  tenants.
+- **The structurally sound next step is a TWO-PASS CAST** -- the same
+  time-slicing that made the draw split win: pass 1 runs setup + DDA trace
+  for all 256 columns, recording the hit per column (~7 words: side tag,
+  intercepts, tile/step state, tilehit, texdelta -- ~7 KB, fits the RAM
+  budget); pass 2 walks the records through the Hit*/Start*/door chain to
+  build the post list. Per-pass per-column touched code drops to ~1.1 KB
+  (pass 1) and ~830 B (pass 2) -- the second genuinely fits a window, the
+  first nearly does. The bookkeeping cost (~20 memory ops/column) is the
+  same order as the 50 instructions/column that sank THIS attempt, so it
+  is strictly a measure-first proposition, per this file's standing rule.
+
+No renderer code was changed by this pass' final state: revert verified by
+static present count 546 == baseline exactly.

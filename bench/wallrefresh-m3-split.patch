@@ -1,0 +1,530 @@
+diff --git a/platform/pcfx_hot.ld b/platform/pcfx_hot.ld
+index 792ad47..cd9dd9e 100644
+--- a/platform/pcfx_hot.ld
++++ b/platform/pcfx_hot.ld
+@@ -50,21 +50,50 @@ SECTIONS
+ ASSERT(__wolf_draw_hot_end - __wolf_draw_hot_start <= 1024,
+        ".wolf_draw_hot exceeds the 1 KB icache -- draw phase would self-evict")
+ 
+-/* .wolf_cast_hot: the cast phase's per-column chain -- WallRefresh + the
+- * Hit/Start handlers (src/wl_draw.c) + CalcHeight (platform/
+- * wolf_calcheight.S). At ~3.7 KB it cannot fit the 1 KB icache, so no <= 1 KB
+- * ASSERT here; the win is that the cluster is contiguous at a FIXED 1 KB
+- * boundary, making its intra-phase conflict pattern a deliberate constant
+- * instead of a re-roll every time unrelated code shifts link addresses (see
+- * src/wl_draw.c's WOLF_CASTHOT comment for the measured motivation). */
++/* .wolf_cast_hot: the cast phase's per-column chain, RANKED (M3 -- see
++ * src/wl_draw.c's WOLF_CASTHOT comment for the profile that chose this
++ * order). At ~3.7 KB the whole chain cannot fit the 1 KB icache, but the
++ * subset EVERY column touches -- the extracted TraceRay DDA loop plus the
++ * HitVertWall/HitHorizWall heads -- can, and the ASSERT below makes that a
++ * link-time guarantee, not layout luck: a contiguous <= 1 KB stretch from
++ * the ALIGN(1024) base maps to distinct icache lines, so the per-column
++ * merge path (84% of columns) cannot evict itself. Everything after the
++ * marker aliases that window somewhere; the order picks the victims --
++ * FixedMul/CalcHeight/WallRefresh-setup land so their hot bytes overlay the
++ * Hit* handlers and each other's cold ends rather than the trace loop. */
+ SECTIONS
+ {
+   .wolf_cast_hot ALIGN(1024) :
+   {
++    __wolf_cast_core_start = .;
++    *(.wolf_cast_hot.hvw)
++    __wolf_cast_hvw_end = .;
++    *(.wolf_cast_hot.trace)
++    __wolf_cast_trace_end = .;
++    *(.wolf_cast_hot.hhw)
++    __wolf_cast_core_end = .;
++    *(.wolf_cast_hot.fmul)
++    *(.wolf_cast_hot.wr)
++    *(.wolf_cast_hot.calc)
++    *(.wolf_cast_hot.start)
++    *(.wolf_cast_hot.door)
+     *(.wolf_cast_hot)
+   }
+ } INSERT AFTER .text;
+ 
++/* The core (HitVertWall + TraceRay + HitHorizWall) is 1196 bytes -- more
++ * than the 1 KB icache -- but a column hits EITHER a vertical OR a
++ * horizontal wall, never both, so the two Hit handlers are allowed to alias
++ * EACH OTHER (paid only when consecutive columns change wall side, a
++ * handful of times per frame) while TraceRay must alias nothing. The two
++ * ASSERTs pin exactly that shape: TraceRay ends before the window wraps,
++ * and HitHorizWall's wrapped tail stays inside HitVertWall's sets. */
++ASSERT(__wolf_cast_trace_end - __wolf_cast_core_start <= 1024,
++       ".wolf_cast_hot: TraceRay crosses the 1 KB window -- the trace loop would self-evict")
++ASSERT(__wolf_cast_core_end - __wolf_cast_core_start
++         <= 1024 + (__wolf_cast_hvw_end - __wolf_cast_core_start),
++       ".wolf_cast_hot: HitHorizWall's wrap extends past HitVertWall into TraceRay")
++
+ /* .wolf_col_hot: WallRefresh's per-column hot scalar/pointer control block
+  * (wallheight/pixelangle pointers, postsource, viewangle, midangle,
+  * finetangent[]; see src/wl_draw.c's WOLF_COLHOT). 2 KiB-aligned so the whole
+diff --git a/platform/wolf_calcheight.S b/platform/wolf_calcheight.S
+index 0a49ca2..ea67ec2 100644
+--- a/platform/wolf_calcheight.S
++++ b/platform/wolf_calcheight.S
+@@ -44,10 +44,11 @@
+  * caller-saved (see wolf_fixedmul.S) -- this leaf function uses only those,
+  * so nothing needs to be preserved.
+  */
+-	/* .wolf_cast_hot: linked with WallRefresh and the Hit/Start handlers
+-	 * (its only callers) into one contiguous, deliberately-placed cluster
+-	 * -- see src/wl_draw.c's WOLF_CASTHOT and platform/pcfx_hot.ld. */
+-	.section .wolf_cast_hot, "ax"
++	/* .wolf_cast_hot.calc: linked into the ranked cast cluster (see
++	 * src/wl_draw.c's WOLF_CASTHOT and platform/pcfx_hot.ld) right after
++	 * FixedMul -- both sit past the conflict-free trace+Hit*Wall window,
++	 * positioned so their tails land on WallRefresh's cold prologue. */
++	.section .wolf_cast_hot.calc, "ax"
+ 	.align 2
+ 	.global	_CalcHeight
+ 
+diff --git a/platform/wolf_fixedmul.S b/platform/wolf_fixedmul.S
+index 32c9997..24ea475 100644
+--- a/platform/wolf_fixedmul.S
++++ b/platform/wolf_fixedmul.S
+@@ -38,7 +38,12 @@
+  * frame. r6-r15 (and r30, MUL's own side-effect register) are caller-saved
+  * on this ABI (see lz4_depack.S), so nothing here needs to be preserved.
+  */
+-	.text
++	/* .wolf_cast_hot.fmul: pinned into the ranked cast cluster (platform/
++	 * pcfx_hot.ld). Left in plain .text, FixedMul landed at an address whose
++	 * icache set aliased its own WallRefresh call sites -- the m1cast
++	 * movement profile charged this 13-instruction leaf 740K icache misses.
++	 * It is called twice per column, so it lives with the cast chain. */
++	.section .wolf_cast_hot.fmul, "ax"
+ 	.align 2
+ 	.global	_FixedMul
+ 
+diff --git a/src/generated/lbas.h b/src/generated/lbas.h
+index 75edeca..6acded7 100644
+--- a/src/generated/lbas.h
++++ b/src/generated/lbas.h
+@@ -3,18 +3,18 @@
+ 
+ typedef enum {
+ 	BINARY_LBA___OUT_BIN = 1237,
+-	BINARY_LBA_SRC_GENERATED_WOLF_BOOTPACK_BIN = 1366,
+-	BINARY_LBA_SRC_GENERATED_WOLF_MAPPACKS_BIN = 1422,
+-	BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN = 19445,
+-	BINARY_LBA_SRC_GENERATED_WOLF_SFX_BIN = 19446,
+-	BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN = 19533,
++	BINARY_LBA_SRC_GENERATED_WOLF_BOOTPACK_BIN = 1367,
++	BINARY_LBA_SRC_GENERATED_WOLF_MAPPACKS_BIN = 1423,
++	BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN = 19446,
++	BINARY_LBA_SRC_GENERATED_WOLF_SFX_BIN = 19447,
++	BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN = 19534,
+ } bincat_lbas;
+ 
+ #define BINARY_LBA___OUT_BIN 1237
+-#define BINARY_LBA_SRC_GENERATED_WOLF_BOOTPACK_BIN 1366
+-#define BINARY_LBA_SRC_GENERATED_WOLF_MAPPACKS_BIN 1422
+-#define BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN 19445
+-#define BINARY_LBA_SRC_GENERATED_WOLF_SFX_BIN 19446
+-#define BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN 19533
++#define BINARY_LBA_SRC_GENERATED_WOLF_BOOTPACK_BIN 1367
++#define BINARY_LBA_SRC_GENERATED_WOLF_MAPPACKS_BIN 1423
++#define BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN 19446
++#define BINARY_LBA_SRC_GENERATED_WOLF_SFX_BIN 19447
++#define BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN 19534
+ #endif
+ 
+diff --git a/src/wl_draw.c b/src/wl_draw.c
+index b54b04e..51d870a 100644
+--- a/src/wl_draw.c
++++ b/src/wl_draw.c
+@@ -65,8 +65,9 @@ int16_t *spanstart;
+  * 1 KB direct-mapped icache -- see the deferred-post-list comment below. */
+ #define WOLF_DRAWHOT __attribute__((section(".wolf_draw_hot")))
+ 
+-/* WOLF_CASTHOT: pins the cast phase's per-column chain (WallRefresh, the
+- * Hit/Start handlers here, plus CalcHeight in platform/wolf_calcheight.S)
++/* WOLF_CASTHOT: pins the cast phase's per-column chain (WallRefresh + the
++ * extracted TraceRay loop + the Hit/Start handlers here, plus CalcHeight in
++ * platform/wolf_calcheight.S and FixedMul in platform/wolf_fixedmul.S)
+  * into .wolf_cast_hot, a contiguous 1 KB-aligned text section (platform/
+  * pcfx_hot.ld). The chain is ~3.7 KB, so unlike .wolf_draw_hot it cannot be
+  * conflict-FREE in the 1 KB direct-mapped icache -- the point is that its
+@@ -74,8 +75,40 @@ int16_t *spanstart;
+  * unrelated code change shifting link addresses. (Measured the hard way: the
+  * cast-then-draw split moved ScalePost out of .text, every function after it
+  * shifted, and WallRefresh's movement-run icache misses went +28% purely from
+- * the new accidental layout while the static scene's went DOWN.) */
+-#define WOLF_CASTHOT __attribute__((section(".wolf_cast_hot")))
++ * the new accidental layout while the static scene's went DOWN.)
++ *
++ * M3 (this pass): the cluster is RANKED into named subsections, placed in
++ * this exact order by platform/pcfx_hot.ld starting at the ALIGN(1024) base:
++ *
++ *   .hvw    HitVertWall       -- the CORE: the code every column touches.
++ *   .trace  TraceRay             TraceRay (the DDA loop, extracted out of
++ *   .hhw    HitHorizWall         WallRefresh so it no longer wraps the whole
++ *                                cache) is ASSERT-pinned inside one 1 KB
++ *                                window and aliases nothing; the two Hit
++ *                                handlers may only alias EACH OTHER, which a
++ *                                column never pays (it hits one side, not
++ *                                both) -- only a side CHANGE does.
++ *   .fmul   FixedMul          -- called twice per column; lands on
++ *                                HitVertWall's post-open tail
++ *   .wr     WallRefresh       -- per-frame driver + per-column angle setup;
++ *                                its cold prologue absorbs the wrap onto
++ *                                TraceRay's entry
++ *   .calc   CalcHeight        -- post-open path only (16% of columns)
++ *   .start  Start*Post        -- post-open path only
++ *   .door   Hit*Door          -- door columns only
++ *
++ * Everything from .fmul on aliases the first window somewhere; the ORDER
++ * chooses the victims -- cold or rare code over hot wherever the sizes
++ * allow. Derived from the 32-byte-bucket PC histogram of the m1cast
++ * baseline (bench/README.md M3 entry): the old layout piled CalcHeight,
++ * HitVertWall AND HitVertDoor onto the same sets as the DDA core, at ~134
++ * icache misses per column. */
++#define WOLF_CASTHOT_TRACE __attribute__((section(".wolf_cast_hot.trace")))
++#define WOLF_CASTHOT_HVW   __attribute__((section(".wolf_cast_hot.hvw")))
++#define WOLF_CASTHOT_HHW   __attribute__((section(".wolf_cast_hot.hhw")))
++#define WOLF_CASTHOT_WR    __attribute__((section(".wolf_cast_hot.wr")))
++#define WOLF_CASTHOT_START __attribute__((section(".wolf_cast_hot.start")))
++#define WOLF_CASTHOT_DOOR  __attribute__((section(".wolf_cast_hot.door")))
+ 
+ int16_t *wallheight WOLF_COLHOT;
+ 
+@@ -748,7 +781,7 @@ void ScaleSkyPost (void)
+  * the per-column chain is several KB, so what matters is how many bytes each
+  * column actually touches: a profile charged HitVertWall 11.1M icache misses
+  * at CPI 5.87, i.e. nearly every fetch missing. */
+-static __attribute__((noinline)) void WOLF_CASTHOT StartVertPost (int texture)
++static __attribute__((noinline)) void WOLF_CASTHOT_START StartVertPost (int texture)
+ {
+     int wallpic;
+     postrec_t *p;
+@@ -779,7 +812,7 @@ static __attribute__((noinline)) void WOLF_CASTHOT StartVertPost (int texture)
+     p->source = PM_GetWallPage(wallpic) + texture;
+ }
+ 
+-void WOLF_CASTHOT HitVertWall (void)
++void WOLF_CASTHOT_HVW HitVertWall (void)
+ {
+     int texture;
+ 
+@@ -816,7 +849,7 @@ void WOLF_CASTHOT HitVertWall (void)
+ */
+ 
+ /* Open a new horizontal post -- see StartVertPost. */
+-static __attribute__((noinline)) void WOLF_CASTHOT StartHorizPost (int texture)
++static __attribute__((noinline)) void WOLF_CASTHOT_START StartHorizPost (int texture)
+ {
+     int wallpic;
+     postrec_t *p;
+@@ -847,7 +880,7 @@ static __attribute__((noinline)) void WOLF_CASTHOT StartHorizPost (int texture)
+     p->source = PM_GetWallPage(wallpic) + texture;
+ }
+ 
+-void WOLF_CASTHOT HitHorizWall (void)
++void WOLF_CASTHOT_HHW HitHorizWall (void)
+ {
+     int texture;
+ 
+@@ -879,7 +912,7 @@ void WOLF_CASTHOT HitHorizWall (void)
+ ====================
+ */
+ 
+-void WOLF_CASTHOT HitHorizDoor (void)
++void WOLF_CASTHOT_DOOR HitHorizDoor (void)
+ {
+     int doorpage;
+     int doornum;
+@@ -936,7 +969,7 @@ void WOLF_CASTHOT HitHorizDoor (void)
+ ====================
+ */
+ 
+-void WOLF_CASTHOT HitVertDoor (void)
++void WOLF_CASTHOT_DOOR HitVertDoor (void)
+ {
+     int doorpage;
+     int doornum;
+@@ -1817,123 +1850,30 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
+ /*
+ =====================
+ =
+-= WallRefresh
++= TraceRay
+ =
+-= For each column of pixels on screen, cast a ray from the player
+-= to the nearest wall
++= The DDA trace loop, extracted VERBATIM out of WallRefresh (M3, see the
++= WOLF_CASTHOT comment near the top of this file): WallRefresh was 1452
++= bytes -- it wrapped the entire 1 KB direct-mapped icache, so its own tail
++= evicted its head every column and there was no address anything else
++= (Hit*Wall, CalcHeight, FixedMul) could sit at without aliasing it. As its
++= own function the loop is small enough to share one conflict-free 1 KB
++= window with HitVertWall/HitHorizWall (ASSERT-enforced in
++= platform/pcfx_hot.ld), which is the code every single column touches.
+ =
+-= There is no check to stop the ray from passing outside of the map
+-= boundaries, so it is the map designer's responsibility to make sure there
+-= are solid walls covering the entire outer edge of each map
++= noinline is LOAD-BEARING: gcc inlines single-caller statics straight back
++= into WallRefresh, silently rebuilding the cache-wrapping blob (measured on
++= the pushwall outlining, see below). Verify with v810-nm after any change.
++=
++= Control flow is unchanged: `return` after the first loop is the old
++= `continue` (column done), the goto vertentry/horizentry cross-jumps are
++= intact, and the Hit/Trace/PushWall helper calls are the same calls.
+ =
+ =====================
+ */
+ 
+-void WOLF_CASTHOT WallRefresh (void)
++static __attribute__((noinline)) void WOLF_CASTHOT_TRACE TraceRay (int32_t xstep, int32_t ystep)
+ {
+-    int16_t   angle;
+-    int32_t   xstep,ystep;
+-    longword  xpartial,ypartial;
+-
+-    lastside = -1;                      /* no post pending -- see coalescing
+-                                           comment near postrec_t            */
+-    s_postend = s_postlist;             /* start this frame's post list      */
+-
+-    for (pixx = 0; pixx < viewwidth; pixx++)
+-    {
+-        /* No KING KRAM cursor run or VDC VRAM stream is open here -- every
+-         * drawer below re-seeks its own cursor -- so this is a valid
+-         * pcfx_present.h poll site; catches the vblank window mid-render
+-         * instead of paying it as a blind spin in the next frame's
+-         * pcfx_present_flush(). */
+-        pcfx_present_tick();
+-
+-        //
+-        // setup to trace a ray through pixx view pixel
+-        //
+-        angle = midangle + pixelangle[pixx];                // delta for this pixel
+-
+-        if (angle < 0)                                      // -90 - -1 degree arc
+-            angle += ANG360;                                // -90 is the same as 270
+-        if (angle >= ANG360)                                // 360-449 degree arc
+-            angle -= ANG360;                                // -449 is the same as 89
+-
+-        //
+-        // setup xstep/ystep based on angle
+-        //
+-        /* PC-FX: binary-search quadrant dispatch (was a 4-way if/elseif
+-         * chain). angle's own two wrap corrections above already cost one
+-         * comparison each; the original chain then paid up to 3 MORE
+-         * sequential compares to reach the 270-359 arc. Splitting on ANG180
+-         * first bounds every arc to at most 2 compares instead of up to 3 --
+-         * see bench/README.md's dated entry for this change for the
+-         * measured effect (this is a pure branch-count change, same
+-         * fill-in values per arc, no new state carried across columns). */
+-        if (angle < ANG180)
+-        {
+-            if (angle < ANG90)                              // 0-89 degree arc
+-            {
+-                xtilestep = 1;
+-                ytilestep = -1;
+-                xstep = finetangent[ANG90 - 1 - angle];
+-                ystep = -finetangent[angle];
+-                xpartial = xpartialup;
+-                ypartial = ypartialdown;
+-            }
+-            else                                             // 90-179 degree arc
+-            {
+-                xtilestep = -1;
+-                ytilestep = -1;
+-                xstep = -finetangent[angle - ANG90];
+-                ystep = -finetangent[ANG180 - 1 - angle];
+-                xpartial = xpartialdown;
+-                ypartial = ypartialdown;
+-            }
+-        }
+-        else
+-        {
+-            if (angle < ANG270)                             // 180-269 degree arc
+-            {
+-                xtilestep = -1;
+-                ytilestep = 1;
+-                xstep = -finetangent[ANG270 - 1 - angle];
+-                ystep = finetangent[angle - ANG180];
+-                xpartial = xpartialdown;
+-                ypartial = ypartialup;
+-            }
+-            else                                             // 270-359 degree arc
+-            {
+-                xtilestep = 1;
+-                ytilestep = 1;
+-                xstep = finetangent[angle - ANG270];
+-                ystep = finetangent[ANG360 - 1 - angle];
+-                xpartial = xpartialup;
+-                ypartial = ypartialup;
+-            }
+-        }
+-
+-        //
+-        // initialise variables for intersection testing
+-        //
+-        yintercept = FixedMul(ystep,xpartial) + viewy;
+-        yinttile = yintercept >> TILESHIFT;
+-        xtile = focaltx + xtilestep;
+-
+-        xintercept = FixedMul(xstep,ypartial) + viewx;
+-        xinttile = xintercept >> TILESHIFT;
+-        ytile = focalty + ytilestep;
+-
+-        texdelta = 0;
+-
+-        //
+-        // special treatment when player is in back tile of pushwall
+-        //
+-        if (tilemap[focaltx][focalty] == BIT_WALL)
+-        {
+-            if (PushWallBackTile (xstep, ystep))
+-                continue;
+-        }
+-
+ //
+ // trace along this angle until we hit a wall
+ //
+@@ -1993,7 +1933,7 @@ passvert:
+             yinttile = yintercept >> TILESHIFT;
+         }
+ 
+-        continue;
++        return;
+ 
+         while (1)
+         {
+@@ -2049,6 +1989,133 @@ passhoriz:
+             xintercept += xstep;
+             xinttile = xintercept >> TILESHIFT;
+         }
++}
++
++/*
++=====================
++=
++= WallRefresh
++=
++= For each column of pixels on screen, cast a ray from the player
++= to the nearest wall
++=
++= There is no check to stop the ray from passing outside of the map
++= boundaries, so it is the map designer's responsibility to make sure there
++= are solid walls covering the entire outer edge of each map
++=
++=====================
++*/
++
++void WOLF_CASTHOT_WR WallRefresh (void)
++{
++    int16_t   angle;
++    int32_t   xstep,ystep;
++    longword  xpartial,ypartial;
++
++    lastside = -1;                      /* no post pending -- see coalescing
++                                           comment near postrec_t            */
++    s_postend = s_postlist;             /* start this frame's post list      */
++
++    for (pixx = 0; pixx < viewwidth; pixx++)
++    {
++        /* No KING KRAM cursor run or VDC VRAM stream is open here -- every
++         * drawer below re-seeks its own cursor -- so this is a valid
++         * pcfx_present.h poll site; catches the vblank window mid-render
++         * instead of paying it as a blind spin in the next frame's
++         * pcfx_present_flush(). */
++        pcfx_present_tick();
++
++        //
++        // setup to trace a ray through pixx view pixel
++        //
++        angle = midangle + pixelangle[pixx];                // delta for this pixel
++
++        if (angle < 0)                                      // -90 - -1 degree arc
++            angle += ANG360;                                // -90 is the same as 270
++        if (angle >= ANG360)                                // 360-449 degree arc
++            angle -= ANG360;                                // -449 is the same as 89
++
++        //
++        // setup xstep/ystep based on angle
++        //
++        /* PC-FX: binary-search quadrant dispatch (was a 4-way if/elseif
++         * chain). angle's own two wrap corrections above already cost one
++         * comparison each; the original chain then paid up to 3 MORE
++         * sequential compares to reach the 270-359 arc. Splitting on ANG180
++         * first bounds every arc to at most 2 compares instead of up to 3 --
++         * see bench/README.md's dated entry for this change for the
++         * measured effect (this is a pure branch-count change, same
++         * fill-in values per arc, no new state carried across columns). */
++        if (angle < ANG180)
++        {
++            if (angle < ANG90)                              // 0-89 degree arc
++            {
++                xtilestep = 1;
++                ytilestep = -1;
++                xstep = finetangent[ANG90 - 1 - angle];
++                ystep = -finetangent[angle];
++                xpartial = xpartialup;
++                ypartial = ypartialdown;
++            }
++            else                                             // 90-179 degree arc
++            {
++                xtilestep = -1;
++                ytilestep = -1;
++                xstep = -finetangent[angle - ANG90];
++                ystep = -finetangent[ANG180 - 1 - angle];
++                xpartial = xpartialdown;
++                ypartial = ypartialdown;
++            }
++        }
++        else
++        {
++            if (angle < ANG270)                             // 180-269 degree arc
++            {
++                xtilestep = -1;
++                ytilestep = 1;
++                xstep = -finetangent[ANG270 - 1 - angle];
++                ystep = finetangent[angle - ANG180];
++                xpartial = xpartialdown;
++                ypartial = ypartialup;
++            }
++            else                                             // 270-359 degree arc
++            {
++                xtilestep = 1;
++                ytilestep = 1;
++                xstep = finetangent[angle - ANG270];
++                ystep = finetangent[ANG360 - 1 - angle];
++                xpartial = xpartialup;
++                ypartial = ypartialup;
++            }
++        }
++
++        //
++        // initialise variables for intersection testing
++        //
++        yintercept = FixedMul(ystep,xpartial) + viewy;
++        yinttile = yintercept >> TILESHIFT;
++        xtile = focaltx + xtilestep;
++
++        xintercept = FixedMul(xstep,ypartial) + viewx;
++        xinttile = xintercept >> TILESHIFT;
++        ytile = focalty + ytilestep;
++
++        texdelta = 0;
++
++        //
++        // special treatment when player is in back tile of pushwall
++        //
++        if (tilemap[focaltx][focalty] == BIT_WALL)
++        {
++            if (PushWallBackTile (xstep, ystep))
++                continue;
++        }
++
++        //
++        // trace along this angle until we hit a wall -- the DDA loop lives
++        // in TraceRay (its own icache-pinned function, see above)
++        //
++        TraceRay (xstep, ystep);
+     }
+ 
+     /* Casting is done; nothing has been drawn yet. Run the whole batch now --
