@@ -100,6 +100,20 @@ $(RAINBOW_FLOOR_BIN) $(RAINBOW_FLOOR_H): tools/gen_rainbow_floor.py
 
 $(OBJDIR)/platform/wolf_video.o: $(RAINBOW_FLOOR_H)
 
+# KING ADPCM sound-effect bank: VSWAP.WL6's 46 digitized sounds resampled to
+# 8 kHz and encoded to 4-bit ADPCM (tools/gen_wolf_sfx.py), ~232 KB. Like the
+# packs and the RAINBOW stream it is a CD `append` asset read by LBA, not
+# linked into the RAM image -- 232 KB of .rodata is not something the V810's
+# 2 MB can spare. platform/wolf_sound.c DMAs it into KRAM page 1 at startup.
+SFX_BIN := src/generated/wolf_sfx.bin
+SFX_H   := src/generated/wolf_sfx.h
+$(SFX_BIN) $(SFX_H): tools/gen_wolf_sfx.py tools/wolf_formats.py
+	@mkdir -p src/generated
+	python3 tools/gen_wolf_sfx.py --wl6dir $(WL6_DIR) \
+	  --out-h $(SFX_H) --out-bin $(SFX_BIN)
+
+$(OBJDIR)/platform/wolf_sound.o: $(SFX_H)
+
 # VDC weapon sprite tables (from VSWAP sprite chunks) and VDC BG font tiles
 # (from VGAGRAPH font chunks) — same combined-nibble format as doom-pcfx.
 WEP_H := src/generated/pcfx_weapons.h
@@ -138,9 +152,10 @@ out.bin: $(BIN)
 # LBA-dependent object (and the binary/link steps downstream of it) so the
 # final disc image actually reads the map packs from the right sector
 # (mirrors doom-pcfx's Makefile `cd` target, see its two-pass comment).
-cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR_BIN)
+cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR_BIN) $(SFX_BIN)
 	$(CDLINK) cdlink.txt $(TARGET)
-	rm -f $(OBJDIR)/platform/pcfx_mappack.o $(OBJDIR)/platform/wolf_video.o out.bin $(BIN)
+	rm -f $(OBJDIR)/platform/pcfx_mappack.o $(OBJDIR)/platform/wolf_video.o \
+	      $(OBJDIR)/platform/wolf_sound.o out.bin $(BIN)
 	$(MAKE) out.bin
 	$(CDLINK) cdlink.txt $(TARGET)
 	@echo "built $(TARGET).cue / $(TARGET).bin  (program $$(stat -c%s $(BIN)) bytes)"

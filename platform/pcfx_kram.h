@@ -67,12 +67,19 @@
 #define WV_SCREEN_HEIGHT (WV_VIEW_HEIGHT + WV_HUD_HEIGHT)  /* = 240, whole plane */
 
 /* ---- KRAM memory map -------------------------------------------------------
- * KING KRAM is 1 MB: two hardware pages of 0x40000 words (512 KB) each. This
- * port uses only page 0, for the triple-buffered framebuffer (no RAINBOW sky,
- * no ADPCM bank — this is a silent, KING-BG0-only port). The three 0x10000-word
- * (128 KB) affine buffers live at words 0, 0x10000 and 0x20000 (KFB_PAGE_WORDS
- * apart), 0x30000 words total, all within page 0's 0x40000-word span;
- * pcfx_fb_page_base(0..2). Page 1 is left unused/unrouted. */
+ * KING KRAM is 1 MB: two hardware pages of 0x40000 words (512 KB) each.
+ *
+ * Page 0 is the triple-buffered framebuffer: three 0x10000-word (128 KB) affine
+ * buffers at words 0, 0x10000 and 0x20000 (KFB_PAGE_WORDS apart), 0x30000 words
+ * total; pcfx_fb_page_base(0..2). Its tail from 3*KFB_PAGE_WORDS is the CD->RAM
+ * DMA bounce window (platform/pcfx_mappack.c).
+ *
+ * Page 1 is the resident asset page: the RAINBOW floor/ceiling stream from word
+ * 0 (platform/wolf_video.c), then the ADPCM sound bank from
+ * WOLF_SFX_KRAM_BASE_WORD (platform/wolf_sound.c). Both must stay below word
+ * 0x20000 — KING's KRAM auto-increment wraps within a 0x20000-word half — which
+ * wolf_sound.c asserts at compile time. Which consumer reads which page is the
+ * KING_PAGES_STEADY assignment in pcfx.h. */
 
 /* Number of gameplay framebuffers. Buffer 2 exists so the presenter can defer
  * the vsync page flip: frame N+1 renders into the third buffer while frame N

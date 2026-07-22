@@ -133,7 +133,8 @@ static inline void king_kram_write_addr(uint32_t word_addr)
 { king_kram_set_cursor(word_addr, 1); }
 
 /* KRAM write cursor with an explicit hardware page (bit 31). Page 0 holds the
- * triple-buffered framebuffer; page 1 is unused by this port (no RAINBOW/ADPCM). */
+ * triple-buffered framebuffer; page 1 holds the RAINBOW stream and the ADPCM
+ * sound bank (see the KRAM map in pcfx_kram.h). */
 static inline void king_kram_set_cursor_page(uint32_t word_addr, int inc, int page)
 {
     uint32_t v = (word_addr & KING_KRAM_ADDR_MASK)
@@ -173,6 +174,32 @@ static inline void king_reg16(uint16_t reg, uint16_t val)
 { king_out_idx(reg); __asm__ volatile ("out.h %0, 0x604[r0]" : : "r"(val)); }
 static inline void king_reg32(uint16_t reg, uint32_t val)
 { king_out_idx(reg); __asm__ volatile ("out.w %0, 0x604[r0]" : : "r"(val)); }
+
+/* ---- KRAM page assignment (KING register 0x0F) ----------------------------
+ * KRAM is two hardware pages of 0x40000 words; this register says, per KING
+ * consumer, which page it addresses. Page 0 holds the triple-buffered
+ * framebuffer (platform/pcfx_kram.h); page 1 holds the RAINBOW floor/ceiling
+ * stream and the ADPCM sound bank (platform/wolf_sound.c).
+ *
+ * Written as a raw 32-bit register store, NOT through libpcfx's
+ * king_set_kram_pages() wrapper: doom-pcfx established that the wrapper does
+ * not route RAINBOW to the right page on real hardware (see its
+ * i_system_pcfx.c). Kept here rather than in one .c file because two
+ * subsystems now share it -- video owns the steady state, and the sound bank
+ * loader has to flip the SCSI bit around its own CD->KRAM DMA. */
+#define KPS_SCSI1    0x0001u   /* SCSI/CD DMA destination page   */
+#define KPS_BG1      0x0010u   /* BG planes page                 */
+#define KPS_ADPCM1   0x0100u   /* ADPCM playback fetch page      */
+#define KPS_RAINBOW1 0x1000u   /* RAINBOW decoder source page    */
+
+/* The steady-state assignment this port runs in: framebuffer/BG and the SCSI
+ * DMA on page 0, RAINBOW and ADPCM on page 1. Anything that temporarily
+ * re-routes the SCSI engine (a CD->KRAM page 1 load) must restore exactly
+ * this, or the next mappack read would land in the sound bank. */
+#define KING_PAGES_STEADY (KPS_RAINBOW1 | KPS_ADPCM1)
+
+static inline void king_set_page_setting_raw(uint32_t ps)
+{ king_reg32(0x0Fu, ps); }
 
 /* Bulk helpers (cursor must already be set). */
 static inline void king_kram_stream(const uint16_t *src, int n)

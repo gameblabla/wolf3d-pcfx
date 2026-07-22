@@ -1,11 +1,10 @@
 /* wolf_video.c -- Wolf3D platform video/input backend for the NEC PC-FX.
  *
  * Adapted from doom-pcfx/platform/i_system_pcfx.c: same KING BG0 8bpp direct-
- * KRAM-write architecture and triple-buffer deferred presenter, but with the
- * RAINBOW/HuC6271 sky layer and all ADPCM/CD-DA sound code removed (this port
- * has no lower background layer to composite against KRAM's index-0 pixels,
- * and is silent for now -- audio is a separate task's responsibility, not
- * touched here).
+ * KRAM-write architecture and triple-buffer deferred presenter. doom's sky
+ * layer became a flat two-colour floor/ceiling here (the rainbow_* section
+ * below), and sound lives in its own file -- platform/wolf_sound.c owns the
+ * ADPCM voices; this file only owns the KRAM page assignment they share.
  *
  * Screen geometry: the KING BG0 plane is 256x240 (128 KRAM-word columns x 240
  * rows), and Wolf3D's view (WV_VIEW_HEIGHT=208) + VDC HUD strip
@@ -162,13 +161,11 @@ uint32_t pcfx_fb_display_base(void)
  * BG0/VDC's 0..255 palette) are rewritten when the level's ceiling color
  * changes -- see WV_RainbowSetCeiling(). */
 
-/* KRAM page-assignment bitmask, KING register 0x0F -- raw out.w, not the
- * king_set_kram_pages() wrapper (doom-pcfx found that wrapper doesn't route
- * RAINBOW to the right page on real hardware; see its i_system_pcfx.c). */
-#define KPS_SCSI1    0x0001u
-#define KPS_RAINBOW1 0x1000u
-
-/* RAINBOW's own VCE palette window: tetsu_set_rainbow_palette(n) points its
+/* The KRAM page-assignment bits (KPS_SCSI1 and friends, KING_PAGES_STEADY) and
+ * the raw register writer live in pcfx.h -- platform/wolf_sound.c needs them
+ * too, to flip the SCSI destination page around its own CD->KRAM bank load.
+ *
+ * RAINBOW's own VCE palette window: tetsu_set_rainbow_palette(n) points its
  * 128-entry (7-bit index) window at palette_table_cache[n*2 .. n*2+255]; the
  * rest of the game only ever programs entries 0..255 via tetsu_set_palette,
  * so offset 256 is a private range nothing else touches. */
@@ -233,21 +230,16 @@ static void rainbow_hw_setup(void)
         : : [z] "r" (zero), [c] "r" (control) : "r10", "memory");
 }
 
-static inline void king_set_page_setting_raw(uint32_t ps)
-{
-    king_reg32(0x0F, ps);
-}
-
 /* DMA the static floor/ceiling RLE stream from the CD into KRAM page 1, once
  * at boot -- mirrors doom-pcfx's rainbow_load_cd(). */
 static void rainbow_load_floor_cd(void)
 {
     unsigned bytes = (WOLF_RAINBOW_FLOOR_BYTES + 2047u) & ~2047u;  /* whole CD sectors */
-    king_set_page_setting_raw(KPS_SCSI1 | KPS_RAINBOW1);   /* SCSI DMA -> page 1 */
+    king_set_page_setting_raw(KING_PAGES_STEADY | KPS_SCSI1);  /* SCSI DMA -> page 1 */
     eris_cd_read_kram(BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN,
                        WOLF_RAINBOW_FLOOR_KRAM_WORD, bytes);
     eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine */
-    king_set_page_setting_raw(KPS_RAINBOW1);   /* framebuffer back to page 0, rainbow stays page 1 */
+    king_set_page_setting_raw(KING_PAGES_STEADY);   /* SCSI back to page 0 */
 }
 
 /* Arm the RAINBOW decode for one field (KING regs 0x40..0x44). Must be
@@ -346,7 +338,7 @@ void WV_SceneFrameTick(void)
 
 static void rainbow_init(void)
 {
-    king_set_page_setting_raw(KPS_RAINBOW1);   /* route RAINBOW to KRAM page 1 up front */
+    king_set_page_setting_raw(KING_PAGES_STEADY);   /* RAINBOW + ADPCM -> KRAM page 1 up front */
     rainbow_hw_setup();
     rainbow_load_floor_cd();
     tetsu_set_rainbow_palette((uint16_t)RB_PALETTE_OFFSET);
