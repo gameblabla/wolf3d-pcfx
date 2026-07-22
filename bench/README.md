@@ -1652,3 +1652,72 @@ post-packing) plus the {WallRefresh, ScalePost, Hit*Wall} icache-cluster
 footprint (846/1024 sets, no room to relocate anything, confirmed dead end)
 are the two structural costs left that no amount of per-branch polish
 touches.
+
+## 2026-07-22 pass: auditing game-logic code outside the renderer (measured, no target found)
+
+Per the project owner's explicit direction after the plateau documented
+above (renderer-internals cost centers exhausted across 3 consecutive
+passes): pivot away from the renderer cluster and audit whether game-logic
+C code -- actor AI/state (src/wl_act1.c, wl_act2.c, wl_state.c), the main
+per-frame loop and actor dispatch (src/wl_play.c), player movement/collision
+(src/wl_agent.c), sound mixing (platform/wolf_sound.c), and page-manager
+asset paging (src/id_pm.c) -- holds any meaningfully-sized, un-investigated
+target this session's 9 prior passes never looked at.
+
+Fresh HEAD reconfirm (`8eff3ea`, before touching anything): static(3000)=508,
+movement=1050/3050 fields = **20.64 fps**, matching the number carried since
+the WOLF_COLHOT pass.
+
+A fresh movement-run profile (`bench/prof_symbols.py`, top 40 by cycles) was
+checked end to end. **Verdict: game-logic code is not a meaningfully-sized
+target.** The actor/movement/AI functions that DO appear are all far down
+the list and collectively tiny:
+
+    _DoActor       0.27%   (862251 count, 3517644 cycles)
+    _TryMove       0.14%   (509291 count, 1782382 cycles)
+    _PM_GetPage    0.13%   (339409 count, 1699600 cycles)
+    _MoveObj       0.12%   (331196 count, 1563901 cycles)
+    -- sum: 0.66% of total RAM-code cycles
+
+Sound-related functions (checked separately, filtered from the full
+symbol table by name) are even smaller:
+
+    _UpdateSoundLoc   0.07%   _SD_ReapVoices   0.06%   _SD_PlaySound   0.02%
+    _SD_SoundPlaying  0.01%   _SD_MusicPlaying 0.01%   (+ 3 more <0.005% each)
+    -- sum: ~0.16% of total RAM-code cycles
+
+This is expected once traced to WHY: ADPCM decode and CD-DA playback both
+run on KING hardware, not the V810 CPU (see the "3DO sound effects and CD-DA
+soundtrack" work earlier in this project's history) -- the CPU-side sound
+code checked here is just voice-slot bookkeeping and playback-trigger calls,
+not actual mixing. And per-frame game logic in a Wolf3D-derived engine is
+inherently cheap relative to a raycast renderer redrawing the full view
+every frame with no dirty-rect tracking (already this file's oldest,
+still-standing conclusion): there's no O(N^2) actor sweep or unhandled libc
+call anywhere near the top of the profile to find -- `DoActor` already only
+walks the live/active object list (not a fixed-size table scan), and no
+memcpy/memset/division shows up attributed to any game-logic symbol in the
+top 200 entries.
+
+**Nothing implemented, no fps change, no code touched.** This is a genuine
+negative result, not a missed opportunity: even fully eliminating 100% of
+every game-logic and sound function's cost (which is not realistic; some of
+this is inherent bookkeeping) would move total cycles by under 1%, well
+below what any of this session's real wins have measured (0.5-1.5% each) and
+likely unmeasurable at `g_bench_present_count`'s discrete-frame granularity.
+
+**Where this leaves the 30 fps goal.** With this pass, the un-investigated
+territory outside the renderer cluster is now also ruled out. Every
+cost-share bucket in the profile above ~1% has been examined at least once
+this session: OUT_H (floored, hardware), the WallRefresh/ScalePost/Hit*Wall
+icache cluster (footprint-bound, no relocation room), the DRAM data-page
+penalty around ScalePost_Build (three approaches tried, all failed/reverted
+or found no cheaper alternative), flag-stalls and branch-cycles (diffuse,
+no per-branch frequency data to target with), SCSI/CD boot-load cost
+(one-time, not per-frame, already excluded from every present-count
+measurement in this file), and now game-logic/sound (collectively under 1%,
+confirmed here). **The renderer-internals micro-optimization category this
+whole session has drawn from looks exhausted with current tooling.** The
+two directions flagged in the section immediately above this one (per-branch
+profiler instrumentation, or a larger-scope structural idea) remain the
+live options for whoever continues this effort.
