@@ -136,6 +136,18 @@ _ScalePost_Build:
 .Lfill_bulk:
 	cmp	8, r17
 	blt	.Lfill_tailcheck
+	/* NOTE (measured 2026-07-23): do NOT convert these to the 0xBC000000
+	 * direct-write window the way ScalePost_Blast does. Pairing them into
+	 * ST.W/OUT.W halves the write count but makes the buffer store and the
+	 * KRAM write land in the SAME op class back-to-back, and the V810
+	 * charges +1 when a store immediately follows a store (and +1/+3 for
+	 * back-to-back OUT.H/OUT.W). Only an IMMEDIATELY preceding op of the
+	 * same class counts -- any ordinary ALU op in between resets the
+	 * interlock -- so the st.h/out.h alternation below pays nothing, while
+	 * a buffer-store + window-store pair pays on every word. Measured:
+	 * st.h-to-window static 546->530 / 21.42->20.85 fps; out.w-paired
+	 * fill a wash (21.40). Blast wins from the window only because its
+	 * ld.w/st.w alternation likewise never puts two stores adjacent. */
 	st.h	r0, 0[r16]
 	out.h	r0, 0x604[r0]
 	st.h	r0, 2[r16]
@@ -302,24 +314,38 @@ _ScalePost_Build:
 				 * ScalePost_Build's last profile bucket, so the
 				 * two are attributed separately */
 _ScalePost_Blast:
-	/* r6 = src, r7 = nwords (nonzero multiple of 8) */
+	/* r6 = src, r7 = nwords (nonzero multiple of 8)
+	 *
+	 * KRAM writes go through the 0xBC000000 DIRECT-WRITE WINDOW, not
+	 * `out.h ..., 0x604[r0]`. The PC-FX maps four write-only burst
+	 * windows into the upper memory space -- 0xB0=VCE data, 0xB4=VDC-A
+	 * data, 0xB8=VDC-B data, 0xBC=KING KRAM_DATA (reg 0x0e) -- so an
+	 * ordinary store to any address in 0xBC000000-0xBFFFFFFF pushes one
+	 * halfword through the same auto-incrementing KRAM write cursor the
+	 * port write uses. The address bits are ignored: it is a mirror of
+	 * the data port, not address-mapped KRAM, so the caller still seeks
+	 * with FB_at() exactly as before and the KRAM mapping is unchanged.
+	 *
+	 * Two wins over out.h, both per word:
+	 *  - the window sits on the 16-bit bus, so a 32-bit ST.W is split by
+	 *    the bus into two halfword writes -- ONE instruction pushes TWO
+	 *    KRAM words, and the low half goes first (same order the old
+	 *    `out.h` / `shr 16` / `out.h` pair produced).
+	 *  - a store does not pay OUT's fixed issue cost, and back-to-back
+	 *    stores do not pay the back-to-back-OUT penalty.
+	 * Net: 11 instructions per 8 words instead of 19, and the loop drops
+	 * from 8 port transactions to 4 stores.
+	 */
+	movhi	0xBC00, r0, r10		/* r10 = KRAM direct-write window       */
 .Lblast:
 	ld.w	0[r6], r8
-	out.h	r8, 0x604[r0]
-	shr	16, r8
-	out.h	r8, 0x604[r0]
+	st.w	r8, 0[r10]
 	ld.w	4[r6], r9
-	out.h	r9, 0x604[r0]
-	shr	16, r9
-	out.h	r9, 0x604[r0]
+	st.w	r9, 0[r10]
 	ld.w	8[r6], r8
-	out.h	r8, 0x604[r0]
-	shr	16, r8
-	out.h	r8, 0x604[r0]
+	st.w	r8, 0[r10]
 	ld.w	12[r6], r9
-	out.h	r9, 0x604[r0]
-	shr	16, r9
-	out.h	r9, 0x604[r0]
+	st.w	r9, 0[r10]
 	addi	16, r6, r6		/* NOT `add 16,r6` -- 5-bit signed imm,
 					 * see the fill loop's note above       */
 	add	-8, r7
