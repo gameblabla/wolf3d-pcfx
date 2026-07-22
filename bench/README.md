@@ -978,6 +978,131 @@ build with a scripted E1M1 harness.
 
 ## 2026-07-22 pass: HitHorizDoor/HitVertDoor consolidation (measured, NOT adopted)
 
+Following the 20 fps pass above (HEAD `7a49766`, static(3000)=503, movement
+1032/3050 fields = **20.28 fps**, reconfirmed fresh at session start), the
+next profile (movement run, `bench/prof_symbols.py`) put `WallRefresh` far
+ahead of every other symbol on icache misses alone: 16,412,566 misses over
+the run (~40% of ALL RAM-code icache misses system-wide), despite being only
+12.67% of RAM-code cycles -- consistent with the per-column hot cluster
+{WallRefresh, ScalePost, Hit*Wall, Hit*Door, StartVertPost, StartHorizPost,
+CalcHeight} spanning most of the 1 KB direct-mapped icache (already
+documented in the "ScalePost_Column icache placement" investigation above).
+
+`HitHorizDoor`/`HitVertDoor` (src/wl_draw.c) are near-identical 454-byte
+duplicates differing only in which axis they step. Consolidating them into a
+shared `StartDoorPost()` helper cut 238 bytes (908 -> 670) of duplication out
+of the hot cluster, confirmed via `v810-nm` size diff.
+
+**Result: reproducible regression, not adopted.** Measured twice (the
+emulator is deterministic, so a repeat run reproduces exactly): movement
+1032 -> 977 presents = **19.20 fps (-5.3%)**. Reverted (`git stash drop` after
+confirming a clean rebuild reproduces 20.28 fps exactly). Likely cause: the
+new call site adds a guaranteed icache miss on entry, and shrinking + relinking
+shifts every subsequent function's link address, which can move something
+into a worse alias collision on this direct-mapped cache -- the same failure
+mode the "ScalePost_Column icache placement" investigation already
+documented for a different function set. **This reconfirms that standing
+conclusion: on this 1 KB direct-mapped icache, code-size reduction alone
+(without controlling the resulting link addresses) is not safely assumed to
+be a win** -- a second, independent data point for it, not a coincidence.
+
+No code changes landed. This entry documents the negative result per this
+file's convention.
+
+## 2026-07-22 pass: WallRefresh binary-search quadrant dispatch (landed, small real win)
+
+Follow-up to the entry above, investigating the same WallRefresh icache-miss
+concentration from a different angle -- literally: WallRefresh's per-column
+angle-quadrant setup (deciding `xtilestep`/`ytilestep`/`xstep`/`ystep`/
+`xpartial`/`ypartial` from which 90-degree arc `angle` falls in) was
+originally a 4-way `if/else if` chain tested in fixed order (0-89, then
+90-179, then 180-269, then 270-359), so a column whose angle lands in the
+last arc pays 3 sequential failed compares before reaching it, every single
+column (up to 256/frame).
+
+**Monotonicity check (done before writing any code, per this pass's own
+directive not to take it on faith).** `pixelangle[]` is built once in
+`BuildTables()` (src/wl_main.c:799-812): for `i` in `[0,halfview)`,
+`pixelangle[halfview-1-i] = intang` and `pixelangle[halfview+i] = -intang`,
+where `intang` is monotonically increasing in `i` (it's an atan-derived
+degree measure of a monotonically increasing tangent argument). Walking
+array index low-to-high is therefore walking `i` high-to-low on the first
+half (intang decreasing) then `i` low-to-high on the second half with a sign
+flip (also decreasing) -- `pixelangle[]` is provably monotonically
+non-increasing across its whole domain, positive-max at index 0 down to
+~0 at the center down to its negative minimum at the last index. Since
+`angle = midangle + pixelangle[pixx]`, the raw (pre-wrap) angle is therefore
+also monotonically decreasing as `pixx` sweeps a whole frame's columns. The
+`angle<0`/`angle>=ANG360` wrap correction can each only fire once per sweep
+(the Wolf3D FOV span is far under 360 degrees), so the wrapped angle forms at
+most 2 monotonically-decreasing runs per frame (one before, one after a
+single +ANG360 wrap jump), each spanning well under 90 degrees -- so each run
+crosses at most 1 of the 3 internal quadrant boundaries, at most 2 crossings
+total per frame. Confirmed directly against the code, not assumed.
+
+**Design choice: binary search, not cross-column quadrant caching.** The
+obvious next step per the monotonicity result would be a state machine
+caching the current quadrant across columns (at most ~2 recomputes/frame
+instead of up to 256). Not attempted: it needs new persistent state, careful
+handling of the wrap-jump discontinuity (the one place a monotonic assumption
+briefly breaks), and -- per the entry immediately above -- ANY code-size or
+control-flow change in this exact cluster has now twice shown it can regress
+fps via icache-alias shift, so a bigger, riskier rewrite for a saving that's
+inherently capped low (this chain was already only 1-3 sequential compares,
+not a full recompute -- the 2 `FixedMul` calls that follow run unconditionally
+every column regardless of quadrant, contrary to this investigation's
+starting hypothesis) wasn't a good risk/reward trade. Instead: reorder the
+same 4 branches as a binary search (`angle<ANG180` first, then `angle<ANG90`
+or `angle<ANG270`), which bounds every arc to at most 2 compares instead of
+up to 3, carries no cross-column state (so no wrap-edge risk), and is checked
+directly against the measured-fragile pattern by just building and measuring
+rather than assuming safety.
+
+**Measured** (fresh baseline reconfirmed same as the entry above: static=503,
+movement=1032/3050=20.28 fps):
+
+| metric | before | after |
+|---|---|---|
+| `g_bench_present_count`, static 0-3000 | 503 | 507 |
+| movement run 1300-4350 (3050 fields) | 1032 = 20.28 fps | **1045 = 20.54 fps (+1.3%)** |
+| instructions/field (movement profile) | 127409 | 128164 |
+| icache miss-rate (movement profile) | 6.714% | 6.531% |
+| WallRefresh cycles (movement profile) | 166,153,870 | 158,335,753 (-4.7%) |
+| WallRefresh icache misses (movement profile) | 16,412,566 | 15,584,424 |
+
+Both the static and movement present-count signals moved the same direction
+(unlike the door-consolidation entry above, where both dropped together) --
+a real, reproducible, same-direction win, not noise. Instructions/field went
+up slightly (more branch-chain instructions emitted for the nested form) but
+icache miss-rate improved anyway, and WallRefresh's own attributed cost
+dropped -- consistent with fewer total taken/not-taken branches executed
+across the column sweep outweighing the small code-size cost.
+
+**Verification.** `--screenshot` byte-compare at fields 1400/2000/3000/3500
+(movement run) against a freshly rebuilt pre-change baseline: **0 diff
+pixels at all four fields, including the HUD strip** (not even the usual
+benign blink-cycle artifact -- this change touches no rendering-visible state
+differently at all, only branch order). Normal (non-BENCH) build verified via
+matched git worktrees (`WL6_DIR`/`LIBPCFX` absolute paths, `CDDA_DIR` pointed
+at a symlinked `../Music`, see the bench-methodology memory) at title-screen
+fields 1100/1400/2300: **0 diff pixels**, confirming no behavior change
+outside WallRefresh's own call path.
+
+**Where this leaves the WallRefresh icache-miss lever:** the safe, low-risk
+half of it (branch-count reduction with zero new state) is landed. The
+bigger remaining piece -- cross-column quadrant caching, or shrinking the
+{WallRefresh, ScalePost, Hit*Wall, Hit*Door, StartVertPost, StartHorizPost,
+CalcHeight} cluster's total footprint below the 1 KB icache the way the dead
+`.pcfx_hot` placement attempt tried and failed to do (see the icache-placement
+investigation above: the cluster spans 846 of 1024 sets, leaving no room to
+relocate anything out of it) -- both remain open, both need either real
+address control (not yet available with this toolchain/linker setup) or a
+larger, carefully-staged rewrite to attempt safely. Movement fps: 20.28 ->
+**20.54** this pass (+1.3%), continuing the incremental climb toward the
+30 fps target from this session's directive.
+
+## 2026-07-22 pass: HitHorizDoor/HitVertDoor consolidation (measured, NOT adopted)
+
 Fresh baseline at HEAD `274d5c1` (re-measured, matches the last table entry's
 20.36 fps within noise): static(3000)=503, movement(1300-4350)=1032/3050
 fields = **20.28 fps**. A movement-run symbol profile (`bench/prof_symbols.py`)

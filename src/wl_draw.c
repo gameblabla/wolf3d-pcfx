@@ -1741,41 +1741,55 @@ void WallRefresh (void)
         //
         // setup xstep/ystep based on angle
         //
-        if (angle < ANG90)                                  // 0-89 degree arc
+        /* PC-FX: binary-search quadrant dispatch (was a 4-way if/elseif
+         * chain). angle's own two wrap corrections above already cost one
+         * comparison each; the original chain then paid up to 3 MORE
+         * sequential compares to reach the 270-359 arc. Splitting on ANG180
+         * first bounds every arc to at most 2 compares instead of up to 3 --
+         * see bench/README.md's dated entry for this change for the
+         * measured effect (this is a pure branch-count change, same
+         * fill-in values per arc, no new state carried across columns). */
+        if (angle < ANG180)
         {
-            xtilestep = 1;
-            ytilestep = -1;
-            xstep = finetangent[ANG90 - 1 - angle];
-            ystep = -finetangent[angle];
-            xpartial = xpartialup;
-            ypartial = ypartialdown;
+            if (angle < ANG90)                              // 0-89 degree arc
+            {
+                xtilestep = 1;
+                ytilestep = -1;
+                xstep = finetangent[ANG90 - 1 - angle];
+                ystep = -finetangent[angle];
+                xpartial = xpartialup;
+                ypartial = ypartialdown;
+            }
+            else                                             // 90-179 degree arc
+            {
+                xtilestep = -1;
+                ytilestep = -1;
+                xstep = -finetangent[angle - ANG90];
+                ystep = -finetangent[ANG180 - 1 - angle];
+                xpartial = xpartialdown;
+                ypartial = ypartialdown;
+            }
         }
-        else if (angle < ANG180)                            // 90-179 degree arc
+        else
         {
-            xtilestep = -1;
-            ytilestep = -1;
-            xstep = -finetangent[angle - ANG90];
-            ystep = -finetangent[ANG180 - 1 - angle];
-            xpartial = xpartialdown;
-            ypartial = ypartialdown;
-        }
-        else if (angle < ANG270)                            // 180-269 degree arc
-        {
-            xtilestep = -1;
-            ytilestep = 1;
-            xstep = -finetangent[ANG270 - 1 - angle];
-            ystep = finetangent[angle - ANG180];
-            xpartial = xpartialdown;
-            ypartial = ypartialup;
-        }
-        else if (angle < ANG360)                            // 270-359 degree arc
-        {
-            xtilestep = 1;
-            ytilestep = 1;
-            xstep = finetangent[angle - ANG270];
-            ystep = finetangent[ANG360 - 1 - angle];
-            xpartial = xpartialup;
-            ypartial = ypartialup;
+            if (angle < ANG270)                             // 180-269 degree arc
+            {
+                xtilestep = -1;
+                ytilestep = 1;
+                xstep = -finetangent[ANG270 - 1 - angle];
+                ystep = finetangent[angle - ANG180];
+                xpartial = xpartialdown;
+                ypartial = ypartialup;
+            }
+            else                                             // 270-359 degree arc
+            {
+                xtilestep = 1;
+                ytilestep = 1;
+                xstep = finetangent[angle - ANG270];
+                ystep = finetangent[ANG360 - 1 - angle];
+                xpartial = xpartialup;
+                ypartial = ypartialup;
+            }
         }
 
         //
