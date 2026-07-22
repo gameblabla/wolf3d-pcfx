@@ -1721,3 +1721,142 @@ whole session has drawn from looks exhausted with current tooling.** The
 two directions flagged in the section immediately above this one (per-branch
 profiler instrumentation, or a larger-scope structural idea) remain the
 live options for whoever continues this effort.
+
+## 2026-07-22 pass: per-branch taken/not-taken profiler tooling, and one data-backed polarity fix (measured, NOT adopted)
+
+Per the project owner's explicit direction after the plateau documented
+above: invest in real per-branch execution-frequency profiling, since two
+prior passes both concluded the diffuse flag-stall/branch-cycle remainder
+couldn't be safely targeted without it (only aggregate BE/Bcc totals existed,
+not per-site taken/not-taken counts). HEAD was `64008a7`, 20.64 fps
+(movement 1050/3050 fields, static(3000)=508) throughout this pass.
+
+**Tooling (pcfxemu/, untracked in this git repo -- local-only, not
+committed here, exactly like the prior DRAM-penalty-histogram tooling pass;
+re-apply on any fresh `pcfxemu/` checkout).** Added per-EXACT-PC (not
+32-byte-bucket) taken/not-taken counters:
+
+- `v810p_pc_br_taken[]` / `v810p_pc_br_nottaken[]` (`mednafen/hw_cpu/v810/
+  v810_profile.h`/`.c`), indexed by `pc>>1` (V810 instructions are 2-byte
+  aligned) across the whole 2 MB RAM window -- 8 MB of storage, fine for a
+  debug-only build. A 32-byte PC bucket (the existing icache-miss/DRAM-
+  penalty histograms' granularity) can hold several distinct branches with
+  very different real-world polarity, which those existing histograms can't
+  tell apart; this is finer-grained specifically to fix that.
+- `v810_prof_branch_at(pc, taken)`, a new inline hook parallel to the
+  existing `v810_prof_branch(taken)` (kept, now unused). Wired into
+  `mednafen/hw_cpu/v810/v810_oploop.inc`'s `V810_PROF_BRANCH(t)` macro as
+  `v810_prof_branch_at(RB_GETPC(), t)` -- `RB_GETPC()` at each of the three
+  call sites (`COND_BRANCH`'s taken/not-taken arms, and the unconditional
+  `BR` opcode) still returns the branch instruction's OWN address at that
+  point in the op handler, since none of the PC-advancing macros
+  (`RB_PCRELCHANGE`/`RB_INCPCBY2`) have run yet -- confirmed by reading the
+  fetch/dispatch loop above `COND_BRANCH`'s definition, not assumed. (The
+  file's other candidate, `old_PC`, turned out to be dead code -- gated by
+  an always-undefined `RB_DEBUGMODE` -- so it wasn't usable without adding a
+  new variable; `RB_GETPC()` needed no such addition.)
+- New env var `V810_PROF_BRANCH_OUT` dumps a CSV (`addr,taken,nottaken`) at
+  report time, mirroring the existing `V810_PROF_OUT`/`V810_PROF_DRAM_OUT`
+  pattern exactly.
+- `bench/branch_polarity.py` (new, committed to this repo -- pure analysis,
+  no emulator dependency beyond `v810-nm`): maps each address to its symbol,
+  computes `savings = 2*(taken-nottaken)` cycles over the whole run (V810
+  Bcc: 3 cyc taken, 1 cyc not-taken -- inverting a branch's condition swaps
+  which count pays which cost, so a branch taken MORE often than not is
+  currently paying the expensive path on its own common case), and ranks by
+  `|savings|` above a minimum execution-count floor to filter out cold
+  branches.
+
+Rebuild: `cd pcfxemu && make -f Makefile.headless PROFILE=1
+PRGNAME=pcfx-headless-prof`. Run: `V810_PROF_BRANCH_OUT=/tmp/branch.csv
+./pcfx-headless-prof --bios-dir ~/.pcfxemu --auto-run --frames 4350
+--commands ../bench/movement.cmds ../wolf_pcfx.cue`. Analyze:
+`python3 bench/branch_polarity.py /tmp/branch.csv build/wolf_pcfx.elf 30
+1000` (last arg = minimum total taken+nottaken to be listed).
+
+**What the data showed.** 1167 distinct branch sites were exercised over
+the movement run. Sorted by `|savings|`, the top of the list is dominated by
+three categories that are NOT real optimization targets: (1) unconditional
+jumps (`BR`, or `Bcc`s that are provably always-one-way, e.g. loop-entry
+guards) showing 100/0 or 0/100 splits -- there is no "other side" to swap
+to; (2) `ScalePost_Build`/`ScalePost_Blast`'s own unrolled-loop trip-count
+tests -- already investigated exhaustively across 3 prior passes (this pass
+did not re-touch that file, per this session's established rule); (3)
+one-time boot/CD-load cost (`eris_scsi_*`, `eris_cd_read_dma`,
+`lz4_depack`, `king_init`) -- not per-frame, excluded from every fps
+measurement in this file already.
+
+Filtering those out, the largest remaining candidates (all genuinely
+per-frame, non-renderer-asm C code) topped out small: `_pcfx_weapon_present`
+family (~127 cyc/field across 3 sites), `_HitVertWall` (~87 cyc/field, one
+site), `wait_for_input_ready` (~84 cyc/field, likely still boot/CD-adjacent),
+`_memset` (~68 cyc/field, one remaining unreplaced call site), `_hud_strip_
+blit` (~49 cyc/field). Cross-checking `_WallRefresh`'s own two candidate
+sites against the disassembly confirmed the FIRST pass's finding (the "next
+zero-marginal-cost win" section above) was correct: those are the outer
+`pixx<viewwidth` loop trip-count check and a pushwall bit-test, both already
+polarized correctly -- not new information, just independent reconfirmation
+via real data instead of by-inspection reasoning this time.
+
+**One candidate implemented and measured: HitVertWall's merge-check
+polarity.** `HitVertWall`'s and `HitHorizWall`'s merge conditions (src/
+wl_draw.c, `if (lastside==1 && ...)` / `if (lastside==0 && ...)`) are
+structurally identical, and the post-coalescing histogram (see the
+DOS-post-coalescing section above) establishes the merge case is the common
+one (~99% by this pass's own per-branch data). Disassembly showed v810-gcc
+4.9.4 compiled these TWO STRUCTURALLY IDENTICAL checks with OPPOSITE
+layouts: `HitHorizWall`'s already falls through on the common case (1 cyc);
+`HitVertWall`'s branches (3 cyc) on the common case -- a real, mechanically
+confirmed asymmetry, not a guess. Added `__builtin_expect(cond, 1)` around
+`HitVertWall`'s condition only. Confirmed via `v810-objdump` that the hint
+worked exactly as intended: the compiled branch polarity flipped to match
+`HitHorizWall`'s pattern (`bne` on the now-rare `lastside!=1` case, common
+case falls through).
+
+**Result: measured, real regression -- reverted.** `bash bench/measure.sh`:
+movement 1050->1041 presents/3050 fields, **20.64 -> 20.46 fps (-0.9%)**;
+static 508->507. Reproduced identically on a second measurement before
+reverting (deterministic emulator, ruling out run noise), and a clean
+revert re-measured at exactly 508/1050 (20.64 fps), matching every prior
+baseline in this file bit for bit.
+
+**This is the fourth change this session in this general category
+(placement/polarity, not added work) to regress despite locally sound
+reasoning backed by real profiler data** -- following the door
+consolidation, the WOLF_COLHOT extension, and now this. All four passed
+every check available before measurement (small/no code-size growth,
+confirmed-correct disassembly, real profiled justification) and still lost.
+The consistent, now four-times-repeated pattern strongly suggests the
+regression source each time is the same: any change to this hot cluster's
+code layout can shift which OTHER, unrelated hot address lands in a
+colliding icache set or DRAM page, and that knock-on effect is currently
+invisible to any tool this project has (including the new one built this
+pass) until measured after the fact. The branch-polarity tool did exactly
+what it was built to do -- replaced a guess with real data -- and the
+prediction it enabled was still wrong on real hardware-model measurement.
+
+**No milestone folder created** (nothing shipped to wolf_pcfx; HEAD
+unchanged from `64008a7`). The tooling itself (bench/branch_polarity.py) IS
+committed, as real standalone value independent of this pass's specific
+fps result.
+
+**Honest updated assessment.** With this pass, per-branch instrumentation
+-- the one tooling gap the previous plateau's two live options named --
+has been built, used, and has now also hit the wall. Four consecutive
+categories of well-reasoned, data-backed micro-optimization (icache
+placement, DRAM data-layout, flag-stall/branch-cycle guessing, and now
+branch-cycle WITH real per-branch data) have each independently converged
+on the same result: **this specific instruction-level polish category
+looks exhausted, not under-tooled.** 20.28 -> 20.64 fps (+1.8%) is what 4
+real wins out of 11 attempts this session produced; every further attempt
+in the same style has cost effort without payoff. The two structural costs
+already named in this file (`OUT_H`'s hardware floor, still ~12-20% of a
+field depending on measurement; and the {WallRefresh, ScalePost, Hit*Wall}
+icache-cluster's 846/1024-set footprint, confirmed with no room to
+relocate anything) remain the only known levers with real headroom, and
+neither is reachable without a larger-scope change than this session's
+style of pass -- reducing resolution/overdraw (explicitly out of scope per
+the project directive) or a genuine restructuring of the hot cluster's
+code organization (not just its address, its actual size/shape), which
+would need to be planned and verified as its own dedicated effort, not
+another quick pass drawing from the current profile.
