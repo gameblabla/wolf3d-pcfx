@@ -975,3 +975,74 @@ r20 fix (which changes nothing in that scene, since the corrupted register held
 nothing live there). Normal (non-BENCH) build verified booting to title and
 START-menu. Sliding pushwalls re-verified rendering correctly on the final
 build with a scripted E1M1 harness.
+
+## 2026-07-22 pass: HitHorizDoor/HitVertDoor consolidation (measured, NOT adopted)
+
+Fresh baseline at HEAD `274d5c1` (re-measured, matches the last table entry's
+20.36 fps within noise): static(3000)=503, movement(1300-4350)=1032/3050
+fields = **20.28 fps**. A movement-run symbol profile (`bench/prof_symbols.py`)
+showed WallRefresh has by far the largest icache-miss count of any single
+symbol (16.4M over the run, ~40% of all RAM-code icache misses), consistent
+with the per-column hot cluster {WallRefresh, ScalePost, Hit*Wall, Hit*Door,
+Start*Post, CalcHeight} spanning far more than the 1 KB direct-mapped icache
+(WallRefresh alone is 1500 bytes). The "ScalePost_Column icache placement"
+investigation above already ruled out fixing this by *rearranging* the
+cluster; this pass asked whether *shrinking* it (the precondition that
+investigation's own writeup names) helps.
+
+`HitHorizDoor`/`HitVertDoor` (src/wl_draw.c) were near-byte-identical
+duplicates (454 bytes each): same `lastside==2` merge check shape, same
+`lastside=2`/`lasttilehit`/`lasttexture` assignment, same `CalcHeight()` call,
+same `postx`/`postwidth` setup, same three-way lock-state switch -- differing
+only in which intercept feeds `texture` (caller-side, unavoidable) and a
+compile-time-constant page-offset base (0 vs 1, 6 vs 7, 4 vs 5). Extracted the
+common tail into a shared `static __attribute__((noinline)) StartDoorPost(int
+texture, int doorpage_base)`, parameterized on the page-offset base (the lock
+switch's other two arms become `doorpage_base+6`/`doorpage_base+4`, verified
+by hand against both original tables). `v810-nm` confirmed the size win:
+454+454 -> 206+206+258(shared) = 908 -> 670 bytes, -238 bytes (-26%) of this
+duplication removed from the cluster.
+
+**Result: reproducible regression, not a wash.** `bash bench/measure.sh` (run
+twice, identical both times -- the headless emulator is deterministic given
+the same inputs, so this isn't measurement noise): static(3000) 503 -> 501,
+movement 1032 -> 977/3050 fields = **19.20 fps** (-5.3% vs. the 20.28 fps
+baseline). Reverted (`git stash drop` after confirming a clean re-checkout
+reproduces 20.28 fps exactly) rather than committed.
+
+**Why a smaller cluster made things worse, not better, on THIS direct-mapped
+icache:** two plausible costs, neither measured in isolation this pass (not
+worth the extra probe complexity once the raw number was already a clear
+regression), both consistent with the "ScalePost_Column icache placement"
+entry's own conclusion that rearrangement/consolidation on this 1 KB
+direct-mapped cache is unpredictable without controlling the *exact*
+resulting addresses: (1) `StartDoorPost` is a new call target neither
+`HitHorizDoor` nor `HitVertDoor` previously needed -- every door hit that
+isn't a same-post merge now pays one extra `jal`/`jmp[lp]` pair plus a
+guaranteed first-fetch icache miss on a *third* function instead of the
+work being straight-line inside the two-instruction-cheaper originals; (2)
+shrinking+relinking shifts the address of every function after it in the
+link order, which can move an unrelated hot function into a WORSE alias
+collision than before, exactly the "attempt 4... a new maximal-miss bucket"
+failure mode the placement investigation above already hit. Net: this
+project's icache is sensitive enough to exact layout that even a
+*strictly smaller, strictly less duplicated* cluster is not safe to assume
+is a win -- it has to be measured, and here it wasn't one.
+
+**Not a good next lever without a way to pin addresses.** Confirms (rather
+than contradicts) the placement investigation's standing conclusion: the
+combination of code-size reduction AND full address control (not just one)
+is what would be needed to make cluster-shrinking pay off, and this repo
+doesn't have a working recipe for the latter yet (the `--gc-sections`
+filler-discard trap from that investigation is still the closest lead).
+Baseline is unchanged from this pass's start: 20.28 fps movement, 503 static.
+The next candidate worth trying is WallRefresh's own per-column angle-quadrant
+setup (4-way if/else + 2 FixedMul calls) -- pixelangle[] is provably
+monotonic (src/wl_main.c's BuildTables, `pixelangle[halfview-1-i]=intang`
+/ `pixelangle[halfview+i]=-intang`), so the wrapped `angle` the loop computes
+crosses at most 2 of the 4 quadrant boundaries in a whole frame's column
+sweep -- tracking quadrant state across columns instead of recomputing which
+one it's in (already flagged as a lead in the "What the profile looks like
+now" section above) would cut *executed* branches without touching any
+function's size or address, sidestepping this pass's whole failure mode. Not
+attempted this pass (ran out of budget after the negative result above).
