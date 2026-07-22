@@ -50,19 +50,44 @@ void WSND_SetVolume(int voice, int lvol, int rvol);
 void WSND_Stop(int voice);
 void WSND_StopAll(void);
 
-/* Set the CD-DA output level from `volume` out of `scale`.
- *
- * This port has no music yet -- Wolf3D's score is AdLib IMF, which wants a synth
- * this machine has no hardware for -- so today this attenuates silence. It is
- * wired anyway because the register is real and shared: KING's CD-DA level is
- * the same one a Red Book soundtrack would play through (that is how doom-pcfx
- * does its music), so the menu's music slider drives the actual hardware
- * control rather than a variable that would have to be re-plumbed later. */
+/* Set the CD-DA output level from `volume` out of `scale`. KING's CD-DA level
+ * is the same register a Red Book soundtrack plays through (doom-pcfx uses
+ * this exact register for its music), so the menu's music slider drives the
+ * real hardware control. */
 void WSND_SetMusicVolume(int volume, int scale);
 
 /* Is `voice` still decoding? Modelled off the tic clock rather than read back
  * from the hardware -- see the comment on wsnd_busy() in wolf_sound.c for why
  * the status register is the wrong source here. Errs towards "free". */
 int  WSND_Busy(int voice);
+
+/* ------------------------------------------------------------------ Music */
+/* Red Book CD-DA, played through libpcfx's CD-DA music manager
+ * (eris/cdda.h). Wolf3D's score is AdLib IMF, which wants a synth this
+ * machine has no hardware for; the soundtrack is the 3DO release's CD-DA
+ * instead, baked onto this disc from ../Music/Song*.wav by cdlink's
+ * `cddadir`/`cddaheader` (see src/generated/cdda_tracks.h, and
+ * src/id_sd.c for the track a given level/menu screen resolves to).
+ *
+ * Track numbers throughout are CD-DA track numbers, i.e. CDDA_TRACK_SONGnn
+ * from cdda_tracks.h, or 0 (CDDA_TRACK_NONE) for silence. */
+
+/* Start (or restart, from the top) track `track` looping if `loop` is set.
+ * A track of 0 stops playback. Cheap to call every frame with the same
+ * track -- the manager treats that as a no-op. */
+void WSND_MusicPlay(int track, int loop);
+
+/* Stop music outright (drive returns to idle, no resume point kept). */
+void WSND_MusicStop(void);
+
+/* Pause/resume the current track without losing its physical CD position --
+ * unlike WSND_MusicStop, WSND_MusicResume picks back up where it left off. */
+void WSND_MusicPause(void);
+void WSND_MusicResume(void);
+
+/* Service the CD-DA music manager. Call once per presented frame (see
+ * VH_UpdateScreen in src/id_vh.c) -- this is what re-issues playback after a
+ * CD data read (map/asset load) has stopped the drive's audio engine. */
+void WSND_MusicPump(void);
 
 #endif /* WOLF_SOUND_H */

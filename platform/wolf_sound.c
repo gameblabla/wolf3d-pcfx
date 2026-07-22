@@ -151,6 +151,7 @@ int WSND_Init(void)
     king_set_page_setting_raw(KING_PAGES_STEADY);
 
     eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine */
+    eris_cdda_music_init();       /* bring up the music manager once the CD is known-idle */
 
     /* A failed read is not fatal: every entry point below no-ops when
      * !s_ready, so the game boots and plays silently rather than refusing to
@@ -251,4 +252,34 @@ int WSND_Busy(int voice)
     if (!s_ready || (unsigned)voice >= WSND_VOICES)
         return 0;
     return wsnd_busy(voice);
+}
+
+/* ------------------------------------------------------------------ Music */
+/* Thin wrappers over libpcfx's CD-DA music manager (eris/cdda.h). Unlike the
+ * ADPCM voices above these do not depend on s_ready: the SFX bank failing to
+ * load off the CD says nothing about whether CD-DA playback works. */
+
+void WSND_MusicPlay(int track, int loop)
+{
+    eris_cdda_music_play((uint8_t)track, loop);
+}
+
+void WSND_MusicStop(void)
+{
+    eris_cdda_music_stop();
+}
+
+void WSND_MusicPause(void)
+{
+    eris_cdda_music_pause();
+}
+
+void WSND_MusicResume(void)
+{
+    eris_cdda_music_resume();
+}
+
+void WSND_MusicPump(void)
+{
+    eris_cdda_music_pump();
 }

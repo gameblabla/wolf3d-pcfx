@@ -1,6 +1,7 @@
 #include "wl_def.h"
 #include "pcfx_kram.h"
 #include "wolf_video.h"
+#include "wolf_sound.h"
 
 
 pictabletype	*pictable;
@@ -105,6 +106,7 @@ void VW_MeasurePropString (const char *string, word *width, word *height)
 void VH_UpdateScreen (void)
 {
     WV_PresentFrame();
+    WSND_MusicPump();   /* re-issues CD-DA once any settled data read let go of the drive */
 }
 
 void VWB_DrawTile8 (int x, int y, int tile)

@@ -919,14 +919,18 @@ void StartMusic ()
 {
     SD_MusicOff ();
     lastmusicchunk = songs[gamestate.mapon + gamestate.episode * 10];
-    SD_StartMusic(STARTMUSIC + lastmusicchunk);
+    SD_StartLevelMusic (gamestate.episode, gamestate.mapon);
 }
 
 void ContinueMusic (int offs)
 {
+    /* offs was an AudioT byte offset for the original's music player; CD-DA
+     * has no equivalent mid-track resume, so this just restarts the current
+     * level's track (see SD_ContinueMusic's comment in id_sd.c). */
+    (void)offs;
     SD_MusicOff ();
     lastmusicchunk = songs[gamestate.mapon + gamestate.episode * 10];
-    SD_ContinueMusic(STARTMUSIC + lastmusicchunk, offs);
+    SD_StartLevelMusic (gamestate.episode, gamestate.mapon);
 }
 
 /*

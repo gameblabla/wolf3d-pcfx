@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
-"""gen_wolf_sfx.py -- build a PC-FX KING ADPCM SFX bank from VSWAP.WL6.
+"""gen_wolf_sfx.py -- build a PC-FX KING ADPCM SFX bank from the 3DO
+Wolfenstein 3D sound effects (../Sound/Sound*.aiff), falling back to
+VSWAP.WL6 for any digi sound with no identified 3DO counterpart.
 
-Wolfenstein's digitized sounds live at the tail of VSWAP.WL6: a run of 4096-byte
-"sound pages" of 8-bit unsigned PCM at ~7042 Hz, plus a final info chunk of
-(u16 startpage, u16 length) pairs -- one per digi sound, in the order the engine's
-DigiMap[] indexes them (see InitDigiMap/wolfdigimap[] in src/wl_main.c). This
-resamples each to 8 kHz and encodes it with the KING/SoundBox 4-bit ADPCM scheme
-(nibble order 0,4,8,12; same step table as pcfxemu), 256-word aligning every
-sound so it can be addressed by the hardware start register (SAL = start>>8).
+Wolfenstein's digitized sounds are indexed by DIGI index -- the 0..NumDigi-1
+numbering of VSWAP.WL6's sound-info page, which is exactly what the engine's
+DigiMap[] holds (see InitDigiMap/wolfdigimap[] in src/wl_main.c). DIGI_TO_3DO
+below maps each digi index to the 3DO Sound*.aiff file that carries the same
+line/effect, identified by ear and documented in ../AUDIO_MAPPING.md; indices
+with no mapping (mostly menu/tally blips the 3DO release also left
+undigitized) fall back to the original VSWAP source, same as before this
+mapping existed.
+
+VSWAP.WL6 stores its sounds as 4096-byte "sound pages" of 8-bit unsigned PCM
+at ~7042 Hz, plus a final info chunk of (u16 startpage, u16 length) pairs.
+The 3DO AIFFs are mono 16-bit signed PCM (see aiff_pcm16), typically at
+11025 Hz -- both sources funnel into the same resample+encode pipeline below.
+Everything is resampled to 8 kHz and encoded with the KING/SoundBox 4-bit
+ADPCM scheme (nibble order 0,4,8,12; same step table as pcfxemu), 256-word
+aligning every sound so it can be addressed by the hardware start register
+(SAL = start>>8).
 
 The bank is indexed by DIGI index, so SD_PlayDigitized(which) plays
 wolf_sfx_meta[which] -- no second indirection, DigiMap[] already did that step.
@@ -17,6 +29,7 @@ decimation + hardware-exact decoder search) is that file's, which measured
 +6.5 dB segmental SNR over a naive encoder. Only the asset source differs.
 
 Usage: gen_wolf_sfx.py --wl6dir <dir> --out-h <h> --out-bin <bin>
+(--wl6dir also holds Sound/Sound*.aiff, alongside VSWAP.WL6 and Music/.)
 """
 import sys, os, struct, argparse
 from math import sin, cos, pi, ceil, gcd
@@ -99,9 +112,121 @@ STEP_DELTAS = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
 # Wolf's digi sounds are stored at this rate (id_sd.c's ORIGSAMPLERATE).
 SRC_RATE = 7042
 
+# ---------------------------------------------------------------------------
+# Digi index -> 3DO Sound*.aiff, identified by ear against ../AUDIO_MAPPING.md
+# (soundnames -> digi index comes from wolfdigimap[] in src/wl_main.c).
+#
+# Several DOS lines have no distinct 3DO sample -- the 3DO release itself
+# reused one recording for multiple guard barks/sightings ("Achtung!",
+# "Halt!" and two more unnamed variants covering Spion/Mutti/Nein-so-was/
+# Kein/etc.), so those all point at the same handful of files. Extra death-
+# scream variants (DEATHSCREAM4..9) and the three boss-only death/sighting
+# pairs with no 3DO-identified line of their own round-robin across the
+# nearest equivalent (pain/bodyfall/death, sighting-bark) for variety rather
+# than repeating one file six times running.
+DIGI_TO_3DO = {
+    0:  8,   # HALTSND               -> SND_ESEE2      "Halt!"
+    1:  5,   # DOGBARKSND            -> SND_DOGBARK
+    2:  4,   # CLOSEDOORSND          -> SND_OPENDOOR    (no distinct close sample)
+    3:  4,   # OPENDOORSND           -> SND_OPENDOOR
+    4:  16,  # ATKMACHINEGUNSND      -> SND_MGUN
+    5:  15,  # ATKPISTOLSND          -> SND_GUNSHT
+    6:  17,  # ATKGATLINGSND         -> SND_CHAIN
+    7:  7,   # SCHUTZADSND           -> SND_ESEE        "Achtung!"
+    8:  22,  # GUTENTAGSND           -> SND_GUTEN       "Guten Tag!"
+    9:  34,  # MUTTISND              -> SND_ESEE3
+    10: 32,  # BOSSFIRESND           -> SND_BIGGUN
+    11: 16,  # SSFIRESND             -> SND_MGUN        (SS carries the same weapon)
+    12: 9,   # DEATHSCREAM1SND       -> SND_EDIE
+    13: 10,  # DEATHSCREAM2/3SND     -> SND_EDIE2
+    14: 27,  # TAKEDAMAGESND         -> SND_OUCH1
+    15: 20,  # PUSHWALLSND           -> SND_PWALL
+    16: 6,   # DOGDEATHSND           -> SND_DOGDIE
+    17: 12,  # AHHHGSND              -> SND_PAIN
+    18: 35,  # DIESND                -> SND_ESEE4
+    19: 7,   # EVASND                -> SND_ESEE        (reuse)
+    20: 24,  # LEBENSND              -> SND_HEAL        ("Leben!" = health call-out)
+    21: 15,  # NAZIFIRESND           -> SND_GUNSHT
+    22: 24,  # SLURPIESND            -> SND_HEAL        (food/drink pickup slurp)
+    23: 34,  # TOT_HUNDSND           -> SND_ESEE3        (reuse)
+    24: 7,   # MEINGOTTSND           -> SND_ESEE        (reuse)
+    25: 39,  # SCHABBSHASND          -> SND_SHITHEAD    (Dr. Schabbs sighting)
+    26: 38,  # HITLERHASND           -> SND_HITLERSEE   (Hitler sighting)
+    27: 35,  # SPIONSND              -> SND_ESEE4        (reuse, "Spion!")
+    28: 8,   # NEINSOVASSND          -> SND_ESEE2        (reuse)
+    29: 5,   # DOGATTACKSND          -> SND_DOGBARK      (attack/bite bark)
+    30: 1,   # LEVELDONESND          -> SND_THROWSWITCH  (end-level/elevator switch)
+    31: 42,  # MECHSTEPSND           -> SND_MECHSTEP
+    32: 26,  # YEAHSND               -> SND_EXTRA       "All right!"
+    33: 23,  # SCHEISTSND            -> SND_SHIT        "Scheiße!"
+    34: 11,  # DEATHSCREAM4SND       -> SND_BODYFALL     (variant)
+    35: 12,  # DEATHSCREAM5SND       -> SND_PAIN         (variant)
+    36: 10,  # DONNERSND             -> SND_EDIE2        (ep4 boss die)
+    37: 34,  # EINESND               -> SND_ESEE3        (ep4 boss sighting)
+    38: 35,  # ERLAUBENSND           -> SND_ESEE4        (ep6 boss sighting)
+    39: 9,   # DEATHSCREAM6SND       -> SND_EDIE         (variant)
+    40: 10,  # DEATHSCREAM7SND       -> SND_EDIE2        (variant)
+    41: 11,  # DEATHSCREAM8SND       -> SND_BODYFALL     (variant)
+    42: 12,  # DEATHSCREAM9SND       -> SND_PAIN         (variant)
+    43: 7,   # KEINSND               -> SND_ESEE         (ep5 boss sighting)
+    44: 9,   # MEINSND               -> SND_EDIE         (ep6 boss die)
+    45: 10,  # ROSESND               -> SND_EDIE2        (ep5 boss die)
+}
+
 
 def clamp(v, lo, hi):
     return lo if v < lo else hi if v > hi else v
+
+
+# ---------------------------------------------------------------------------
+# Minimal AIFF reader: FORM/AIFF with COMM (channels, frames, bits, 80-bit
+# extended sample rate) and SSND (offset, blocksize, raw big-endian PCM).
+# The 3DO Sound*.aiff files are mono 16-bit; other configurations aren't
+# needed here and raise rather than silently mis-decode.
+# ---------------------------------------------------------------------------
+
+def _read_ext80(b):
+    """80-bit IEEE extended-precision float, as AIFF's COMM sampleRate field."""
+    hi = struct.unpack('>H', b[0:2])[0]
+    sign = hi >> 15
+    exp = hi & 0x7FFF
+    mant = int.from_bytes(b[2:10], 'big')
+    if exp == 0 and mant == 0:
+        return 0.0
+    val = (mant / (2 ** 63)) * (2.0 ** (exp - 16383))
+    return -val if sign else val
+
+
+def aiff_pcm16(path):
+    """Return (list of signed 16-bit samples, sample_rate) for a mono AIFF."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    if data[0:4] != b'FORM' or data[8:12] != b'AIFF':
+        raise ValueError(f'{path}: not an AIFF/FORM file')
+    pos = 12
+    channels = bits = rate = None
+    ssnd = None
+    while pos + 8 <= len(data):
+        cid = data[pos:pos + 4]
+        csize = struct.unpack_from('>I', data, pos + 4)[0]
+        body = pos + 8
+        if cid == b'COMM':
+            channels, _nframes, bits = struct.unpack_from('>hIh', data, body)
+            rate = _read_ext80(data[body + 8:body + 18])
+        elif cid == b'SSND':
+            off, _blk = struct.unpack_from('>II', data, body)
+            ssnd = data[body + 8 + off: body + csize]
+        pos = body + csize + (csize & 1)
+    if channels is None or ssnd is None:
+        raise ValueError(f'{path}: missing COMM/SSND chunk')
+    if channels != 1 or bits != 16:
+        raise ValueError(f'{path}: expected mono 16-bit, got {channels}ch/{bits}bit')
+    import array
+    samples = array.array('h')
+    samples.frombytes(ssnd[: len(ssnd) - (len(ssnd) % 2)])
+    if sys.byteorder == 'little':
+        samples.byteswap()   # AIFF PCM is big-endian
+    return samples, rate
 
 
 def _sinc(x):
@@ -181,6 +306,40 @@ def resample_u8(pcm, src_rate, kernel_cache):
         out.append(clamp(int(round(acc * ENCODE_GAIN)),
                          ENCODE_CLAMP_LO, ENCODE_CLAMP_HI))
     out.extend([0] * (DST_RATE // 100))   # short silence tail (signed 0 == silence)
+    return out
+
+
+def resample_s16(pcm, src_rate, kernel_cache):
+    """Resample signed 16-bit PCM to DST_RATE, scaled into the ADPCM
+    predictor's range. Same windowed-sinc machinery as resample_u8; the only
+    difference is the source is already signed and centered (no -128 bias),
+    so it is rescaled by ENCODE_GAIN/256 -- the 3DO AIFFs measure as 8-bit
+    material stored in a 16-bit container (low byte always zero), so this
+    lands on the exact same effective resolution resample_u8 gets from
+    VSWAP's genuine 8-bit sounds. """
+    if not pcm:
+        return []
+    n_in = len(pcm)
+    scale = ENCODE_GAIN / 256.0
+    if src_rate not in kernel_cache:
+        kernel_cache[src_rate] = _sinc_kernels(src_rate)
+    kernels, half, step = kernel_cache[src_rate]
+    period = len(kernels)
+    out_len = max(1, round(n_in * DST_RATE / src_rate))
+    out = []
+    for i in range(out_len):
+        base = int(i * step)
+        ker = kernels[i % period]
+        acc = 0.0
+        for j, w in enumerate(ker):
+            idx = base + j - half
+            if idx < 0:
+                idx = 0
+            elif idx >= n_in:
+                idx = n_in - 1
+            acc += pcm[idx] * w
+        out.append(clamp(int(round(acc * scale)), ENCODE_CLAMP_LO, ENCODE_CLAMP_HI))
+    out.extend([0] * (DST_RATE // 100))
     return out
 
 
@@ -292,16 +451,25 @@ def main():
     a = ap.parse_args()
 
     sounds = read_digi_sounds(os.path.join(a.wl6dir, 'VSWAP.WL6'))
+    snddir = os.path.join(a.wl6dir, 'Sound')
 
     bank = bytearray()
     metas = []          # (start_word, word_count)
     n_encoded = 0
+    n_3do = 0
     kernel_cache = {}
     for i, pcm in enumerate(sounds):
-        if not pcm:
+        which_3do = DIGI_TO_3DO.get(i)
+        if which_3do is not None:
+            aiff_path = os.path.join(snddir, f'Sound{which_3do}.aiff')
+            src_samples, src_rate = aiff_pcm16(aiff_path)
+            adpcm = encode_adpcm(resample_s16(src_samples, src_rate, kernel_cache))
+            n_3do += 1
+        elif pcm:
+            adpcm = encode_adpcm(resample_u8(pcm, SRC_RATE, kernel_cache))
+        else:
             metas.append((0, 0))
             continue
-        adpcm = encode_adpcm(resample_u8(pcm, SRC_RATE, kernel_cache))
         while len(bank) % ALIGN_BYTES:
             bank.append(0)
         if len(bank) + len(adpcm) > BANK_BUDGET_BYTES:
@@ -332,9 +500,10 @@ def main():
     with open(a.out_bin, 'wb') as f:
         f.write(bank)
 
-    print(f'SFX: {n_encoded}/{len(metas)} digi sounds encoded, bank {len(bank)} bytes '
-          f'({len(bank)//1024} KB, {100*len(bank)//BANK_BUDGET_BYTES}% of budget) '
-          f'-> {a.out_h} + {a.out_bin}')
+    print(f'SFX: {n_encoded}/{len(metas)} digi sounds encoded '
+          f'({n_3do} from 3DO Sound*.aiff, {n_encoded - n_3do} from VSWAP.WL6), '
+          f'bank {len(bank)} bytes ({len(bank)//1024} KB, '
+          f'{100*len(bank)//BANK_BUDGET_BYTES}% of budget) -> {a.out_h} + {a.out_bin}')
 
 
 if __name__ == '__main__':

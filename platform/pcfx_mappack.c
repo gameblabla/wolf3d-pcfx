@@ -15,6 +15,7 @@
  */
 #include <string.h>
 #include <eris/cd.h>
+#include <eris/cdda.h>
 #include "pcfx_mappack.h"
 #include "pcfx_kram.h"
 
@@ -77,6 +78,7 @@ static int wpak_load_index(wpak_blob_t *b)
     if (!eris_cd_read_dma(b->base_lba, b->index, SECTOR,
                           WPAK_SCRATCH_KRAM_WORD, WPAK_SCRATCH_WORDS))
         return 0;
+    eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine */
     if (b->index[0] != b->magic[0] || b->index[1] != b->magic[1] ||
         b->index[2] != b->magic[2] || b->index[3] != b->magic[3])
         return 0;
@@ -147,6 +149,8 @@ static int wpak_load(wpak_blob_t *b, unsigned idx, void *arena, unsigned arena_b
     if (!eris_cd_read_dma(lba, (unsigned char *)arena, span,
                           WPAK_SCRATCH_KRAM_WORD, WPAK_SCRATCH_WORDS))
         return 0;
+    eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine; the
+                                    * next WSND_MusicPump() restarts it */
 
     unsigned char *bytes = (unsigned char *)arena;
     unsigned char *hdrtab_raw = bytes + lead_in;                       /* on-disc lump headers */

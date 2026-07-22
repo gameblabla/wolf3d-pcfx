@@ -72,6 +72,12 @@ extern  void    SD_StopSound(void),
 
 extern  void    SD_StartMusic(int chunk);
 extern  void    SD_ContinueMusic(int chunk, int startoffs);
+
+/* PC-FX: gameplay's own entry point, used by StartMusic/ContinueMusic in
+ * wl_play.c instead of the STARTMUSIC+musicnames chunk indirection -- see
+ * the comment on wolf_music_level_track[] in id_sd.c for why. */
+extern  void    SD_StartLevelMusic(int episode, int mapon);
+
 extern  void    SD_MusicOn(void),
                 SD_FadeOutMusic(void);
 extern  int     SD_MusicOff(void);

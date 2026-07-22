@@ -29,6 +29,7 @@ CFLAGS    := -O2 -fomit-frame-pointer -fno-builtin -ffunction-sections \
              -fdata-sections -std=gnu99 -mv810 -mno-prolog-function -msda=0 -w \
              -MMD -MP $(INCLUDES) \
              $(if $(wildcard src/generated/lbas.h),-DHAVE_GENERATED_LBAS,) \
+             $(if $(wildcard src/generated/cdda_tracks.h),-DHAVE_CDDA_TRACKS,) \
              $(if $(filter 1,$(BENCH)),-DWOLF_PCFX_BENCH_MAP1,) \
              $(EXTRA)
 
@@ -114,6 +115,16 @@ $(SFX_BIN) $(SFX_H): tools/gen_wolf_sfx.py tools/wolf_formats.py
 
 $(OBJDIR)/platform/wolf_sound.o: $(SFX_H)
 
+# CD-DA music: cdlink converts every ../Music/Song*.wav to a raw audio track
+# and emits src/generated/cdda_tracks.h (CDDA_TRACK_SONGnn per stem, see the
+# `cddadir`/`cddaheader` lines in cdlink.txt). src/id_sd.c looks tracks up by
+# name, so cdlink's alphabetical track assignment doesn't need to match the
+# in-game level order.
+CDDA_DIR  := ../Music
+CDDA_WAVS := $(sort $(wildcard $(CDDA_DIR)/*.wav))
+CDDA_H    := src/generated/cdda_tracks.h
+$(OBJDIR)/src/id_sd.o: $(if $(wildcard $(CDDA_H)),$(CDDA_H),)
+
 # VDC weapon sprite tables (from VSWAP sprite chunks) and VDC BG font tiles
 # (from VGAGRAPH font chunks) — same combined-nibble format as doom-pcfx.
 WEP_H := src/generated/pcfx_weapons.h
@@ -152,16 +163,16 @@ out.bin: $(BIN)
 # LBA-dependent object (and the binary/link steps downstream of it) so the
 # final disc image actually reads the map packs from the right sector
 # (mirrors doom-pcfx's Makefile `cd` target, see its two-pass comment).
-cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR_BIN) $(SFX_BIN)
+cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR_BIN) $(SFX_BIN) $(CDDA_WAVS)
 	$(CDLINK) cdlink.txt $(TARGET)
 	rm -f $(OBJDIR)/platform/pcfx_mappack.o $(OBJDIR)/platform/wolf_video.o \
-	      $(OBJDIR)/platform/wolf_sound.o out.bin $(BIN)
+	      $(OBJDIR)/platform/wolf_sound.o $(OBJDIR)/src/id_sd.o out.bin $(BIN)
 	$(MAKE) out.bin
 	$(CDLINK) cdlink.txt $(TARGET)
-	@echo "built $(TARGET).cue / $(TARGET).bin  (program $$(stat -c%s $(BIN)) bytes)"
+	@echo "built $(TARGET).cue / $(TARGET).bin  (program $$(stat -c%s $(BIN)) bytes, $(words $(CDDA_WAVS)) CD-DA tracks)"
 
 clean:
-	rm -rf $(OBJDIR) out.bin $(BIN) $(TARGET).cue $(TARGET).bin src/generated
+	rm -rf $(OBJDIR) out.bin $(BIN) $(TARGET).cue $(TARGET).bin src/generated $(TARGET)_t*.bin
 	$(MAKE) -C tools/pcfxtools clean
 
 -include $(OBJ:.o=.d)
