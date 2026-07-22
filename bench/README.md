@@ -1274,9 +1274,9 @@ fewer distinct cache lines. Real, verified, same-direction across every
 signal measured -- just a small one, since only ~3.6 KB of the whole
 per-column working set was actually in scope to move.
 
-**Committed:** `<pending>` -- `Wolf3D PC-FX: co-locate WallRefresh's hot
+**Committed:** `7ccd072` -- `Wolf3D PC-FX: co-locate WallRefresh's hot
 scalar/pointer block (WOLF_COLHOT)` (src/wl_draw.c, platform/pcfx_hot.ld).
-Milestone: `wolf-pcfx-milestones/2026-07-22_<sha>_wolf-colhot-20.64fps/`.
+Milestone: `wolf-pcfx-milestones/2026-07-22_7ccd072_wolf-colhot-20.64fps/`.
 
 **Best next lever:** the same `__attribute__((section(...)))` mechanism
 generalizes -- `spotvis`/`tilemap` (4 KB each) and `actorat` (16 KB) are
