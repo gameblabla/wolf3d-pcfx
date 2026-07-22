@@ -52,40 +52,122 @@ static  boolean                 SD_Started;
 static  int             LeftPosition, RightPosition;
 static  boolean         nextsoundpos;
 
-//      Which soundnames value each hardware voice is playing, and the order the
-//      voices were started in. -1 = idle. The order matters for SD_SoundPlaying,
-//      which has to answer with the MOST RECENT sound, since some callers
-//      compare its result against one specific sound id.
+//      Which soundnames value each hardware voice is playing, its priority
+//      (sd_priority_t, or -1 if idle), and the order the voices were started
+//      in. -1 = idle. The order matters for SD_SoundPlaying, which has to
+//      answer with the MOST RECENT sound, since some callers compare its
+//      result against one specific sound id.
 static  int             VoiceSound[WSND_VOICES];
+static  int             VoicePriority[WSND_VOICES];
 static  unsigned        VoiceSeq[WSND_VOICES];
 static  unsigned        VoiceSeqNext;
 
-//      Voice assignment. KING has exactly two ADPCM voices, so the split has to
-//      be chosen rather than inherited: the original's DigiChannel[] classes
-//      (0 = player weapons, 1 = boss weapons, -1 = anything else) assume a mixer
-//      with room for all three plus overlap.
+//      Voice PREFERENCE. KING has exactly two ADPCM voices, so the split has
+//      to be chosen rather than inherited: the original's DigiChannel[]
+//      classes (0 = player weapons, 1 = boss weapons, -1 = anything else)
+//      assume a mixer with room for all three plus overlap.
 //
-//      The split here is by SOURCE: the world's machinery on one voice, the
-//      things that are alive on the other.
+//      The split is by SOURCE: the world's machinery prefers one voice, the
+//      things that are alive prefer the other.
 //
 //        VOICE_OBJECT  guns, doors, pushwalls, pickups, the level-exit switch --
 //                      everything the player operates or that the map does.
 //        VOICE_ACTOR   every enemy: shouts, sighting lines, attacks, deaths,
 //                      the dog, boss weapons and footsteps.
 //
-//      A new sound still cuts the previous one WITHIN its group, which is the
-//      original's behaviour, but the two groups never cut each other. That is
-//      the pairing that happens constantly and sounds wrong when it collides:
-//      shooting a guard used to have its death scream truncate the gunshot that
-//      caused it, and opening a door on top of a shout used to swallow one of
-//      the two. Note this deliberately puts BOSS fire on the actor voice rather
-//      than with the player's guns -- a boss firing is the boss, and keeping it
-//      away from the player's own weapon is what stops the two gunshots that
-//      matter most in a boss fight from cancelling each other.
+//      Keeping these apart is what stops the pairing that happens constantly
+//      and used to sound wrong when it collided: shooting a guard truncating
+//      the gunshot that caused its death scream, or opening a door on top of
+//      a shout swallowing one of the two. Note this deliberately puts BOSS
+//      fire on the actor voice rather than with the player's guns -- a boss
+//      firing is the boss, and keeping it away from the player's own weapon
+//      is what stops the two gunshots that matter most in a boss fight from
+//      cancelling each other.
+//
+//      But it is only a PREFERENCE now, not a hard pin -- see SD_ChooseVoice.
+//      A sound whose preferred voice is busy first tries the OTHER voice if
+//      that one is idle (two voices covering four-plus simultaneous event
+//      types, e.g. a door and an enemy shout, means outright collisions on
+//      one voice while the other sits idle are common), and only falls back
+//      to evicting something by PRIORITY (sd_priority_t below) once both are
+//      busy. That is what stops e.g. a second enemy dying while the first
+//      one's death scream and the player's own gunshot are both still
+//      decoding from having nowhere to go but silence.
 #define VOICE_OBJECT  0
 #define VOICE_ACTOR   1
 
-static int SD_PlayOnVoice (int voice, word which, int leftpos, int rightpos);
+//      Priority class, used only when both voices are busy and a new sound
+//      wants one of them (see SD_ChooseVoice). Higher evicts lower; equal
+//      priority keeps the original's behaviour (newest cuts oldest). A sound
+//      that isn't important enough to evict anything is dropped outright
+//      (silently not played) rather than stealing a voice from something
+//      that matters more -- e.g. a mundane door close must not truncate an
+//      enemy's death scream, but the reverse is fine.
+typedef enum
+{
+    SDPRI_LOW = 0,      // minor feedback: wall bumps, menu/UI blips, ambient loops
+    SDPRI_NORMAL,       // most world/actor sound: doors, pickups, barks, sightings
+    SDPRI_HIGH,         // weapon fire (player and enemy), taking damage, level exit
+    SDPRI_CRITICAL,     // deaths (player, enemy, boss) -- the moments that matter most
+} sd_priority_t;
+
+//      Listed positively for the classes worth pulling out of SDPRI_NORMAL;
+//      everything else (barks, sightings, pickups, doors, pushwalls, HUD
+//      tallies) defaults to NORMAL. Sounds with no digitized version never
+//      reach this.
+static sd_priority_t PriorityForSound (int sound)
+{
+    switch (sound)
+    {
+        case PLAYERDEATHSND:
+        case DOGDEATHSND:
+        case DEATHSCREAM1SND:
+        case DEATHSCREAM2SND:
+        case DEATHSCREAM3SND:
+        case DEATHSCREAM4SND:
+        case DEATHSCREAM5SND:
+        case DEATHSCREAM6SND:
+        case DEATHSCREAM7SND:
+        case DEATHSCREAM8SND:
+        case DEATHSCREAM9SND:
+        case DONNERSND:            // episode 4 boss die
+        case MEINSND:               // episode 6 boss die
+        case ROSESND:                // episode 5 boss die
+        case GAMEOVERSND:
+            return SDPRI_CRITICAL;
+
+        case ATKKNIFESND:
+        case ATKPISTOLSND:
+        case ATKMACHINEGUNSND:
+        case ATKGATLINGSND:
+        case FLAMETHROWERSND:
+        case MISSILEFIRESND:
+        case MISSILEHITSND:
+        case BOSSFIRESND:
+        case SSFIRESND:
+        case NAZIFIRESND:
+        case TAKEDAMAGESND:
+        case LEVELDONESND:
+            return SDPRI_HIGH;
+
+        case HITWALLSND:
+        case NOWAYSND:
+        case NOITEMSND:
+        case DONOTHINGSND:
+        case ESCPRESSEDSND:
+        case SELECTWPNSND:
+        case SELECTITEMSND:
+        case HEARTBEATSND:
+        case GOOBSSND:
+            return SDPRI_LOW;
+
+        default:
+            return SDPRI_NORMAL;
+    }
+}
+
+static int SD_PlayOnVoice (int voice, word which, int leftpos, int rightpos, sd_priority_t pri);
+static int SD_ChooseVoice (int preferred, sd_priority_t pri);
 
 /*
 =============================================================================
@@ -133,6 +215,7 @@ void SD_Startup (void)
     for (i = 0; i < WSND_VOICES; i++)
     {
         VoiceSound[i] = -1;
+        VoicePriority[i] = -1;
         VoiceSeq[i] = 0;
     }
     VoiceSeqNext = 1;
@@ -216,9 +299,10 @@ static void SD_ReapVoices (void)
 
     for (v = 0; v < WSND_VOICES; v++)
     {
-        if (VoiceSound[v] != -1 && !WSND_Busy (v))
+        if (!WSND_Busy (v) && VoicePriority[v] != -1)
         {
             VoiceSound[v] = -1;
+            VoicePriority[v] = -1;
             channelSoundPos[v].valid = 0;
         }
     }
@@ -282,6 +366,52 @@ int SD_GetChannelForDigi (int which)
     return VOICE_ACTOR;
 }
 
+//      Pick a voice for a new sound of priority `pri` whose preferred voice is
+//      `preferred` (VOICE_OBJECT/VOICE_ACTOR). Order of preference:
+//
+//        1. `preferred`, if idle.
+//        2. the OTHER voice, if idle -- "channel swapping": a sound whose
+//           usual home is busy still gets to play, rather than needlessly
+//           cutting something, as long as anything at all is free.
+//        3. evict whichever of the two busy voices holds the LOWER priority
+//           occupant (ties keep the original's behaviour: the older sound,
+//           by VoiceSeq, loses), but only if `pri` is high enough to beat it.
+//        4. otherwise: -1. The new sound is dropped rather than stealing a
+//           voice from something more important than itself.
+//
+//      SD_ReapVoices is called first so a voice whose sound already finished
+//      this frame reads as idle rather than as a stale occupant to evict.
+static int SD_ChooseVoice (int preferred, sd_priority_t pri)
+{
+    int other = preferred ^ 1;
+    int victim, victim_pri, other_pri;
+
+    SD_ReapVoices ();
+
+    if (VoicePriority[preferred] == -1)
+        return preferred;
+    if (VoicePriority[other] == -1)
+        return other;
+
+    /* Both busy: evict the lower-priority one; on a tie, the older one
+     * (smaller VoiceSeq) -- same "newest cuts oldest" rule the original used
+     * unconditionally, now scoped to same-priority collisions only. */
+    victim = preferred;
+    victim_pri = VoicePriority[preferred];
+    other_pri = VoicePriority[other];
+    if (other_pri < victim_pri ||
+        (other_pri == victim_pri && VoiceSeq[other] < VoiceSeq[preferred]))
+    {
+        victim = other;
+        victim_pri = other_pri;
+    }
+
+    if ((int)pri < victim_pri)
+        return -1;   /* nothing playing is unimportant enough to cut for this */
+
+    return victim;
+}
+
 void SD_PositionSound (int leftvol, int rightvol)
 {
     LeftPosition = leftvol;
@@ -291,7 +421,8 @@ void SD_PositionSound (int leftvol, int rightvol)
 
 boolean SD_PlaySound (int sound)
 {
-    int lp, rp, which, channel;
+    int lp, rp, which, voice, channel;
+    sd_priority_t pri;
     boolean ispos;
 
     lp = LeftPosition;
@@ -313,7 +444,12 @@ boolean SD_PlaySound (int sound)
     if (which == -1)
         return 0;
 
-    channel = SD_PlayOnVoice (VoiceForSound (sound), (word)which, lp, rp);
+    pri = PriorityForSound (sound);
+    voice = SD_ChooseVoice (VoiceForSound (sound), pri);
+    if (voice < 0)
+        return 0;   /* both voices busy with something at least this important */
+
+    channel = SD_PlayOnVoice (voice, (word)which, lp, rp, pri);
     if (channel < 0)
         return 0;
 
@@ -336,6 +472,7 @@ void SD_SetPosition (int channel, int leftvol, int rightvol)
     if (!WSND_Busy (channel))
     {
         VoiceSound[channel] = -1;
+        VoicePriority[channel] = -1;
         channelSoundPos[channel].valid = 0;
         return;
     }
@@ -352,6 +489,7 @@ void SD_StopSound (void)
     for (v = 0; v < WSND_VOICES; v++)
     {
         VoiceSound[v] = -1;
+        VoicePriority[v] = -1;
         channelSoundPos[v].valid = 0;
     }
     SoundPositioned = false;
@@ -412,11 +550,14 @@ void SD_PrepareSound (int which)
 }
 
 //
-//      Start `which` on a caller-chosen voice. SD_PlaySound knows the soundname
-//      and so can classify properly (VoiceForSound); SD_PlayDigitized has only
-//      the digi index and falls back to SD_GetChannelForDigi.
+//      Start `which` on a caller-chosen voice (already resolved by
+//      SD_ChooseVoice, so this never itself decides whether to cut anything --
+//      it just books the eviction/placement that was already decided).
+//      SD_PlaySound knows the soundname and so can classify properly
+//      (VoiceForSound/PriorityForSound); SD_PlayDigitized has only the digi
+//      index and falls back to SD_GetChannelForDigi/SDPRI_NORMAL.
 //
-static int SD_PlayOnVoice (int voice, word which, int leftpos, int rightpos)
+static int SD_PlayOnVoice (int voice, word which, int leftpos, int rightpos, sd_priority_t pri)
 {
     if (SfxVolume <= 0 || which >= NumDigi)
         return -1;
@@ -425,18 +566,23 @@ static int SD_PlayOnVoice (int voice, word which, int leftpos, int rightpos)
                     PositionToVolume (leftpos), PositionToVolume (rightpos)))
         return -1;
 
-    /* SD_PlaySound overwrites this with the real soundnames id. A direct
-     * SD_PlayDigitized caller leaves the voice anonymous rather than letting
-     * SD_SoundPlaying keep reporting whatever the voice played last. */
+    /* SD_PlaySound overwrites VoiceSound with the real soundnames id. A
+     * direct SD_PlayDigitized caller leaves the voice anonymous rather than
+     * letting SD_SoundPlaying keep reporting whatever the voice played last --
+     * but the priority is booked either way, so SD_ChooseVoice's eviction
+     * logic still sees an accurate occupant on the next contested call. */
     VoiceSound[voice] = -1;
+    VoicePriority[voice] = (int)pri;
     VoiceSeq[voice] = VoiceSeqNext++;
     return voice;
 }
 
 int SD_PlayDigitized (word which, int leftpos, int rightpos)
 {
-    return SD_PlayOnVoice (SD_GetChannelForDigi ((int)which),
-                           which, leftpos, rightpos);
+    int voice = SD_ChooseVoice (SD_GetChannelForDigi ((int)which), SDPRI_NORMAL);
+    if (voice < 0)
+        return -1;
+    return SD_PlayOnVoice (voice, which, leftpos, rightpos, SDPRI_NORMAL);
 }
 
 void SD_StopDigitized (void)
