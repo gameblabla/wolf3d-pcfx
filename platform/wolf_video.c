@@ -518,6 +518,29 @@ static void wv_wait_vsync(void)
      * counts as "one field" even if called back-to-back. */
     uint32_t spin = 0;
     while (pcfx_tetsu_raster_stable() < 240u && spin++ < 400000u) { }
+
+    /* PC-FX: service any page flip still PENDING from before this fade started.
+     * WV_PresentFrame only records a finished frame as pending and returns --
+     * the actual king_set_display_page() (and s_display_buf update) happens
+     * later, from pcfx_present_tick()/pcfx_present_poll() at a cheap call
+     * site, whenever the raster is caught inside this exact vblank window.
+     * VL_FadeOut's 30-step ramp below has no such call site of its own: it
+     * only spins on the raster and writes palette registers, never touching
+     * the present queue. A caller that enters a fade with a flip still
+     * outstanding (routine -- WV_PresentFrame's own bounded
+     * pcfx_present_flush() doesn't guarantee one lands before returning)
+     * would have that flip sit unserviced for the whole ~0.5s ramp: the
+     * palette dims whatever is ACTUALLY on screen (correctly), but
+     * s_display_buf/s_back_page stay stale, so the next static screen's own
+     * draws (e.g. LevelCompleted's post-fade clear) land on a page distinct
+     * from the one still queued to be shown -- the still-pending OLDER
+     * gameplay frame displays first, fading back in under the new screen's
+     * own ramp, before the freshly composed page ever gets its turn. Safe to
+     * call here: this window is the same one WV_BeginFrame's own
+     * opportunistic poll uses, and no KRAM/VDC cursor is open across a pure
+     * palette write. */
+    pcfx_present_tick();
+
     spin = 0;
     while (pcfx_tetsu_raster_stable() >= 240u && spin++ < 400000u) { }
 }
