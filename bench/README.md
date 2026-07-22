@@ -1460,3 +1460,99 @@ remains the best next lever in this category -- but any implementation
 there should budget for the same fixed-cost-vs-penalty-saved check this
 pass skipped, ideally BEFORE writing the asm, not after measuring a
 regression.
+
+## 2026-07-22 pass: searching for the next zero-marginal-cost win (measured, NOT adopted)
+
+Starting point: HEAD `3412068`, static(3000)=508, movement 1050/3050 fields =
+**20.64 fps** (unchanged since the WOLF_COLHOT pass). This pass's brief,
+per the project owner's observed pattern across the last several passes:
+cheap, near-zero-marginal-cost changes (branch reordering, data/code
+placement -- no new instructions on the hot path) have landed real wins;
+expensive changes (added copy loops, code that shrinks-then-relinks) have
+regressed, sometimes badly. This pass specifically hunted for the next item
+in the cheap category, using the PC-bucketed DRAM data-penalty tool added
+last pass (local-only, `pcfxemu/` is untracked in this repo -- rebuild with
+`cd pcfxemu && make -f Makefile.headless PROFILE=1 PRGNAME=pcfx-headless-prof`,
+env vars `V810_PROF_OUT`/`V810_PROF_DRAM_OUT`).
+
+**Lead 1: extend WOLF_COLHOT to WallRefresh's second scalar cluster --
+tried, real (small) regression, reverted.** A fresh symbol-level breakdown of
+the genuine (after-DATA, layout-addressable) DRAM data-penalty confirmed the
+prior pass's numbers: `ScalePost_Build` 59.2%, `WallRefresh` 19.2%,
+`HitVertWall` 5.9% of the 18.7M genuine events. Inspecting `v810-nm`'s symbol
+table showed WallRefresh's OTHER per-column scalars -- `xtile`/`ytile`/
+`xtilestep`/`ytilestep`/`xinttile`/`yinttile`/`xintercept`/`yintercept`/
+`focaltx`/`focalty`/`xpartialup`/`xpartialdown`/`ypartialup`/`ypartialdown`/
+`viewx`/`viewy`/`texdelta`/`lastside`/`pixx` -- were NOT covered by the
+first WOLF_COLHOT batch (that one only covers `wallheight`/`pixelangle`/
+`finetangent`/`viewangle`/`postsource`/`midangle`) and were scattered up to
+~30 KB apart from each other and from the first batch, purely an artifact of
+gcc's default COMMON-symbol ordering, despite all being touched together on
+every WallRefresh column. All of these are defined directly in src/wl_draw.c
+(no extern-elsewhere complication), so tagging them `WOLF_COLHOT` looked like
+exactly the same zero-instruction-cost mechanism that landed the first batch's
+real win.
+
+Implemented: added `WOLF_COLHOT` to all 19 symbols above (`.wolf_col_hot`
+section grew 3620 -> 3684 bytes, still spanning the same two 2 KiB pages,
+`0xe24` -> `0xe64` per `v810-objdump -h`). Zero new instructions anywhere --
+purely a linker-placement change, same as the original WOLF_COLHOT commit.
+
+Measured (`bash bench/measure.sh`), and reconfirmed the direction twice by
+rebuilding both the unmodified baseline and the change back-to-back in the
+same session (this emulator is deterministic, so an exact-repeat check rules
+out run-to-run noise): baseline **508/1050 (20.64 fps)** both times;
+with the extended WOLF_COLHOT, **508/1042 (20.48 fps, -0.8%)** both times.
+Static count held flat (508 both ways) -- the loss is entirely in the
+movement run. Not investigated further given this pass's budget (would need
+per-PC data-penalty attribution before and after to isolate which of the 19
+newly-moved symbols is responsible, versus which pre-existing symbol got
+pushed further away as a side effect of the section growing by 64 bytes) --
+reverted (`git checkout -- src/wl_draw.c`), HEAD unchanged.
+
+**Lesson:** even a genuinely zero-added-instruction placement change is not
+automatically safe to assume a win -- grouping "these variables are read
+together in one function" is necessary but not sufficient; moving them can
+still worsen SOME OTHER access pattern (a different function's proximity to
+one of the same symbols, or a knock-on shift of whatever used to sit at that
+address) that a naive per-function view doesn't see. The first WOLF_COLHOT
+batch happening to land as a clean win doesn't generalize to "more of the
+same trick is more of the same win" without re-measuring each time, exactly
+like every code-size trick already documented in this file.
+
+**Lead 2: reorder HitVertWall/HitHorizWall's merge-check short-circuit chain
+-- checked, no case for a change found.** Both functions already check the
+cheapest field first (`lastside == N`, a single compare) before the more
+expensive `lastintercept`/`lasttilehit`/`lasttexture` comparisons, and the
+prior "Hit*Wall merge fast path split out" pass (see the 2026-07-22 DOS
+post-coalescing section above) already isolated this exact fast path into
+its own hot leaf. Given the post-coalescing scheme's own histogram (92% of
+wall-drawing WORD-work in runs of 2-5), most WallRefresh columns are
+non-first columns of a run and DO take the merge path, but the chain is
+already ordered to fail fast on the (less common but still frequent, one per
+run) miss case too -- no reordering candidate found that isn't already
+applied.
+
+**Lead 3: gcc-generated flag-stall pattern in the hot cluster -- not
+pursued.** The flag-use-stall profile section (still ~6.7% of a field) is
+dominated by the project's own hand-written .S files, which already apply
+the flag-neutral-filler trick deliberately. Finding a *specific, recurring*
+gcc-generated instance in C code worth a source-level reorder would need a
+disassembly-level sweep of the whole hot cluster's compiler output, which
+this pass's remaining budget didn't cover -- flagged as unstarted, not ruled
+out.
+
+**No milestone folder created** (nothing shipped, HEAD unchanged from
+`3412068`). **Best next lever:** the DRAM-data-penalty category has now had
+two placement attempts (one win, one small loss) and one costly-rewrite
+attempt (one big loss) -- diminishing returns on this specific angle without
+per-PC before/after attribution to actually see WHY a placement change wins
+or loses, rather than reasoning about it from the function-level view alone.
+`ScalePost_Build`'s 59.2% remains the largest single genuine-penalty source
+but is now known to need something smarter than either a placement tweak
+(texptr walks 64 bytes, doesn't fit in one page-adjacent group) or a copy
+loop (already shown to cost more than it saves) -- e.g. restructuring the
+stepper to consume texture bytes in one forward burst per post instead of a
+backward walk interleaved with dst writes, which is a genuine algorithm
+change to this project's highest-risk hot asm and deserves its own
+dedicated, carefully-scoped pass rather than a quick follow-on here.
