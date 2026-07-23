@@ -95,32 +95,40 @@ static void king_bg0_affine_apply(void)
     king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
                           KING_BGPRIO_HIDE, 1);
 
-    /* Hardware-legal -90-degree coefficients for the transposed+PACKED KRAM
-     * layout (see pcfx_kram.h's top comment for the full derivation) --
-     * REPLACES both the original pure horizontal-2:1-scale setup
-     * (A=0x0200,D=0x0100,B=C=0) and the intermediate fat-pixel transpose
-     * (A=0,B=0x0200,C=0x0100,D=0). BG0's width(512)/height(256) size
-     * registers (king_set_bg_size below) are UNCHANGED; only the four
-     * coefficient values moved. The former B=C=+1 axis swap had determinant
-     * -1: it is a reflection, outside KING's documented rotation times
-     * positive-scale coefficient family, and bands on real hardware.
+    /* Transpose-undo coefficients for the column-major PACKED KRAM layout
+     * (see pcfx_kram.h's top comment for the full derivation). This is the
+     * exact recipe libpcfx example 034_king_rotate_bisect uses, which is
+     * CONFIRMED on real PC-FX hardware. It supersedes the earlier
+     * emulator-derived C=-1 / cylinder / reversed-row scheme (commit
+     * 036430f), whose premise -- that the B=C=+1 matrix "bands on real
+     * hardware" because it is a reflection -- 034 disproves in practice.
+     * The Hudson HuC6272 manual (docs/C6272_English_Markdown) is the
+     * authority here over the pcfxemu sampler model.
      *
-     * Confirmed against the emulator's exact per-pixel sampling formula
-     * (pcfxemu/mednafen/pcfx/king.c, ROTCODE_PRE/ROTCODE_LOOP_* macros,
-     * ~line 2715): src_x=(A*dst_x+B*dst_y)/256, src_y=(C*dst_x+D*dst_y)/256,
-     * 8.8 fixed point. B=0x0100 (1.0): src_x = dst_y exactly, so EVERY
-     * byte of a KRAM word is sampled -- the word's high byte is display
-     * row 2k, its low byte row 2k+1 (byte parity from king.c ~line 2814:
-     * `>> (((new_x & 1) ^ 1) << 3)`, even src_x = high byte). The old
-     * 2.0 factor existed only to skip the duplicate byte of fat-pixel
-     * words; packed words have no duplicate byte to skip. C=0xff00 (-1.0)
-     * and center X=Y=127 give src_y=254-dst_x. FB_XOFFSET reverses the
-     * renderer's KRAM-row order to cancel that flip. Cylinder mode wraps
-     * dst_x=255's source row -1 to physical padding row 255. */
-    king_reg16(0x16, 0x0001);   /* BG0 cylinder (endless sub-screen) */
+     * KING's rotated CG fetch addresses the source row-major
+     * (addr = srcy*stride + srcx). Our framebuffer (and the title asset)
+     * is written column-major (word[x*stride + y>>1] = pixel(x,y)), so the
+     * raw fetch already transposes it: display (dst_x,dst_y) reads source
+     * pixel (col=srcy, row=srcx). A=0, B=+1, C=+1, D=0 gives srcx=dst_y and
+     * srcy=dst_x, i.e. col=dst_x, row=dst_y -- the transpose is undone
+     * exactly and the image is upright and unmirrored. The net screen->image
+     * map is [[C,D],[A,B]]; its determinant C*B - D*A = +1 (a -1 determinant
+     * is a reflection -- the mirrored/seam bug 034's README documents).
+     *
+     * B=0x0100 (1.0): src_x = dst_y exactly, so EVERY byte of a KRAM word is
+     * sampled -- the word's high byte is display row 2k, its low byte row
+     * 2k+1 (byte parity: even src_x = high byte). C=0x0100 (1.0): src_y =
+     * dst_x, so KRAM row = display column, 1:1. A=D=0 (pure coordinate swap).
+     * Center X=Y=127 matches 034; with A=D=0 and X0=Y0 the center is a no-op
+     * for this matrix, so it pivots the same as center 0. REG.16=0 selects
+     * transparent-paste out-of-area mode (034 + manual); no cylinder wrap is
+     * needed because col=dst_x maps all 256 columns 1:1. BG0's
+     * width(512)/height(256) size registers (king_set_bg_size below) are
+     * UNCHANGED. */
+    king_reg16(0x16, 0x0000);   /* transparent-paste outside the main screen */
     king_reg16(0x38, 0x0000);   /* A */
     king_reg16(0x39, 0x0100);   /* B */
-    king_reg16(0x3a, 0xff00);   /* C */
+    king_reg16(0x3a, 0x0100);   /* C */
     king_reg16(0x3b, 0x0000);   /* D */
     king_reg16(0x3c, 0x007f);   /* center X */
     king_reg16(0x3d, 0x007f);   /* center Y */
@@ -840,9 +848,9 @@ int WV_TitleShow(int steps)
     king_set_bat_cg_addr(KING_BG0, 0, 0);
     king_set_scroll(KING_BG0, 0, 0);
 
-    /* The title generator bakes columns in the same reversed physical-row
-     * order as the gameplay framebuffer, so use the same hardware-legal
-     * -90-degree matrix. */
+    /* The title generator bakes columns in the same plain column-major order
+     * as the gameplay framebuffer, so use the same transpose-undo matrix --
+     * the exact setup example 034 runs on real hardware. */
     king_bg0_affine_apply();
 
     for (int step = 1; step <= steps; step++)

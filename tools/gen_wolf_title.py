@@ -17,15 +17,16 @@ That is also the format platform/wolf_video.c's fade_yuv() operates on, so
 the title's fade-in/out is a per-pixel software ramp of this exact data,
 not a palette-index fade -- direct-color BG0 has no palette to fade.
 
-Storage order is column-major with columns reversed:
-word[((254-x)&255)*STRIDE+y]. KING addresses BG0 CG memory as physical
-row*stride + pixel regardless of the affine unit's coefficients. The
-reversal cancels WV_TitleShow's hardware-legal -90-degree affine matrix
-(src_x=dst_y, src_y=254-dst_x), just as FB_XOFFSET does for gameplay.
-STRIDE is 256 (one full KRAM row per column, matching KFB_ROW_WORDS) even
-though only 240 of it is real image data, so the output is a full 256x256
-words -- exactly one KFB_PAGE_WORDS buffer. Logical column 255 occupies
-physical padding row 255 and is reached through BG0 cylinder wrapping.
+Storage order: plain COLUMN-major, word[x*STRIDE+y]. KING addresses BG0 CG
+memory row-major (row*stride + pixel) regardless of the affine unit's
+coefficients, so a column-major asset read back through the transpose-undo
+matrix WV_TitleShow programs (src_x=dst_y, src_y=dst_x -- A=0,B=+1,C=+1,D=0)
+displays upright and unmirrored. That is the exact recipe libpcfx example
+034_king_rotate_bisect runs on real PC-FX hardware; FB_XOFFSET uses the same
+plain column-major order for gameplay. STRIDE is 256 (one full KRAM row per
+column, matching KFB_ROW_WORDS) even though only 240 of it is real image
+data, so the output is a full 256x256 words -- exactly one KFB_PAGE_WORDS
+buffer.
 
 Usage: gen_wolf_title.py --png assets/other/title.png --out-h H --out-bin BIN
 """
@@ -58,8 +59,7 @@ def main():
     px = im.load()
     out = bytearray()
     cache = {}
-    for physical_x in range(WIDTH):
-        x = (254 - physical_x) & 255
+    for x in range(WIDTH):
         for y in range(STRIDE):
             if y < HEIGHT:
                 rgb = px[x, y]
@@ -84,7 +84,7 @@ def main():
         f.write(f'#define WOLF_TITLE_BYTES  {len(out)}u\n\n')
         f.write('#endif\n')
 
-    print(f'title: {WIDTH}x{HEIGHT} (stride {STRIDE}, reversed-column-major) -> {len(out)} bytes '
+    print(f'title: {WIDTH}x{HEIGHT} (stride {STRIDE}, column-major) -> {len(out)} bytes '
           f'({len(cache)} unique colours) -> {a.out_h} + {a.out_bin}')
 
 

@@ -23,21 +23,20 @@
  * floor/ceiling zero-fill, sprites).
  *
  * Layout: logical pixel (x,y) lives at
- *      KRAM word  g_pcfx_fb_base + ((254-x)&255)*KFB_ROW_WORDS + (y>>1)
+ *      KRAM word  g_pcfx_fb_base + x*KFB_ROW_WORDS + (y>>1)
  *      byte       y even -> HIGH byte (bits 15:8), y odd -> LOW byte (7:0)
- * The byte order comes from the emulator's exact BGMODE_256 rotate-mode
- * sampler (pcfxemu/mednafen/pcfx/king.c ~line 2814):
- *      ze_cg = cgptr[(new_x >> 1) & 0x3] >> (((new_x & 1) ^ 1) << 3);
- * i.e. even src_x samples the high byte. The affine coefficients (regs
- * 0x38-0x3b, king_bg0_affine_apply() in wolf_video.c) are
- *      A=0, B=0x0100 (1.0), C=0xff00 (-1.0), D=0
+ * The byte order matches the BGMODE_256 rotate-mode CG fetch: even src_x
+ * samples the high byte. The affine coefficients (regs 0x38-0x3b,
+ * king_bg0_affine_apply() in wolf_video.c) are
+ *      A=0, B=0x0100 (1.0), C=0x0100 (1.0), D=0
  * so src_x = dst_y (every byte sampled — no more 2:1 skip; that was only
- * ever needed because fat pixels wasted the odd bytes) and src_y = 254-dst_x
- * with center X=Y=127. Reversing the renderer's physical KRAM-row index
- * cancels that second-axis flip. Unlike the old B=C=+1 coordinate swap,
- * this matrix has a positive determinant and is representable by real KING
- * silicon. BG0 cylinder mode wraps dst_x=255's source row -1 to row 255.
- * BG0's
+ * ever needed because fat pixels wasted the odd bytes) and src_y = dst_x
+ * (KRAM row = display column, 1:1). This is the exact transpose-undo matrix
+ * example 034_king_rotate_bisect runs on real PC-FX hardware; its net
+ * screen->image determinant is +1 (upright, unmirrored). It replaces the
+ * emulator-derived C=-1 / reversed-row / cylinder scheme (commit 036430f),
+ * whose "det -1 bands on hardware" premise 034 disproves -- the Hudson
+ * HuC6272 manual is the authority over the pcfxemu sampler here. BG0's
  * width(512)/height(256) size registers are still untouched: the row
  * stride stays KFB_ROW_WORDS (256) words, each column just uses words
  * 0..119 (240 rows / 2) of its row and leaves 120..255 as padding.
@@ -105,10 +104,10 @@ static inline uint32_t pcfx_fb_page_base(int page)
  * (wolf_video.c) tracks it explicitly. */
 uint32_t pcfx_fb_display_base(void);
 
-/* KRAM word offset of logical column x's row 0. The reverse physical-row
- * order cancels the -90-degree KING matrix's column-axis flip. The mask maps
- * logical column 255 to padding row 255 for BG0 cylinder-mode wrapping. */
-#define FB_XOFFSET(x)   (((254u - (unsigned)(x)) & 255u) * KFB_ROW_WORDS)
+/* KRAM word offset of logical column x's row 0 (column x IS physical KRAM
+ * row x under the column-major layout: the transpose-undo matrix maps display
+ * column dst_x 1:1 to source row dst_x). */
+#define FB_XOFFSET(x)   ((unsigned)(x) * KFB_ROW_WORDS)
 
 /* KRAM word address of the PAIR word holding logical pixel (x,y). */
 #define FB_PAIR_ADDR(x, y) (g_pcfx_fb_base + FB_XOFFSET(x) + ((unsigned)(y) >> 1))

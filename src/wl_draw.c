@@ -615,13 +615,12 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
         const int nwords = (row + 1) >> 1;      /* = viewheight/2 */
         const int pw = post->width;
         int i;
-        /* Consecutive logical columns run backward through physical KRAM rows
-         * (see FB_XOFFSET). Recompute the column base so the 254 -> 255
-         * cylinder-wrap discontinuity maps row 0 -> row 255 correctly. */
+        /* Consecutive columns are exactly KFB_ROW_WORDS apart under the
+         * column-major layout, so step the cursor address instead of redoing
+         * FB_XOFFSET's multiply per column. */
         for (i = 1; i < pw; i++)
         {
-            addr = g_pcfx_fb_base + FB_XOFFSET(px + i)
-                 + ((unsigned)row >> 1);
+            addr += KFB_ROW_WORDS;
             FB_at(addr, -1);
             ScalePost_Blast(s_postbuf, nwords);
         }
