@@ -17,17 +17,15 @@ That is also the format platform/wolf_video.c's fade_yuv() operates on, so
 the title's fade-in/out is a per-pixel software ramp of this exact data,
 not a palette-index fade -- direct-color BG0 has no palette to fade.
 
-Storage order: COLUMN-major (word[x*STRIDE+y]), not the row-major order a
-plain image decode gives you. KING addresses BG0 CG memory as
-x*stride + y regardless of the affine unit's coefficients -- x is always
-the primary stride multiplier in hardware (see pcfx_kram.h's packed
-framebuffer layout, which the game's own renderer relies on for exactly
-this reason: "KRAM word base + x*KFB_ROW_WORDS + ..."). An identity
-affine (src_x=dst_x, src_y=dst_y, see WV_TitleShow) over a ROW-major image
-therefore displays transposed/rotated -- confirmed visually before this
-was found. STRIDE is 256 (one full KRAM "row" per column, matching
-KFB_ROW_WORDS) even though only 240 of it is real image data, so the
-output is a full 256x256 words -- exactly one KFB_PAGE_WORDS buffer.
+Storage order is column-major with columns reversed:
+word[((254-x)&255)*STRIDE+y]. KING addresses BG0 CG memory as physical
+row*stride + pixel regardless of the affine unit's coefficients. The
+reversal cancels WV_TitleShow's hardware-legal -90-degree affine matrix
+(src_x=dst_y, src_y=254-dst_x), just as FB_XOFFSET does for gameplay.
+STRIDE is 256 (one full KRAM row per column, matching KFB_ROW_WORDS) even
+though only 240 of it is real image data, so the output is a full 256x256
+words -- exactly one KFB_PAGE_WORDS buffer. Logical column 255 occupies
+physical padding row 255 and is reached through BG0 cylinder wrapping.
 
 Usage: gen_wolf_title.py --png assets/other/title.png --out-h H --out-bin BIN
 """
@@ -60,7 +58,8 @@ def main():
     px = im.load()
     out = bytearray()
     cache = {}
-    for x in range(WIDTH):
+    for physical_x in range(WIDTH):
+        x = (254 - physical_x) & 255
         for y in range(STRIDE):
             if y < HEIGHT:
                 rgb = px[x, y]
@@ -85,7 +84,7 @@ def main():
         f.write(f'#define WOLF_TITLE_BYTES  {len(out)}u\n\n')
         f.write('#endif\n')
 
-    print(f'title: {WIDTH}x{HEIGHT} (stride {STRIDE}, column-major) -> {len(out)} bytes '
+    print(f'title: {WIDTH}x{HEIGHT} (stride {STRIDE}, reversed-column-major) -> {len(out)} bytes '
           f'({len(cache)} unique colours) -> {a.out_h} + {a.out_bin}')
 
 

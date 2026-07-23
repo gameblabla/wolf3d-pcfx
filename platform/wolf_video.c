@@ -95,13 +95,15 @@ static void king_bg0_affine_apply(void)
     king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
                           KING_BGPRIO_HIDE, 1);
 
-    /* 2026-07-21: axis-swap coefficients for the transposed+PACKED KRAM
+    /* Hardware-legal -90-degree coefficients for the transposed+PACKED KRAM
      * layout (see pcfx_kram.h's top comment for the full derivation) --
      * REPLACES both the original pure horizontal-2:1-scale setup
      * (A=0x0200,D=0x0100,B=C=0) and the intermediate fat-pixel transpose
      * (A=0,B=0x0200,C=0x0100,D=0). BG0's width(512)/height(256) size
      * registers (king_set_bg_size below) are UNCHANGED; only the four
-     * coefficient values moved.
+     * coefficient values moved. The former B=C=+1 axis swap had determinant
+     * -1: it is a reflection, outside KING's documented rotation times
+     * positive-scale coefficient family, and bands on real hardware.
      *
      * Confirmed against the emulator's exact per-pixel sampling formula
      * (pcfxemu/mednafen/pcfx/king.c, ROTCODE_PRE/ROTCODE_LOOP_* macros,
@@ -111,17 +113,17 @@ static void king_bg0_affine_apply(void)
      * row 2k, its low byte row 2k+1 (byte parity from king.c ~line 2814:
      * `>> (((new_x & 1) ^ 1) << 3)`, even src_x = high byte). The old
      * 2.0 factor existed only to skip the duplicate byte of fat-pixel
-     * words; packed words have no duplicate byte to skip. C=0x0100 (1.0):
-     * dst_x (the KRAM-row-select axis) advances the row index 1:1, as in
-     * the transpose step. A=D=0 (pure coordinate swap, not a signed
-     * rotation matrix -- chosen to exactly match the packed transposed
-     * write order the renderer uses). */
+     * words; packed words have no duplicate byte to skip. C=0xff00 (-1.0)
+     * and center X=Y=127 give src_y=254-dst_x. FB_XOFFSET reverses the
+     * renderer's KRAM-row order to cancel that flip. Cylinder mode wraps
+     * dst_x=255's source row -1 to physical padding row 255. */
+    king_reg16(0x16, 0x0001);   /* BG0 cylinder (endless sub-screen) */
     king_reg16(0x38, 0x0000);   /* A */
     king_reg16(0x39, 0x0100);   /* B */
-    king_reg16(0x3a, 0x0100);   /* C */
+    king_reg16(0x3a, 0xff00);   /* C */
     king_reg16(0x3b, 0x0000);   /* D */
-    king_reg16(0x3c, 0x0000);   /* center X */
-    king_reg16(0x3d, 0x0000);   /* center Y */
+    king_reg16(0x3c, 0x007f);   /* center X */
+    king_reg16(0x3d, 0x007f);   /* center Y */
 }
 
 /* Point BG0 (and its sub layer) at the pixel data for framebuffer `page` (0..2).
@@ -838,20 +840,10 @@ int WV_TitleShow(int steps)
     king_set_bat_cg_addr(KING_BG0, 0, 0);
     king_set_scroll(KING_BG0, 0, 0);
 
-    /* Identity affine (src_x=dst_x, src_y=dst_y) -- this image is a plain
-     * 1:1 256x240 raster, none of the packed-transpose trickery
-     * king_bg0_affine_apply() sets up for the game's own renderer. The
-     * rotation MICROPROGRAM stays exactly as king_video_init() left it
-     * (needed on real hardware regardless of the coefficients used, see
-     * that function's comment) -- only the coefficients themselves change. */
-    king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
-                          KING_BGPRIO_HIDE, 1);
-    king_reg16(0x38, 0x0100);   /* A */
-    king_reg16(0x39, 0x0000);   /* B */
-    king_reg16(0x3a, 0x0000);   /* C */
-    king_reg16(0x3b, 0x0100);   /* D */
-    king_reg16(0x3c, 0x0000);   /* center X */
-    king_reg16(0x3d, 0x0000);   /* center Y */
+    /* The title generator bakes columns in the same reversed physical-row
+     * order as the gameplay framebuffer, so use the same hardware-legal
+     * -90-degree matrix. */
+    king_bg0_affine_apply();
 
     for (int step = 1; step <= steps; step++)
     {
