@@ -18,9 +18,21 @@
 #ifndef PCFX_PRESENT_H
 #define PCFX_PRESENT_H
 
-/* Nonzero while a flip (+re-arm) is outstanding. Read by the inline gate below;
+/* Nonzero while a flip is outstanding. Read by the inline gate below;
  * written only by platform/wolf_video.c. */
 extern int g_pcfx_present_pend;
+
+/* Nonzero while the RAINBOW floor/ceiling layer wants its per-FIELD re-arm.
+ *
+ * The re-arm used to live behind g_pcfx_present_pend, inside the flip. That
+ * gate is a frame-rate gate, not a field-rate one: Wolf presents well under 60
+ * frames a second, so the HuC6271 was being re-armed only on the fields a flip
+ * happened to land in and left un-armed on all the others. It needs one arm per
+ * field (see rainbow_rearm() in wolf_video.c). So the poll now runs the
+ * field-rate work first and unconditionally, and this flag -- not the flip's --
+ * is what keeps the gate below cheap when there is nothing to do at all.
+ * doom-pcfx made the same split for its sky. */
+extern int g_pcfx_rainbow_pend;
 
 /* Execute any outstanding presentation step if the raster is in its window.
  * Cheap no-op when the raster is elsewhere. */
@@ -34,7 +46,7 @@ void pcfx_present_flush(void);
 /* The per-site gate: one load + branch when nothing is pending. */
 static inline void pcfx_present_tick(void)
 {
-    if (g_pcfx_present_pend)
+    if (g_pcfx_present_pend | g_pcfx_rainbow_pend)
         pcfx_present_poll();
 }
 

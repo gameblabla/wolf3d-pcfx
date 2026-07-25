@@ -90,7 +90,15 @@ int g_pcfx_present_pend;
  * So this must run once per displayed frame, not just at init -- called from
  * king_set_display_page() below, which executes on every flip. A one-shot
  * init-only write is what looked correct under pcfxemu but left BG0 zoomed/
- * scrambled on hardware. */
+ * scrambled on hardware.
+ *
+ * The caller (king_set_display_page) holds interrupts off across this whole
+ * sequence. 034 can leave it unguarded because it runs with no interrupt
+ * source at all; here it is eight KING select/data pairs executing 60 times a
+ * second with the tic IRQ live, over precisely the registers that decide
+ * whether BG0 is composited (REG.12) and how it is sampled (0x38-0x3d) --
+ * the same exposure pcfx.h documents for the page-routing and RAINBOW-arm
+ * sequences. */
 static void king_bg0_affine_apply(void)
 {
     king_set_bg_prio(KING_BGPRIO_0, KING_BGPRIO_HIDE, KING_BGPRIO_HIDE,
@@ -135,17 +143,77 @@ static void king_bg0_affine_apply(void)
     king_reg16(0x3d, 0x007f);   /* center Y */
 }
 
+/* ---- BG0 rotation microprogram, per displayed KRAM bank -------------------
+ * The 16 microprogram words are NOT two alternative programs. C6272_2 3.6.7.3:
+ * "Load the Bank A access microprogram into storage locations 0-7, and the Bank
+ * B access microprogram into storage locations 8-F... the BG plane processing
+ * section of HuC6272 independently accesses BOTH KRAM banks SIMULTANEOUSLY
+ * within one dot cycle", and "a Bank A microprogram directs access to Bank A
+ * KRAM, and a Bank B microprogram directs access to Bank B KRAM. The
+ * microprogram load location (Bank A/B) also defines the KRAM bank location
+ * (A/B) of the CG data for the BG plane whose access is directed by that
+ * microprogram data." Slot i is cycle i on bank A; slot 8+i is cycle i on
+ * bank B, and both run in the same cycle.
+ *
+ * For a rotated plane the schedule is fixed. C6272_2 3.6.7.4)(D): "Because the
+ * source-image coordinates are recalculated for every dot, EIGHT CG-data
+ * accesses must be described (all with offset 0)" -- eight, one per dot of the
+ * 8-dot basic cycle -- and Example 35 (3.6.8.4), which the manual calls "the
+ * only possible microprogram description for internal dot-sequential format",
+ * is eight BG0/ROT/direct/CG0 in ONE bank with NOP in the other. 3.6.8 adds
+ * "In all examples, the Bank A and Bank B descriptions can be interchanged":
+ * you pick the bank your CG data is in, you do not describe both.
+ *
+ * Filling all 16 slots with KING_CODE_ROTATE therefore describes SIXTEEN CG
+ * accesses for one rotated plane, two per dot, against both banks at once. That
+ * is not an expensive-but-valid schedule, it is a malformed one, and 3.6.7.4)(D)
+ * says the display will be incorrect when a rotated plane's microprogram
+ * conflicts. pcfxemu never sees it: king.c decodes only the 8 slots of the bank
+ * its CG base selects and otherwise uses the opcodes for a bus-contention
+ * model, so a 16-slot fill renders identically there.
+ *
+ * This port cannot commit to one bank statically: the three 0x10000-word
+ * framebuffers span words 0..0x2FFFF, so buffers 0 and 1 are in bank A and
+ * buffer 2 is in bank B (D17). Instead the (legal, 8-access) program is
+ * reloaded to target whichever bank the buffer being displayed lives in. That
+ * is 18 extra register writes on the flips that change bank, inside the vblank
+ * window the presenter already flips in -- 3.6.6 warns only that "the image is
+ * disturbed while MPSW is 0", which is exactly what vblank is for. */
+static int s_mprog_bank = -1;   /* bank the loaded rotation program targets */
+
+static void king_bg0_rotate_mprog(int bank)
+{
+    uint16_t prog[16];
+    for (int i = 0; i < 16; i++) prog[i] = KING_CODE_NOP;
+    for (int i = 0; i < 8; i++)  prog[(bank ? 8 : 0) + i] = KING_CODE_ROTATE;
+
+    /* REG.13/REG.14 may only be written with MPSW clear (3.6.7.3 steps 1-5). */
+    king_disable_microprogram();
+    king_write_microprogram(prog, 0, 16);
+    king_enable_microprogram();
+    s_mprog_bank = bank;
+}
+
 /* Point BG0 (and its sub layer) at the pixel data for framebuffer `page` (0..2).
- * CG base is in 1024-word units: 0/32/64. Buffer 2's base (word 0x10000) keeps
- * CG bit 17 clear, so the one programmed microprogram bank serves all three
- * buffers. */
+ * CG base is in 1024-word units (REG.20-REG.2B hold A10 and up; A0..A9 are
+ * implicitly zero -- C6272_1 3.3): 0/64/128, i.e. words 0/0x10000/0x20000. */
 static void king_set_display_page(int page)
 {
-    uint32_t cg = (uint32_t)page * (KFB_PAGE_WORDS / KRAM_CG_UNIT);
+    uint32_t base = pcfx_fb_page_base(page);
+    uint32_t cg   = base / KRAM_CG_UNIT;
+    int bank = (base & KRAM_BANK_WORDS) ? 1 : 0;   /* D17: 0x20000 = bank B */
+    uint32_t psw = pcfx_irq_save();
+
+    /* Re-aim the rotation program at this buffer's bank before pointing the
+     * fetch at it, so no raster is ever scheduled against the wrong bank. */
+    if (bank != s_mprog_bank)
+        king_bg0_rotate_mprog(bank);
+
     king_set_bat_cg_addr(KING_BG0, 0, cg);
     king_set_bat_cg_addr(KING_BG0SUB, 0, cg);
     /* Reassert every flip -- see king_bg0_affine_apply()'s comment above. */
     king_bg0_affine_apply();
+    pcfx_irq_restore(psw);
     s_display_buf = page;
 }
 
@@ -280,6 +348,37 @@ static void rainbow_rearm(void)
     pcfx_irq_restore(psw);
 }
 
+/* Per-field re-arm gate (pcfx_present.h contract). The floor/ceiling layer is
+ * always composited in this port, so this is armed once at init and stays set.
+ * See pcfx_present.h for why it exists separately from g_pcfx_present_pend. */
+int g_pcfx_rainbow_pend;
+
+/* The window in which an arm is both safe and effective: from the raster at
+ * which this field's transfer has finished, to the end of the field. Both
+ * bounds are doom-pcfx's, settled on the same silicon. */
+#define RAINBOW_RESTART_RASTER    248u
+#define RAINBOW_REARM_LAST_RASTER 261u
+
+/* Exactly one arm per field: none leaves the layer undecoded for that field,
+ * two costs KRAM bandwidth in vblank for nothing. The flag is set when an arm
+ * goes out and cleared the next time the raster is seen inside the visible
+ * area, which is what marks the start of a new field. Never spins -- it is
+ * called from the render-phase poll sites, where blocking would cost frame
+ * time; a field whose window is missed simply goes un-armed. */
+static int s_rb_armed_field = 0;
+
+static void rainbow_poll_rearm(unsigned raster)
+{
+    if (raster < RAINBOW_RESTART_RASTER) {
+        s_rb_armed_field = 0;         /* visible area: a new field has begun */
+        return;
+    }
+    if (s_rb_armed_field || raster > RAINBOW_REARM_LAST_RASTER)
+        return;
+    rainbow_rearm();
+    s_rb_armed_field = 1;
+}
+
 /* Program RAINBOW's ceiling/floor colors for the current level. Cheap (two
  * VCE palette writes) -- call whenever the ceiling color changes, not
  * per-frame. `ceil_idx`/`floor_idx` are indices into the normal 0..255 game
@@ -369,6 +468,8 @@ static void rainbow_init(void)
     tetsu_set_palette(RB_PAL(0), 0x0088);   /* index 0 = RAINBOW's own transparent key; neutral */
     upload_rainbow_palette();   /* s_rainbow_fade starts at 0 -- programs both entries black */
     rainbow_rearm();   /* arm the first field; pcfx_present_poll() re-arms every field after */
+    s_rb_armed_field = 1;
+    g_pcfx_rainbow_pend = 1;   /* open the per-field re-arm gate (pcfx_present.h) */
 }
 
 /* ------------------------------------------------- deferred presentation --
@@ -400,24 +501,34 @@ static void rainbow_init(void)
  * everywhere and duplicating this body's code size at). */
 static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
 {
+    unsigned r;
+
+    if (!(g_pcfx_present_pend | g_pcfx_rainbow_pend))
+        return;
+
+    r = pcfx_tetsu_raster_stable();
+
+    /* Field-rate work FIRST and independently of the flip: the RAINBOW decode
+     * must be armed once per field (see rainbow_rearm), and hanging it off the
+     * flip armed it only once per PRESENTED FRAME. Wolf runs well below 60 fps,
+     * so most fields went un-armed. */
+    if (g_pcfx_rainbow_pend)
+        rainbow_poll_rearm(r);
+
     if (!g_pcfx_present_pend)
         return;
-    {
-        unsigned r = pcfx_tetsu_raster_stable();
-        /* Act only inside [240..258]: pure vblank, already past the VDCs'
-         * common SATB-latch boundary, so the flip and the weapon/text
-         * uploads below are tear-safe with no in-body spin needed. Frames
-         * that never see the raster in this window before pend is checked
-         * again fall through to pcfx_present_flush()'s bounded busy-wait. */
-        if (r < 240u || r > 258u)
-            return;
-    }
+
+    /* Act only inside [240..258]: pure vblank, already past the VDCs'
+     * common SATB-latch boundary, so the flip and the weapon/text
+     * uploads below are tear-safe with no in-body spin needed. Frames
+     * that never see the raster in this window before pend is checked
+     * again fall through to pcfx_present_flush()'s bounded busy-wait. */
+    if (r < 240u || r > 258u)
+        return;
 
     king_set_display_page(s_pend_buf);
     s_pend_buf = -1;
     g_pcfx_present_pend = 0;
-
-    rainbow_rearm();         /* re-arm RAINBOW's floor/ceiling decode for the next field */
 
     pcfx_weapon_present();
     pcfx_text_flush();
@@ -658,8 +769,12 @@ static void king_video_init(void)
     tetsu_init();
 
     king_set_bg_mode(KING_BGMODE_256_PAL, 0, 0, 0); /* 8bpp BG0 */
-    /* BG0 source is 512px wide x 256 tall; the affine matrix scales it 2:1
-     * horizontally to the 256px display (maka_apple technique). */
+    /* BG0 plane is 512 px wide x 256 tall -- 256 KRAM words per plane row,
+     * which is KFB_ROW_WORDS (see pcfx_kram.h). Argument order is
+     * (bg, h, w, sub_h, sub_w). The transpose-undo matrix below only ever
+     * addresses source column dst_y (<= 239) and source row dst_x (<= 255),
+     * so the plane is comfortably larger than the sampled region; this is the
+     * geometry maka_apple_pcfx_project runs on real hardware. */
     king_set_bg_size(KING_BG0, KING_BGSIZE_256, KING_BGSIZE_512,
                           KING_BGSIZE_256, KING_BGSIZE_512);
     king_set_scroll(KING_BG0, 0, 0);
@@ -669,36 +784,23 @@ static void king_video_init(void)
      * rainbow_init() (called from WV_Init(), after this) -- no ADPCM. */
     king_set_kram_pages(0, 0, 0, 0);
 
-    /* Microprogram: the KING "Plane rotation microprogram" per the hardware
-     * spec (king.txt) is EIGHT 0x0020 ("process rotation", offset 0) opcodes
-     * filling bank A (slots 0-7) -- NOT `ROTATE | BG0_CG_offset` (which was
-     * this file's previous program: 0x20,0x21,0x22,0x23). That OR'd form only
-     * "worked" under pcfxemu, which keys affine purely off the priority-reg
-     * rotate bit and ignores the microprogram opcodes; real silicon's KING
-     * fetch engine is microcoded and needs the exact rotation program, or BG0
-     * comes out zoomed/scrambled (confirmed on real PC-FXGA hardware by the
-     * maka_apple_pcfx_project tank3d renderer -- see
-     * hardware_bringup/PCFXEMU_ACCURACY_FIXES.md item 2 in that project).
+    /* Microprogram: eight ROTATE ("process rotation", direct CG, offset 0)
+     * opcodes in the bank holding the displayed buffer, NOP everywhere else --
+     * C6272_2 Example 35, which the manual calls the ONLY possible description
+     * for an internal-dot rotated plane. king_bg0_rotate_mprog() above owns the
+     * program and its full derivation, including why the previous all-16-slot
+     * KING_CODE_ROTATE fill is malformed rather than merely expensive. Loaded
+     * here for bank A (the buffer king_set_display_page(0) selects at the
+     * bottom of this function); flips into bank B reload it.
      *
-     * Slots 0-7 are fetch bank A (CG base bit 17 clear), slots 8-15 bank B
-     * (bit 17 set), and the program is MIRRORED into both. It used to zero
-     * slots 8-15 on the claim that every buffer's CG base stays below word
-     * 0x20000 -- which is not true here: framebuffer 2 starts at exactly word
-     * 0x20000 (3 x KFB_PAGE_WORDS = 0x30000 total, see pcfx_kram.h), so bit 17
-     * is set for one buffer in three and bank B IS selected every third flip.
-     * That is the same defect maka/tank3d hit (only bank A programmed, their
-     * buffer-2 frames blank on hardware), and zero is not even an inert value
-     * to leave behind: the NOP bit is bit 0, so 0 is KING_CODE_BG0_CG_0, a
-     * live fetch opcode. Unprogrammed bank B therefore scheduled eight
-     * redundant BG0 CG+0 fetches per cycle group against the K-BUS instead of
-     * running the rotation program the affine display fetch needs. pcfxemu
-     * hides all of it: it keys affine off the priority register's rotate bit
-     * and never decodes these opcodes. */
-    static uint16_t microprog[16];
-    for (int i = 0; i < 16; i++) microprog[i] = KING_CODE_ROTATE;
-    king_disable_microprogram();
-    king_write_microprogram(microprog, 0, 16);
-    king_enable_microprogram();
+     * Note this is also NOT `ROTATE | BG0_CG_offset` (an even older form in
+     * this file: 0x20,0x21,0x22,0x23). 3.6.7.2 requires offset 0 on a rotated
+     * plane, and that OR'd form only "worked" under pcfxemu, which keys affine
+     * purely off the priority-reg rotate bit; real silicon's KING fetch engine
+     * needs the exact rotation program or BG0 comes out zoomed/scrambled
+     * (confirmed on real PC-FXGA hardware by the maka_apple_pcfx_project tank3d
+     * renderer -- see hardware_bringup/PCFXEMU_ACCURACY_FIXES.md item 2 there). */
+    king_bg0_rotate_mprog(0);
 
     /* BG0 priority/rotate-enable + the A/B/C/D/center affine coefficients
      * (regs 0x38-0x3d). This must also be reasserted every displayed frame,
@@ -755,13 +857,24 @@ void WV_Init(void)
     pcfx_text_init();      /* two-VDC 256-colour BG font/HUD tiles (over the scene) */
 
     /* Layer order (high wins): VDC BG font+HUD tiles(7) > VDC weapon sprites(6)
-     * > KING scene BG0(5) > RAINBOW floor/ceiling(4). BG0's palette index 0 is
-     * the color-key: wherever the wall renderer leaves a column's floor/
-     * ceiling rows untouched (see KingClear() in src/wl_draw.c), RAINBOW shows
-     * through instead of costing a KRAM write. bg_depth = spr_depth = 256 puts
-     * picture_mode in both-combine mode: both VDCs combine into 8bpp BG font/
-     * HUD tiles (pcfx_text.c) AND 8bpp weapon sprites (pcfx_weapon.c). */
-    tetsu_set_priorities(7, 6, 5, 0, 0, 0, 4);
+     * > KING scene BG0(5) > unused KING BG1/2/3(4/3/2) > RAINBOW
+     * floor/ceiling(1). BG0's palette index 0 is the color-key: wherever the
+     * wall renderer leaves a column's floor/ceiling rows untouched (see
+     * KingClear() in src/wl_draw.c), RAINBOW shows through instead of costing a
+     * KRAM write. bg_depth = spr_depth = 256 puts picture_mode in both-combine
+     * mode: both VDCs combine into 8bpp BG font/HUD tiles (pcfx_text.c) AND
+     * 8bpp weapon sprites (pcfx_weapon.c).
+     *
+     * Every plane gets a DISTINCT priority. This used to be
+     * (7,6,5,0,0,0,4) -- BG1, BG2 and BG3 all sharing 0 -- which C6261 R08-R09
+     * explicitly forbids ("Assign each plane a unique 3-bit priority from 0
+     * through 7... Do not assign the same value to multiple planes"). Priority
+     * 0 is not "off" either, it is merely the bottom of the stack; the
+     * documented per-plane hide is the CR plane-enable bit, which
+     * tetsu_set_video_mode below already clears for BG1/BG2/BG3. doom-pcfx
+     * traced a real-hardware compositing artefact to exactly this call shape
+     * (its commit be2e9fc) and settled on the same 7/6/5/4/3/2/1 ladder. */
+    tetsu_set_priorities(7, 6, 5, 4, 3, 2, 1);
     tetsu_set_video_mode(TETSU_LINES_262, 0, TETSU_DOTCLOCK_5MHz,
                               TETSU_COLORS_256, TETSU_COLORS_256,
                               1, 1, 1, 0, 0, 0, 1);  /* bg7up + spr7up + rainbow on */
@@ -953,9 +1066,11 @@ void WV_TitleHide(int steps)
      * zero both back to index 0 before the packed 8bpp interpretation of
      * those same bytes can be read as stray garbage by anything. Safe to
      * do even when !s_title_ready -- both buffers are the boot-time
-     * all-zero state already, so this is a harmless no-op fill then. */
-    king_kram_write_addr(0);
-    king_kram_fill(0, 2u * KFB_PAGE_WORDS);
+     * all-zero state already, so this is a harmless no-op fill then.
+     * king_kram_fill_at, not the bare king_kram_fill: 2 x KFB_PAGE_WORDS is
+     * exactly bank A, and the write cursor's auto-increment must never be
+     * asked to carry past word 0x20000 (pcfx.h). */
+    king_kram_fill_at(0, 0, 2u * KFB_PAGE_WORDS);
 
     king_set_bg_mode(KING_BGMODE_256_PAL, 0, 0, 0);
     king_set_bg_size(KING_BG0, KING_BGSIZE_256, KING_BGSIZE_512,

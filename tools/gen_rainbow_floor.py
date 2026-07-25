@@ -24,6 +24,7 @@ Block wire format (RAINBOW_Accurate_DecodeBlock):
   0xF3                    block_type (plt_shift=1 -> 7-bit index, 1-bit run ctl)
   size_hi size_lo         big-endian; encodes (payload_bytes + 2)
   <payload>                payload_bytes of RLE data
+  <8 zero bytes>           BLOCK_PAD, see below
 
 RLE payload, per 256px scanline run using index `idx` (0..127):
   boot = idx << 1               (LSB=0 selects "expand" run-length mode)
@@ -49,6 +50,27 @@ HORIZON = 122                 # dark grey (ceiling) rows 0-121, light grey
 CEIL_IDX = 1
 FLOOR_IDX = 2
 
+# Dummy data between blocks. C6272_2 3.4.2 ("Dummy data") says to insert the
+# specified dummy words at stream boundaries and warns they count toward the
+# KRAM address, but does not give a count. doom-pcfx settled the count from a
+# retail source rather than by inference: Team Innocent's live RAINBOW stream in
+# KRAM (save state, KING.RAINBOWKRAMA = 0x227FF, KRAM_Mode = 1, BlockCount = 15)
+# carries exactly four zero words after EVERY block, in all 45 blocks of the
+# three frames resident at the time. The HuC6271 needs them to flush its input
+# buffer between blocks.
+#
+# We were emitting none, and the symptom is exactly what doom-pcfx's sky showed
+# before its own fix (its commit a1ca195): the layer decodes its first strip or
+# so and then desynchronises, so most of the screen never gets filled. pcfxemu
+# never reproduces it -- RAINBOW_Accurate_DecodeBlock rescans for the next 0xFF
+# marker byte at the start of every block, so it simply skips whatever sits
+# between them and an unpadded stream parses identically there.
+#
+# Block starts stay word-aligned with the pad, which is the other retail
+# invariant (0 odd block offsets in 1380 measured blocks): the advance from one
+# block start to the next is 4 header + 48 payload + 8 pad = 60 bytes, even.
+BLOCK_PAD = b"\x00" * 8
+
 
 def row_run(idx):
     return bytes([(idx << 1) & 0xFF, 0xFF, 0x00])
@@ -59,7 +81,8 @@ def build_block(first_row):
     for r in range(first_row, first_row + BLOCK_LINES):
         payload += row_run(CEIL_IDX if r < HORIZON else FLOOR_IDX)
     size_field = len(payload) + 2
-    return bytes([0xFF, 0xF3, (size_field >> 8) & 0xFF, size_field & 0xFF]) + bytes(payload)
+    return (bytes([0xFF, 0xF3, (size_field >> 8) & 0xFF, size_field & 0xFF])
+            + bytes(payload) + BLOCK_PAD)
 
 
 def main():
