@@ -102,6 +102,17 @@
 #define LSM_X   WL_SX(85)
 #define LSM_Y   WL_SY(55)
 #define LSM_W   WL_SX(175)
+/* Gutter between the window's left edge and the slot boxes -- the DOS build's
+ * gun-cursor column. Kept as a constant of its own because PrintLSEntry used
+ * to read it out of LSItems.indent, which DrawMenu overwrites (see
+ * DrawLoadSaveScreen): the first paint of an entry landed 19 pixels right of
+ * every later one, and since this port's glyph renderer does not paint a
+ * background the two copies stayed on screen on top of each other. */
+#define LSM_INDENT      WL_SX(24)
+#define LSM_ENTRY_X     (LSM_X + LSM_INDENT)          /* slot box left edge  */
+#define LSM_ENTRY_W     (LSM_W - LSM_INDENT - 15)     /* slot box width      */
+#define LSM_ENTRY_Y(w)  (LSM_Y + (w) * 13)            /* slot box top        */
+#define LSM_ENTRY_H     11
 /* Sized from the slot count, not the DOS build's literal ten. With three
  * slots the old 10*13+10 drew a window 91 pixels taller than its contents --
  * an empty box hanging down over the mouse-back graphic at the bottom of the
@@ -172,6 +183,10 @@ void DrawPicCentered(int y,int chunknum);
  * floated 56 pixels short of the bottom, and once the load/save window shrank
  * to three slots it stopped being hidden behind it. */
 void DrawMouseBack(void);
+/* Menu heading: the banner pic if the boot pack has it, otherwise `caption`
+ * drawn with the baked font. See the definition -- this port bakes none of the
+ * control-panel pics, so in practice it is always the caption. */
+void DrawMenuTitle(int chunknum,const char *caption);
 void DrawWindow(int x,int y,int w,int h,int wcolor);
 void DrawOutline(int x,int y,int w,int h,int color1,int color2);
 void WaitKeyUp(void);

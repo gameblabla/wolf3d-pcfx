@@ -1339,17 +1339,50 @@ DrawLoadSaveScreen (int loadsave)
     DrawStripes (10);
 
     //
-    // Title banner. The DOS build hardcoded x=60, which centres a 200-wide pic
-    // on a 320-wide screen; on this port's 256-wide plane the same literal
-    // pushes it off the right edge. Centre it from the pic's own width, so it
-    // stays centred whatever art is in the boot pack.
+    // Title. The DOS build hardcoded VWB_DrawPic(60, 0, ...), which centres a
+    // 200-wide banner on a 320-wide screen and runs off a 256-wide one -- and
+    // in this port draws nothing at all, because the banner is not among the
+    // pics the boot pack bakes. DrawMenuTitle centres whichever it has.
     //
-    DrawPicCentered (0, loadsave ? C_SAVEGAMEPIC : C_LOADGAMEPIC);
+    DrawMenuTitle (loadsave ? C_SAVEGAMEPIC : C_LOADGAMEPIC,
+                   loadsave ? STR_SG : STR_LG);
+
+    //
+    // This screen lays itself out; DrawMenu must NOT be called on it.
+    //
+    // DrawMenu is this port's replacement for the DOS item renderer and it is
+    // a LAYOUT pass as well as a paint: it measures the widest item string,
+    // overwrites item_i->x/y/indent to centre the block, and paints its own
+    // BKGDCOLOR panel and outline behind it. That is right for the menus whose
+    // items are strings, and wrong here, because the load/save "items" carry
+    // no strings at all -- the slot boxes are drawn by PrintLSEntry, at the
+    // LSM_* coordinates. Calling it produced both faults on this screen:
+    //
+    //   - maxw came out 0 for three empty items, so it painted a 20x49 panel
+    //     centred at (118,106) -- the empty box that appeared to float below
+    //     the window, unrelated to anything;
+    //   - it set LSItems.indent = 0, so every PrintLSEntry after it drew 19
+    //     pixels left of the ones DrawLoadSaveScreen had already drawn.
+    //
+    // So set the layout the cursor code needs directly. HandleMenu positions
+    // the cursor from item_i->x/y (basey = y - 2), which is what LSM_X/LSM_Y
+    // mean here; indent is restored for any other reader of the struct.
+    //
+    LSItems.x      = LSM_X;
+    LSItems.y      = LSM_Y;
+    LSItems.indent = LSM_INDENT;
+
+    /* DrawMenu also used to leave these set; the sibling screens that lay
+     * themselves out (DrawCtlScreen, DrawCustomScreen) set them by hand for
+     * the same reason -- US_CPrintLine centres on WindowX/WindowW. */
+    WindowX = 0;
+    WindowY = 0;
+    WindowW = screenWidth;
+    WindowH = screenHeight;
 
     for (i = 0; i < MaxSaveGames; i++)
         PrintLSEntry (i, TEXTCOLOR);
 
-    DrawMenu (&LSItems, &LSMenu[0]);
     VW_UpdateScreen ();
     MenuFadeIn ();
     WaitKeyUp ();
@@ -1364,10 +1397,21 @@ void
 PrintLSEntry (int w, int color)
 {
     SETFONTCOLOR (color, BKGDCOLOR);
-    DrawOutline (LSM_X + LSItems.indent, LSM_Y + w * 13, LSM_W - LSItems.indent - 15, 11, color,
-                 color);
-    PrintX = LSM_X + LSItems.indent + 2;
-    PrintY = LSM_Y + w * 13 + 1;
+
+    /* Wipe the box interior first. The DOS renderer painted each glyph cell
+     * with the font's BACK colour as it went, so redrawing an entry replaced
+     * whatever was under it; this port's VWB_DrawPropString (id_vh.c) plots
+     * only the set pixels and leaves the rest alone, so without this every
+     * repaint -- and TrackWhichGame repaints two entries on every cursor move
+     * -- welds the new text on top of the old. That is what turned "- empty -"
+     * into "- empbmpty -": one copy in TEXTCOLOR and one in HIGHLIGHT, still
+     * both on screen. It also matters for a slot whose name gets shorter. */
+    VWB_Bar (LSM_ENTRY_X + 1, LSM_ENTRY_Y(w) + 1, LSM_ENTRY_W - 1, LSM_ENTRY_H - 1, BKGDCOLOR);
+
+    DrawOutline (LSM_ENTRY_X, LSM_ENTRY_Y(w), LSM_ENTRY_W, LSM_ENTRY_H, color, color);
+
+    PrintX = LSM_ENTRY_X + 2;
+    PrintY = LSM_ENTRY_Y(w) + 1;
     fontnumber = 0;
 
     if (SaveGamesAvail[w])
@@ -2769,6 +2813,46 @@ DrawPicCentered (int y, int chunknum)
     if (x < 0)
         x = 0;
     VWB_DrawPic (x, y, chunknum);
+}
+
+
+/* A menu screen's title banner, with a text fallback.
+ *
+ * None of the control-panel pics (gfxv_wl6.h chunks 3..42 -- the banners, the
+ * gun cursor, the mouse-back strip) are in this port's boot pack: it bakes
+ * L_GUYPIC..L_BJWINSPIC and the HUD icons and nothing else (tools/
+ * wolf_assets.py LUMP_PICS/ICON_PICS), because the resident arenas are within
+ * ~15 KB of full. So VWB_DrawPic on any of them reads width 0 out of pictable
+ * and silently draws nothing, and the load/save screen came up with an empty
+ * black stripe where its heading should be.
+ *
+ * Rather than grow the asset budget for two banners, draw the heading with the
+ * font that IS baked, centred in the stripe DrawStripes(10) just painted. If
+ * the pics are ever added this picks them up again with no further change. */
+void
+DrawMenuTitle (int chunknum, const char *caption)
+{
+    word w, h;
+
+    if (pictable[chunknum - STARTPICS].width)
+    {
+        DrawPicCentered (0, chunknum);
+        return;
+    }
+
+    fontnumber = 1;
+    SETFONTCOLOR (READHCOLOR, 0);
+    VW_MeasurePropString (caption, &w, &h);
+    PrintX = ((int)screenWidth - (int)w) / 2;
+    if (PrintX < 0)
+        PrintX = 0;
+    /* Centred in the stripe's upper band -- DrawStripes puts a STRIPE-coloured
+     * rule at y + WL_SY(22), so stay above that. */
+    PrintY = 10 + (WL_SY(22) - (int)h) / 2;
+    if (PrintY < 10)
+        PrintY = 10;
+    US_Print (caption);
+    SETFONTCOLOR (TEXTCOLOR, BKGDCOLOR);
 }
 
 
