@@ -24,6 +24,7 @@
 
 #include "pcfx.h"
 #include "pcfx_kram.h"
+#include "pcfx_mappack.h"   /* wolf_cd_read_kram: this port's CD -> KRAM primitive */
 #include "pcfx_present.h"
 #include "pcfx_weapon.h"
 #include "pcfx_text.h"
@@ -250,25 +251,33 @@ static void rainbow_hw_setup(void)
 static void rainbow_load_floor_cd(void)
 {
     unsigned bytes = (WOLF_RAINBOW_FLOOR_BYTES + 2047u) & ~2047u;  /* whole CD sectors */
-    king_set_page_setting_raw(KING_PAGES_STEADY | KPS_SCSI1);  /* SCSI DMA -> page 1 */
-    eris_cd_read_kram(BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN,
-                       WOLF_RAINBOW_FLOOR_KRAM_WORD, bytes);
-    eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine */
-    king_set_page_setting_raw(KING_PAGES_STEADY);   /* SCSI back to page 0 */
+    /* KING SCSI DMA into KRAM page 1; wolf_cd_read_kram() owns the page
+     * routing, the D31 verification page bit and the CD-DA notify. */
+    wolf_cd_read_kram(BINARY_LBA_SRC_GENERATED_WOLF_RAINBOW_FLOOR_BIN,
+                      WOLF_RAINBOW_FLOOR_KRAM_WORD, bytes, 1);
 }
 
 /* Arm the RAINBOW decode for one field (KING regs 0x40..0x44). Must be
  * called every field or the transfer state can drift (mirrors doom-pcfx's
  * rainbow_rearm() / "start_rainbow_frame"); cheap -- six register writes,
- * not per-pixel. */
+ * not per-pixel.
+ *
+ * Interrupt-atomic. Six unguarded select/data pairs run 60 times a second
+ * with the tic IRQ live is a standing ~1 ms window over exactly the registers
+ * that decide how much of the floor appears: 0x43 is the 5-bit BLOCK COUNT (a
+ * corrupted value decodes fewer strips, so the image stops partway), 0x42 the
+ * start raster, 0x41 the source address. doom-pcfx's sky hit precisely this;
+ * none of it reproduces on pcfxemu, which performs KING accesses atomically. */
 static void rainbow_rearm(void)
 {
+    uint32_t psw = pcfx_irq_save();
     king_reg16(0x40, 0x0000);
     king_reg32(0x41, (uint32_t)WOLF_RAINBOW_FLOOR_KRAM_WORD);
     king_reg16(0x42, (uint16_t)WOLF_RAINBOW_FLOOR_TRANSFER_START);
     king_reg16(0x43, (uint16_t)WOLF_RAINBOW_FLOOR_BLOCK_COUNT);
     king_reg16(0x44, 0x0000);
     king_reg16(0x40, 0x0001);
+    pcfx_irq_restore(psw);
 }
 
 /* Program RAINBOW's ceiling/floor colors for the current level. Cheap (two
@@ -608,7 +617,44 @@ void WV_FadeTo(int target_fade, int steps)
 /* -------------------------------------------------------------- init ------- */
 static void king_video_init(void)
 {
-    king_init();
+    /* KRAM MODE (KING REG.61) -- must be programmed after reset and BEFORE any
+     * KRAM access, so this precedes king_init() (which is itself a KRAM
+     * access). C6272_1 2.1 step 3; REG.61 is a single 16-bit cell, D15..D1
+     * unused, D0 = MOD (0 = 1-Mbit, 1 = 4-Mbit).
+     *
+     * Nothing in this port ever wrote it, so the console kept whatever the
+     * retail BIOS left -- and the doom-pcfx 2026-07-24 hardware burns showed
+     * that is 1-MBIT mode. In 1-Mbit mode (Hudson map figure c260c7b9 in
+     * libpcfx docs/KING_REGS.md) only words 0x00000..0x0FFFF of each bank are
+     * SOLID; 0x10000..0x1FFFF is the DOTTED optional-expansion half and reads
+     * back as open bus 0x5555, and 1.3 requires every REG.0F page selector to
+     * be zero, so page routing silently does nothing.
+     *
+     * This port's KRAM map does not survive that. Framebuffer 1 sits at word
+     * 0x10000 -- entirely inside the dead half. The CD->RAM DMA bounce window
+     * at 0x30000 (pcfx_mappack.c) is in bank B's dead half. And the RAINBOW
+     * floor stream and the ADPCM sound bank both live on page 1, which in
+     * 1-Mbit mode is not a place: their writes land back in page 0, i.e. on
+     * top of the framebuffers. None of it reports an error.
+     *
+     * 4-Mbit mode (figure 61476210) makes all of it real: 2 pages x 262144
+     * words = 1 MB, per page bank A = 0x00000..0x1FFFF and bank B =
+     * 0x20000..0x3FFFF, every 64K block solid, page selectors live. It is not
+     * a speed trade -- libpcfx example 024 swept REG.61 on real hardware
+     * against a fixed BG schedule and timed 30720 CPU->KRAM halfwords at
+     * 26038/26035/26033/26032 ticks for $61 = 0/1/2/3, a 0.023% spread with no
+     * bit-0 structure, on a bench that separates microprogram variants by 10%.
+     * It is a capacity knob, and the capacity is what buys the speed here:
+     * every resident KRAM asset replaces a CD read costing tens of ms.
+     *
+     * Interrupt-atomic like every other KING select/data pair (pcfx.h). */
+    {
+        uint32_t psw = pcfx_irq_save();
+        king_set_kram_mode(1);          /* 1 = 4-Mbit: 2 pages x 262144 words */
+        pcfx_irq_restore(psw);
+    }
+
+    king_init();        /* clears all 4 half-pages -- only reaches them in 4-Mbit */
     tetsu_init();
 
     king_set_bg_mode(KING_BGMODE_256_PAL, 0, 0, 0); /* 8bpp BG0 */
@@ -633,12 +679,23 @@ static void king_video_init(void)
      * comes out zoomed/scrambled (confirmed on real PC-FXGA hardware by the
      * maka_apple_pcfx_project tank3d renderer -- see
      * hardware_bringup/PCFXEMU_ACCURACY_FIXES.md item 2 in that project).
-     * Bank B (slots 8-15) is left NOP: king_set_display_page() keeps every
-     * buffer's CG base below word 0x20000 (bit 17 clear), so only bank A is
-     * ever selected. */
+     *
+     * Slots 0-7 are fetch bank A (CG base bit 17 clear), slots 8-15 bank B
+     * (bit 17 set), and the program is MIRRORED into both. It used to zero
+     * slots 8-15 on the claim that every buffer's CG base stays below word
+     * 0x20000 -- which is not true here: framebuffer 2 starts at exactly word
+     * 0x20000 (3 x KFB_PAGE_WORDS = 0x30000 total, see pcfx_kram.h), so bit 17
+     * is set for one buffer in three and bank B IS selected every third flip.
+     * That is the same defect maka/tank3d hit (only bank A programmed, their
+     * buffer-2 frames blank on hardware), and zero is not even an inert value
+     * to leave behind: the NOP bit is bit 0, so 0 is KING_CODE_BG0_CG_0, a
+     * live fetch opcode. Unprogrammed bank B therefore scheduled eight
+     * redundant BG0 CG+0 fetches per cycle group against the K-BUS instead of
+     * running the rotation program the affine display fetch needs. pcfxemu
+     * hides all of it: it keys affine off the priority register's rotate bit
+     * and never decodes these opcodes. */
     static uint16_t microprog[16];
-    for (int i = 0; i < 8; i++) microprog[i] = KING_CODE_ROTATE;
-    for (int i = 8; i < 16; i++) microprog[i] = 0;
+    for (int i = 0; i < 16; i++) microprog[i] = KING_CODE_ROTATE;
     king_disable_microprogram();
     king_write_microprogram(microprog, 0, 16);
     king_enable_microprogram();
@@ -657,11 +714,16 @@ static void king_video_init(void)
                               TETSU_COLORS_256, TETSU_COLORS_16,
                               1, 0, 1, 0, 0, 0, 0);
 
-    /* Clear all three framebuffers (words 0..0x17FFF) to index 0. The KRAM
-     * write cursor auto-increments within a 0x20000-word half, so one run
-     * covers them. */
-    king_kram_write_addr(0);
-    king_kram_fill(0, KFB_PAGE_WORDS * KFB_NUM_BUFS);
+    /* Clear all three framebuffers (words 0..0x2FFFF) to index 0.
+     *
+     * This used to be one open run of KFB_PAGE_WORDS * KFB_NUM_BUFS words from
+     * word 0, on the belief that the cursor's auto-increment covers them. It
+     * does not: the increment wraps inside a 0x20000-word bank (D17 is the A/B
+     * bank select, there is no A17), so a 0x30000-word run from 0 fills bank A
+     * twice and never touches framebuffer 2 at word 0x20000 -- which then
+     * starts on power-up garbage. king_kram_fill_at() splits the run at the
+     * bank edge and holds interrupts off across each piece (pcfx.h). */
+    king_kram_fill_at(0, 0, (uint32_t)KFB_PAGE_WORDS * KFB_NUM_BUFS);
 
     /* Neutral-black VCE palette until the first real palette upload, so an
      * undefined power-up palette can't flash on real hardware. */
@@ -828,13 +890,15 @@ int WV_TitleShow(int steps)
 
     if (!s_title_ready)
     {
-        /* Whole CD sectors: eris_cd_read_kram does not bound the transfer
-         * (see platform/wolf_sound.c's SFX bank load for the same note). */
+        /* Whole CD sectors: the CD->KRAM read does not bound the transfer
+         * (see platform/wolf_sound.c's SFX bank load for the same note).
+         * Destination is framebuffer 1's words on PAGE 0, so page1 = 0 --
+         * 0x10000 words in, 0x10000 words long, i.e. it fills bank A's upper
+         * half exactly and never crosses the 0x20000 bank edge. */
         unsigned bytes = (WOLF_TITLE_BYTES + 2047u) & ~2047u;
-        if (!eris_cd_read_kram(BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN,
-                               TITLE_ORIGINAL_WORD, bytes))
+        if (!wolf_cd_read_kram(BINARY_LBA_SRC_GENERATED_WOLF_TITLE_BIN,
+                               TITLE_ORIGINAL_WORD, bytes, 0))
             return 0;
-        eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine */
         s_title_ready = 1;
     }
 

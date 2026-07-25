@@ -103,6 +103,39 @@ static inline unsigned pcfx_tetsu_raster_stable(void)
     return a;
 }
 
+/* ---- interrupt-atomic KING access -----------------------------------------
+ * Silicon-verified (maka/tank3d hardware bring-up, fix2_irq_atomic_king +
+ * libpcfx probes 027-029, on the same real hardware this port targets): a
+ * firing interval-timer IRQ that lands INSIDE a KING 0x600/0x604
+ * register-select/data sequence corrupts the access. pcfxemu performs KING
+ * accesses atomically, so the corruption exists only on silicon -- in
+ * doom-pcfx it is what garbled the boot-panel text (seek + 3-word bursts,
+ * many IRQ hits) while the solid load bar looked fine (corruption inside a
+ * run of identical words is invisible). Any multi-write KING sequence that
+ * can run with this port's ~70 Hz tic IRQ live must sit between
+ * pcfx_irq_save() and pcfx_irq_restore().
+ *
+ * Full PSW save/restore (not the libpcfx irq_disable helper, which rebuilds
+ * PSW from just the ID bit and drops the interrupt-level field).
+ *
+ * NOT for the per-column renderer inner loops: those are one open write run
+ * on a cursor that a stray IRQ cannot re-select, and masking interrupts for
+ * a whole frame's worth of them would drop tics. It is for the SHORT
+ * multi-register sequences -- page routing, RAINBOW arming, ADPCM voice
+ * setup, boot-time bulk fills -- where a single corrupted word changes what
+ * the hardware does rather than what one pixel looks like. */
+static inline uint32_t pcfx_irq_save(void)
+{
+    uint32_t psw;
+    __asm__ volatile ("stsr psw, %0" : "=r"(psw));
+    __asm__ volatile ("ldsr %0, psw" : : "r"(psw | 0x1000u) : "memory");
+    return psw;
+}
+static inline void pcfx_irq_restore(uint32_t psw)
+{
+    __asm__ volatile ("ldsr %0, psw" : : "r"(psw) : "memory");
+}
+
 /* Select a KING register for a subsequent data read/write (out.h to 0x600). */
 static inline __attribute__((always_inline)) void king_out_idx(uint16_t reg)
 { __asm__ volatile ("out.h %0, 0x600[r0]" : : "r"(reg)); }
@@ -181,12 +214,14 @@ static inline void king_reg32(uint16_t reg, uint32_t val)
  * framebuffer (platform/pcfx_kram.h); page 1 holds the RAINBOW floor/ceiling
  * stream and the ADPCM sound bank (platform/wolf_sound.c).
  *
- * Written as a raw 32-bit register store, NOT through libpcfx's
- * king_set_kram_pages() wrapper: doom-pcfx established that the wrapper does
- * not route RAINBOW to the right page on real hardware (see its
- * i_system_pcfx.c). Kept here rather than in one .c file because two
- * subsystems now share it -- video owns the steady state, and the sound bank
- * loader has to flip the SCSI bit around its own CD->KRAM DMA. */
+ * Written as a raw 32-bit register store. This is the HuC6272-manual NIBBLE
+ * layout: D0 = SCP (SCSI), D4 = BGP (BG), D8 = SOP (ADPCM), D12 = RAP
+ * (RAINBOW). libpcfx's king_set_kram_pages() now packs its four arguments the
+ * same way -- it used to use a wrong BYTE layout that routed RAINBOW and
+ * ADPCM onto the wrong page, which is the reason this raw form exists. The
+ * raw form is kept anyway: it is one store of a precomputed constant on a
+ * boot-critical path, and the sound-bank loader has to flip only the SCSI
+ * nibble around its own CD->KRAM DMA while leaving the rest alone. */
 #define KPS_SCSI1    0x0001u   /* SCSI/CD DMA destination page   */
 #define KPS_BG1      0x0010u   /* BG planes page                 */
 #define KPS_ADPCM1   0x0100u   /* ADPCM playback fetch page      */
@@ -198,8 +233,31 @@ static inline void king_reg32(uint16_t reg, uint32_t val)
  * this, or the next mappack read would land in the sound bank. */
 #define KING_PAGES_STEADY (KPS_RAINBOW1 | KPS_ADPCM1)
 
+/* Interrupt-atomic: a tic IRQ landing between the 0x600 select and the 0x604
+ * data write corrupts the routing on real hardware, and a corrupted REG.0F
+ * points the SCSI engine, the RAINBOW decoder or the ADPCM fetch at the wrong
+ * KRAM page for as long as it goes unnoticed. */
 static inline void king_set_page_setting_raw(uint32_t ps)
-{ king_reg32(0x0Fu, ps); }
+{
+    uint32_t psw = pcfx_irq_save();
+    king_reg32(0x0Fu, ps);
+    pcfx_irq_restore(psw);
+}
+
+/* ---- KRAM bank geometry ----------------------------------------------------
+ * D17 of a KING KRAM address is the A/B BANK select and D16..D0 are KA16..KA0
+ * -- there is no A17. KING's auto-increment therefore wraps within a
+ * 0x20000-word bank instead of carrying into the next one, so C6272_1 1.3
+ * requires that a single CPU or DMA transfer never CROSS word 0x20000. A run
+ * that tries to silently wraps back over the start of its own bank rather
+ * than failing. Callers that fill or stream a region spanning the boundary
+ * must split it at a bank edge (see king_video_init's framebuffer clear). */
+#define KRAM_BANK_WORDS   0x20000u
+#define KRAM_BANK_MASK    (KRAM_BANK_WORDS - 1u)
+
+/* Words left in `addr`'s bank -- the largest run that may start there. */
+static inline uint32_t kram_bank_room(uint32_t addr)
+{ return KRAM_BANK_WORDS - (addr & KRAM_BANK_MASK); }
 
 /* Bulk helpers (cursor must already be set). */
 static inline void king_kram_stream(const uint16_t *src, int n)
@@ -207,5 +265,25 @@ static inline void king_kram_stream(const uint16_t *src, int n)
 
 static inline void king_kram_fill(uint16_t value, int n)
 { for (int i = 0; i < n; i++) write_kram(value); }
+
+/* Fill `n` words from `addr`, splitting at every 0x20000-word bank edge so the
+ * auto-increment never has to carry across one, and holding interrupts off for
+ * each run (the seek is a select/data pair; the run itself is one open cursor).
+ * Boot/level-transition use only -- a whole-framebuffer fill is ~0x10000 words
+ * and the tic clock loses a few counts. */
+static inline void king_kram_fill_at(uint32_t addr, uint16_t value, uint32_t n)
+{
+    while (n) {
+        uint32_t run = kram_bank_room(addr);
+        uint32_t psw;
+        if (run > n) run = n;
+        psw = pcfx_irq_save();
+        king_kram_set_cursor(addr, 1);
+        for (uint32_t i = 0; i < run; i++) write_kram(value);
+        pcfx_irq_restore(psw);
+        addr += run;
+        n    -= run;
+    }
+}
 
 #endif /* PCFX_H */

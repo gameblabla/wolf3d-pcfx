@@ -496,14 +496,12 @@ void CAL_SetupGrFile (void)
     unsigned nlumps, i, iconUsed = 0;
     unsigned need;
 
-    /* This is the first real CD access after the BIOS hands off -- reset the
-     * drive/SCSI bus state first, same as (and for the same reason as)
-     * doom-pcfx's platform/i_sound_pcfx.c does before its own first
-     * eris_cd_read: the BIOS's own boot-loader CD read can leave the
-     * bus/phase state somewhere libpcfx's retry logic doesn't expect, and an
-     * un-reset eris_cd_read() from that state was found (while wiring this
-     * up) to hang forever rather than complete or fail. */
-    eris_cd_reset ();
+    /* The drive/SCSI reset that used to be here has moved into the CD read
+     * primitives themselves (wpak_cd_first_use in platform/pcfx_mappack.c).
+     * It has to run before the FIRST read of any kind, and this is not it --
+     * SignonScreen() -> VL_SetVGAPlaneMode() -> WV_Init() loads the RAINBOW
+     * floor off the CD several steps earlier, so a reset here was landing
+     * after the read it was meant to protect. */
 
     need = wolf_bootpack_size ();
 
@@ -511,7 +509,16 @@ void CAL_SetupGrFile (void)
         Quit ("CAL_SetupGrFile: boot pack too large (%u bytes, arena is %u)",need,(unsigned)sizeof(s_bootArena));
 
     if (!wolf_bootpack_load (s_bootArena,sizeof(s_bootArena),&hdrs,&nlumps,&payload))
-        Quit ("CAL_SetupGrFile: CD read failed for the boot pack");
+    {
+        /* Carry libpcfx's SCSI diagnostics into the message -- which read path
+         * was in use, what phase it died in, the drive's status byte and how
+         * many attempts it burned. Without them "CD read failed" cannot tell a
+         * scratched disc from a wedged bus. */
+        int dpath,dphase,dstatus,dtries;
+        wolf_cd_last_error (&dpath,&dphase,&dstatus,&dtries);
+        Quit ("CAL_SetupGrFile: CD read failed for the boot pack"
+              " (path %d phase %d st %d try %d)",dpath,dphase,dstatus,dtries);
+    }
 
     pictable = SafeMalloc(NUMPICS * sizeof(*pictable));
     memset (pictable,0,NUMPICS * sizeof(*pictable));
@@ -963,7 +970,12 @@ void CA_CacheMap (int mapnum)
               fname,need,(unsigned)WOLF_PACK_ARENA_BYTES);
 
     if (!wolf_mappack_load (idx,s_packArena,WOLF_PACK_ARENA_BYTES,&hdrs,&nlumps,&payload))
-        Quit ("CA_CacheMap: CD read failed for map pack \"%s\"",fname);
+    {
+        int dpath,dphase,dstatus,dtries;   /* see CAL_SetupGrFile */
+        wolf_cd_last_error (&dpath,&dphase,&dstatus,&dtries);
+        Quit ("CA_CacheMap: CD read failed for map pack \"%s\""
+              " (path %d phase %d st %d try %d)",fname,dpath,dphase,dstatus,dtries);
+    }
 
     PM_BeginLevelPages ();
 

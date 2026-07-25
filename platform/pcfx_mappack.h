@@ -36,9 +36,12 @@
  * implicit "map" (see wolf_bootpack_load below) -- resident UI assets sourced
  * from VGAGRAPH.
  *
+ * This module also owns the port's two CD read primitives (see the CD section
+ * at the bottom of this header): CD -> system RAM, and CD -> KRAM.
+ *
  * READ MODEL: wolf_mappack_load/wolf_bootpack_load stream the WHOLE
- * [hdr_off .. pay_off+pay_bytes) span of one map in a SINGLE contiguous
- * eris_cd_read (mirroring doom-pcfx's W_LoadMapPack philosophy: one command,
+ * [hdr_off .. pay_off+pay_bytes) span of one map in a SINGLE contiguous CD
+ * read (mirroring doom-pcfx's W_LoadMapPack philosophy: one command,
  * ~0 seek), rounding the start down to a sector boundary and carrying the
  * lead-in slack, into a caller-supplied arena. The caller then walks the
  * returned in-memory lump header table to locate/decompress each lump; this
@@ -93,5 +96,27 @@ int wolf_bootpack_load(void *arena, unsigned arena_bytes,
                         wolf_lump_hdr_t **out_hdrs, unsigned *out_nlumps,
                         unsigned char **out_payload);
 unsigned wolf_bootpack_size(void);
+
+/* ---- CD -> KRAM ------------------------------------------------------------
+ * Stream `bytes` (rounded up to whole CD sectors by the caller -- the
+ * destination must hold the rounded size) from `lba` straight into KRAM word
+ * `kram_word` of page `page1`, then restore the steady page routing.
+ *
+ * This one really is DMA: KRAM is the SCSI-DMA engine's native destination, so
+ * there is no bounce and no CPU copy-out, and it is the shape with the good
+ * hardware record. CPU PIO into KRAM is the automatic fallback, and the
+ * preference flips to whichever path last succeeded -- deliberately NOT a
+ * one-shot sticky probe (see the long comment in pcfx_mappack.c on why the
+ * CD -> RAM direction defaults the other way round).
+ *
+ * `page1` must match the page the SCSI engine is routed to for the transfer;
+ * this function does both, and passes the D31 CPU-cursor page bit that
+ * libpcfx's destination verification reads back through. Returns 0 if both
+ * paths failed. Used by the RAINBOW floor stream and the ADPCM sound bank. */
+int wolf_cd_read_kram(unsigned lba, unsigned kram_word, unsigned bytes, int page1);
+
+/* Diagnostics for the most recent CD read, for a failure message: libpcfx's
+ * path/phase/status/attempt counters (see eris/cd.h ERIS_CD_PATH_*). */
+void wolf_cd_last_error(int *path, int *phase, int *status, int *attempts);
 
 #endif
