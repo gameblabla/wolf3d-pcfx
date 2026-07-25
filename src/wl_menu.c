@@ -17,6 +17,7 @@
 #include "wl_def.h"
 #include "wolf_video.h"
 #include "wolf_sound.h"   /* WSND_Ready: the intro screen's sound-detected row */
+#include "wolf_save.h"    /* saved games live in the 32 KB backup RAM, not files */
 
 //
 // PRIVATE PROTOTYPES
@@ -171,14 +172,11 @@ CP_itemtype NewMenu[] = {
 #endif
 };
 
-CP_itemtype LSMenu[] = {
-    {1, "", 0},
-    {1, "", 0},
-    {1, "", 0},
-    {1, "", 0},
-    {1, "", 0},
-    {1, "", 0},
-    {1, "", 0},
+/* One entry per save slot. PC-FX: three, not the DOS build's ten -- see
+ * MaxSaveGames in id_us.h and WSV_NUM_SLOTS in platform/wolf_save.h. Every
+ * loop and box below is sized off MaxSaveGames rather than a literal, so the
+ * count is changed in one place. */
+CP_itemtype LSMenu[MaxSaveGames] = {
     {1, "", 0},
     {1, "", 0},
     {1, "", 0}
@@ -223,12 +221,15 @@ int color_norml[] = {
 int EpisodeSelect[6] = { 1 };
 
 
-static int SaveGamesAvail[10];
 static int StartGame;
 static int SoundStatus = 1;
 static int pickquick;
-static char SaveGameNames[10][MaxGameName];
-static char SaveName[13] = "savegam?.";
+
+/* Slot directory. Mirrors platform/wolf_save.h's cache so the menu's drawing
+ * code stays a plain array read (it repaints entries on every cursor move) and
+ * so a name being edited in place is not visible until the save commits. */
+static int SaveGamesAvail[MaxSaveGames];
+static char SaveGameNames[MaxSaveGames][MaxGameName];
 
 
 ////////////////////////////////////////////////////////////////////
@@ -1144,14 +1145,21 @@ CP_Sound (int blank)
 //
 // DRAW LOAD/SAVE IN PROGRESS
 //
+// The box was authored at a fixed (96,80) on the DOS build's 320x200 canvas.
+// This port draws on 256x240 (see WL_SX/WL_SY in wl_menu.h), where that
+// literal puts a 130-wide box 96 pixels in: 30 pixels of margin on the left,
+// none at all on the right, with the box running off the plane edge. Centre
+// it on the real canvas instead -- it is a modal "SAVING..." panel over a
+// dimmed screen, so centred is what it wanted to be in the first place.
+//
+#define LSA_W   130
+#define LSA_H   42
+#define LSA_X   (((int)screenWidth  - LSA_W) / 2)
+#define LSA_Y   (((int)screenHeight - LSA_H) / 2)
+
 void
 DrawLSAction (int which)
 {
-#define LSA_X   96
-#define LSA_Y   80
-#define LSA_W   130
-#define LSA_H   42
-
     DrawWindow (LSA_X, LSA_Y, LSA_W, LSA_H, TEXTCOLOR);
     DrawOutline (LSA_X, LSA_Y, LSA_W, LSA_H, 0, HIGHLIGHT);
     VWB_DrawPic (LSA_X + 8, LSA_Y + 5, C_DISKLOADING1PIC);
@@ -1170,6 +1178,33 @@ DrawLSAction (int which)
 }
 
 
+///////////////////////////////////////////
+//
+// REPORT A BACKUP-RAM FAILURE
+//
+// Saving to backup RAM can fail for reasons a file write never did: no card,
+// an unformatted device, a full one, or a level whose save does not fit a
+// slot. Any of those used to be a silent no-op (the original ignored fopen's
+// result entirely), which reads to a player as "the game just didn't save".
+// Say so instead, with the storage layer's own reason.
+//
+static void SaveError (const char *what, int rc)
+{
+    char msg[80];
+
+    /* Message() centres itself vertically in WindowH, and the quick-save path
+     * can reach here straight out of gameplay, where WindowH is still the 3D
+     * viewport's height (SetupControlPanel is what normally widens it). Say
+     * whole screen explicitly so the panel lands in the middle of the plane
+     * either way. */
+    WindowH = screenHeight;
+    snprintf (msg, sizeof(msg), "%s\n%s", what, WSV_Strerror(rc));
+    Message (msg);
+    IN_ClearKeysDown ();
+    IN_Ack ();
+}
+
+
 ////////////////////////////////////////////////////////////////////
 //
 // LOAD SAVED GAMES
@@ -1178,12 +1213,7 @@ DrawLSAction (int which)
 int
 CP_LoadGame (int quick)
 {
-    FILE *file;
-    int which, exit = 0;
-    char name[13];
-    char loadpath[300];
-
-    snprintf (name,sizeof(name),"%s",SaveName);
+    int which, exit = 0, rc;
 
     //
     // QUICKLOAD?
@@ -1194,23 +1224,22 @@ CP_LoadGame (int quick)
 
         if (SaveGamesAvail[which])
         {
-            name[7] = which + '0';
+            rc = WSV_BeginLoad (which);
+            if (rc < 0)
+            {
+                SaveError (STR_LG, rc);
+                return 0;
+            }
 
-#ifdef _arch_dreamcast
-            DC_LoadFromVMU(name);
-#endif
-
-            if (configdir[0])
-                snprintf (loadpath, sizeof(loadpath), "%s/%s", configdir, name);
-            else
-                snprintf (loadpath,sizeof(loadpath),"%s",name);
-
-            file = fopen (loadpath, "rb");
-            fseek (file, 32, SEEK_SET);
             loadedgame = true;
-            LoadTheGame (file, 0, 0);
+            LoadTheGame (0, 0);
             loadedgame = false;
-            fclose (file);
+
+            if ((rc = WSV_EndLoad ()) < 0)
+            {
+                SaveError (STR_LG, rc);
+                return 0;
+            }
 
             DrawFace ();
             DrawHealth ();
@@ -1233,25 +1262,33 @@ CP_LoadGame (int quick)
         if (which >= 0 && SaveGamesAvail[which])
         {
             ShootSnd ();
-            name[7] = which + '0';
 
-#ifdef _arch_dreamcast
-            DC_LoadFromVMU(name);
-#endif
-
-            if (configdir[0])
-                snprintf (loadpath, sizeof(loadpath), "%s/%s", configdir, name);
-            else
-                snprintf (loadpath,sizeof(loadpath),"%s",name);
-
-            file = fopen (loadpath, "rb");
-            fseek (file, 32, SEEK_SET);
+            rc = WSV_BeginLoad (which);
+            if (rc < 0)
+            {
+                SaveError (STR_LG, rc);
+                DrawLoadSaveScreen (0);
+                continue;
+            }
 
             DrawLSAction (0);
             loadedgame = true;
 
-            LoadTheGame (file, LSA_X + 8, LSA_Y + 5);
-            fclose (file);
+            LoadTheGame (LSA_X + 8, LSA_Y + 5);
+
+            if ((rc = WSV_EndLoad ()) < 0)
+            {
+                //
+                // The stream faulted partway through. The level is already
+                // half-rebuilt from it, so there is nothing safe to return
+                // to -- report it and drop back to the menu, which starts a
+                // new game rather than resuming a corrupt one.
+                //
+                loadedgame = false;
+                SaveError (STR_LG, rc);
+                DrawLoadSaveScreen (0);
+                continue;
+            }
 
             StartGame = 1;
             ShootSnd ();
@@ -1293,24 +1330,23 @@ TrackWhichGame (int w)
 void
 DrawLoadSaveScreen (int loadsave)
 {
-#define DISKX   100
-#define DISKY   0
-
     int i;
-
 
     ClearMScreen ();
     fontnumber = 1;
-    VWB_DrawPic (112, 184, C_MOUSELBACKPIC);
+    DrawMouseBack ();
     DrawWindow (LSM_X - 10, LSM_Y - 5, LSM_W, LSM_H, BKGDCOLOR);
     DrawStripes (10);
 
-    if (!loadsave)
-        VWB_DrawPic (60, 0, C_LOADGAMEPIC);
-    else
-        VWB_DrawPic (60, 0, C_SAVEGAMEPIC);
+    //
+    // Title banner. The DOS build hardcoded x=60, which centres a 200-wide pic
+    // on a 320-wide screen; on this port's 256-wide plane the same literal
+    // pushes it off the right edge. Centre it from the pic's own width, so it
+    // stays centred whatever art is in the boot pack.
+    //
+    DrawPicCentered (0, loadsave ? C_SAVEGAMEPIC : C_LOADGAMEPIC);
 
-    for (i = 0; i < 10; i++)
+    for (i = 0; i < MaxSaveGames; i++)
         PrintLSEntry (i, TEXTCOLOR);
 
     DrawMenu (&LSItems, &LSMenu[0]);
@@ -1351,13 +1387,8 @@ PrintLSEntry (int w, int color)
 int
 CP_SaveGame (int quick)
 {
-    int which, exit = 0;
-    FILE *file;
-    char name[13];
-    char savepath[300];
-    char input[32];
-
-    snprintf (name,sizeof(name),"%s",SaveName);
+    int which, exit = 0, rc;
+    char input[MaxGameName];
 
     //
     // QUICKSAVE?
@@ -1368,26 +1399,16 @@ CP_SaveGame (int quick)
 
         if (SaveGamesAvail[which])
         {
-            name[7] = which + '0';
-
-            if (configdir[0])
-                snprintf (savepath, sizeof(savepath), "%s/%s", configdir, name);
-            else
-                snprintf (savepath,sizeof(savepath),"%s",name);
-
-            unlink (savepath);
-            file = fopen (savepath, "wb");
-
             snprintf (input,sizeof(input),"%s",SaveGameNames[which]);
 
-            fwrite (input, 1, 32, file);
-            fseek (file, 32, SEEK_SET);
-            SaveTheGame (file, 0, 0);
-            fclose (file);
-
-#ifdef _arch_dreamcast
-            DC_SaveToVMU(name, input);
-#endif
+            WSV_BeginSave ();
+            SaveTheGame (0, 0);
+            rc = WSV_EndSave (which, input);
+            if (rc < 0)
+            {
+                SaveError (STR_SG, rc);
+                return 0;
+            }
 
             return 1;
         }
@@ -1425,7 +1446,6 @@ CP_SaveGame (int quick)
             ShootSnd ();
 
             snprintf (input,sizeof(input),"%s",SaveGameNames[which]);
-            name[7] = which + '0';
 
             fontnumber = 0;
             if (!SaveGamesAvail[which])
@@ -1434,30 +1454,28 @@ CP_SaveGame (int quick)
             VW_UpdateScreen ();
 
             if (US_LineInput
-                (LSM_X + LSItems.indent + 2, LSM_Y + which * 13 + 1, input, input, true, 31,
-                 LSM_W - LSItems.indent - 30))
+                (LSM_X + LSItems.indent + 2, LSM_Y + which * 13 + 1, input, input, true,
+                 MaxGameName - 1, LSM_W - LSItems.indent - 30))
             {
+                DrawLSAction (1);
+
+                WSV_BeginSave ();
+                SaveTheGame (LSA_X + 8, LSA_Y + 5);
+                rc = WSV_EndSave (which, input);
+
+                if (rc < 0)
+                {
+                    //
+                    // Nothing was written -- the slot still holds whatever it
+                    // held before, so the directory must NOT be updated.
+                    //
+                    SaveError (STR_SG, rc);
+                    DrawLoadSaveScreen (1);
+                    continue;
+                }
+
                 SaveGamesAvail[which] = 1;
                 snprintf (SaveGameNames[which],sizeof(SaveGameNames[which]),"%s",input);
-
-                if (configdir[0])
-                    snprintf (savepath, sizeof(savepath), "%s/%s", configdir, name);
-                else
-                    snprintf (savepath,sizeof(savepath),"%s",name);
-
-                unlink (savepath);
-                file = fopen (savepath, "wb");
-                fwrite (input, 32, 1, file);
-                fseek (file, 32, SEEK_SET);
-
-                DrawLSAction (1);
-                SaveTheGame (file, LSA_X + 8, LSA_Y + 5);
-
-                fclose (file);
-
-#ifdef _arch_dreamcast
-                DC_SaveToVMU(name, input);
-#endif
 
                 ShootSnd ();
                 exit = 1;
@@ -1545,7 +1563,7 @@ DrawMouseSens (void)
     VWB_DrawPic (0,0,S_MOUSESENSPIC);
 #else
     ClearMScreen ();
-    VWB_DrawPic (112, 184, C_MOUSELBACKPIC);
+    DrawMouseBack ();
 #ifdef SPANISH
     DrawWindow (WL_SX(10), WL_SY(80), WL_SX(300), WL_SY(43), BKGDCOLOR);
 #else
@@ -1672,7 +1690,7 @@ DrawCtlScreen (void)
     ClearMScreen ();
     DrawStripes (10);
     VWB_DrawPic (80, 0, C_CONTROLPIC);
-    VWB_DrawPic (112, 184, C_MOUSELBACKPIC);
+    DrawMouseBack ();
     DrawWindow (CTL_X - 8, CTL_Y - 5, CTL_W, CTL_H, BKGDCOLOR);
 #endif
     WindowX = 0;
@@ -2174,7 +2192,7 @@ DrawCustomScreen (void)
     ClearMScreen ();
     WindowX = 0;
     WindowW = screenWidth;
-    VWB_DrawPic (112, 184, C_MOUSELBACKPIC);
+    DrawMouseBack ();
     DrawStripes (10);
     VWB_DrawPic (80, 0, C_CUSTOMIZEPIC);
 
@@ -2740,6 +2758,29 @@ ClearMScreen (void)
 //
 ////////////////////////////////////////////////////////////////////
 void
+DrawPicCentered (int y, int chunknum)
+{
+    /* VWB_DrawPic masks x down to a byte boundary (x &= ~7) because the DOS
+     * blitter needed one, so round to the same grid here rather than letting
+     * it silently shift the pic left by up to 7 pixels off our centre. */
+    int w = (int)pictable[chunknum - STARTPICS].width;
+    int x = (((int)screenWidth - w) / 2) & ~7;
+
+    if (x < 0)
+        x = 0;
+    VWB_DrawPic (x, y, chunknum);
+}
+
+
+void
+DrawMouseBack (void)
+{
+    DrawPicCentered ((int)screenHeight - (int)pictable[C_MOUSELBACKPIC - STARTPICS].height,
+                     C_MOUSELBACKPIC);
+}
+
+
+void
 DrawWindow (int x, int y, int w, int h, int wcolor)
 {
     VWB_Bar (x, y, w, h, wcolor);
@@ -2788,37 +2829,17 @@ SetupControlPanel (void)
 void SetupSaveGames()
 {
     int i;
-    char name[13];
-    char savepath[300];
-    FILE *file;
 
-    snprintf (name,sizeof(name),"%s",SaveName);
-    for(i = 0; i < 10; i++)
+    /* Bring up the BIOS backup-memory device and read the three slot headers.
+     * A device that is absent, unformatted or full is not an error here: every
+     * slot simply reads as empty and the Save entry reports the real reason
+     * when the player tries to use it (see SaveError). */
+    WSV_Refresh ();
+
+    for (i = 0; i < MaxSaveGames; i++)
     {
-        name[7] = '0' + i;
-#ifdef _arch_dreamcast
-        // Try to unpack file
-        if(DC_LoadFromVMU(name))
-        {
-#endif
-            if (configdir[0])
-                snprintf (savepath, sizeof(savepath), "%s/%s", configdir, name);
-            else
-                snprintf (savepath,sizeof(savepath),"%s",name);
-
-            file = fopen(savepath,"rb");
-
-            if (file)
-            {
-                SaveGamesAvail[i] = 1;
-                fread (SaveGameNames[i],MaxGameName,1,file);
-                fclose (file);
-            }
-#ifdef _arch_dreamcast
-            // Remove unpacked version of file
-            fs_unlink(name);
-        }
-#endif
+        SaveGamesAvail[i] = WSV_SlotUsed (i);
+        snprintf (SaveGameNames[i], sizeof(SaveGameNames[i]), "%s", WSV_SlotName (i));
     }
 }
 
@@ -3841,6 +3862,5 @@ CheckForEpisodes (void)
 #endif
 #endif
     strncat (configname,extension,sizeof(configname) - strlen(configname) - 1);
-    strncat (SaveName,extension,sizeof(SaveName) - strlen(SaveName) - 1);
     strncat (demoname,extension,sizeof(demoname) - strlen(demoname) - 1);
 }

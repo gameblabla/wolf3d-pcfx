@@ -29,7 +29,11 @@ typedef	struct
 } HighScore;
 
 #define	MaxGameName		32
-#define	MaxSaveGames	6
+/* PC-FX: three, not the DOS build's six. Saves live in a 32 KB backup-RAM
+ * device that the BIOS also keeps its FAT in, and a Wolf save is the whole
+ * live level (see platform/wolf_save.h). Kept in step with WSV_NUM_SLOTS,
+ * which is what the storage layer is actually sized for. */
+#define	MaxSaveGames	3
 typedef	struct
 {
     char	signature[4];

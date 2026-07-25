@@ -994,8 +994,12 @@ void            NewGame (int difficulty, int episode);
 void            CalcProjection (int32_t focal);
 void            NewViewSize (int width);
 boolean         SetViewSize (unsigned width, unsigned height);
-boolean         LoadTheGame (FILE *file, int x, int y);
-boolean         SaveTheGame (FILE *file, int x, int y);
+/* Saved games go to the PC-FX's backup RAM through platform/wolf_save.h, not
+ * to a FILE*. The caller opens the stream (WSV_BeginSave/WSV_BeginLoad), calls
+ * these, then closes it and checks the result -- see CP_SaveGame/CP_LoadGame.
+ * x,y are the disk-icon animation anchor, 0,0 for no animation, as before. */
+boolean         LoadTheGame (int x, int y);
+boolean         SaveTheGame (int x, int y);
 void            ShowViewSize (int width);
 void            ShutdownId (void);
 

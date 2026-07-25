@@ -1,0 +1,460 @@
+/* wolf_save.c -- saved games in the PC-FX's 32 KB backup RAM (see wolf_save.h). */
+
+#include <string.h>
+
+#include <pcfx/filesys.h>
+
+#include "wolf_save.h"
+
+/* ------------------------------------------------------------ BIOS device --
+ * Modelled on doom-pcfx's platform/pcfx_save.c. The BIOS filesystem
+ * dispatcher needs scratch space of its own; filesys.h documents a 1024-byte
+ * minimum but the real BIOS rejects anything under ~6 KiB with "out of BIOS
+ * heap" (-30) -- doom-pcfx measured it succeeding at 6144 and failing at
+ * 4096, and shipped 8 KiB for margin. This port takes the measured floor
+ * instead: it writes a few KB where doom writes tens, and the 2 KiB buys back
+ * heap the V810 does not have to spare (see the RAM note below).
+ *
+ * Static rather than malloc'd: this port's heap grows toward the same ~54 KB
+ * gap below the stack that .bss is measured against, and a static array is
+ * the version the linker's RAM-overflow ASSERT (platform/pcfx_hot.ld) can
+ * actually see. */
+#define FS_HEAP_BYTES 6144
+static uint8_t s_fs_heap[FS_HEAP_BYTES];
+
+/* Slot payloads pass through here in compressed form. One buffer serves both
+ * directions -- a save and a load are never in flight together -- and nothing
+ * in this file ever materializes the ~28 KB plaintext image. */
+static uint8_t s_buf[WSV_SLOT_BYTES];
+
+/* Header written ahead of the payload in each slot's file. */
+#define WSV_MAGIC0 'W'
+#define WSV_MAGIC1 'S'
+#define WSV_MAGIC2 'V'
+#define WSV_MAGIC3 '1'
+#define WSV_HDR_BYTES 44          /* magic4 + plain4 + comp4 + name32 */
+
+typedef struct {
+    uint8_t  magic[4];
+    uint32_t plain_bytes;         /* pre-RLE length, a sanity check on decode */
+    uint32_t comp_bytes;
+    char     name[WSV_NAME_BYTES];
+} wsv_header;
+
+/* Directory cache, refilled by WSV_Refresh(). */
+static int  s_used[WSV_NUM_SLOTS];
+static char s_name[WSV_NUM_SLOTS][WSV_NAME_BYTES + 1];
+
+/* "/SRAM/WOLFFX0.SAV" -- 8.3, the shape the BIOS FAT expects (doom-pcfx uses
+ * "DOOMFX.SAV" on the same device). */
+static void slot_path(char *dst, int slot)
+{
+    static const char stem[] = "/SRAM/WOLFFX0.SAV";
+    memcpy(dst, stem, sizeof stem);
+    dst[12] = (char)('0' + slot);
+}
+
+static int fs_up(void)
+{
+    /* Re-run the dispatcher init on every entry rather than caching a
+     * one-shot ready flag. This port streams whole map packs off the CD
+     * through libpcfx's own SCSI path, bypassing the BIOS entirely, which
+     * leaves the BIOS fileio state disturbed enough that a later BackupRAM
+     * open can fail (doom-pcfx observed BIOS -22 on the second load after a
+     * level reload). A fresh filesys_init before each access re-establishes
+     * it, so saving keeps working across level loads. */
+    return filesys_init(s_fs_heap, FS_HEAP_BYTES);
+}
+
+const char *WSV_Strerror(int rc)
+{
+    if (rc == WSV_ERR_TOO_BIG) return "SAVE TOO LARGE";
+    if (rc == WSV_ERR_CORRUPT) return "SAVE CORRUPT";
+    if (rc == WSV_ERR_EMPTY)   return "SLOT EMPTY";
+    return filesys_strerror(rc);
+}
+
+/* Read just the header of one slot. Deliberately open/read/close rather than
+ * filesys_load_file: the directory scan wants 44 bytes, not the whole 6 KB
+ * payload, three times over at boot. */
+static int read_header(int slot, wsv_header *hdr)
+{
+    char path[24];
+    int fd, got;
+
+    slot_path(path, slot);
+    fd = filesys_open(path, FILESYS_OPEN_READ);
+    if (fd < 0)
+        return fd;
+
+    got = filesys_read(fd, hdr, WSV_HDR_BYTES);
+    filesys_close(fd);
+
+    if (got != WSV_HDR_BYTES)
+        return WSV_ERR_CORRUPT;
+    if (hdr->magic[0] != WSV_MAGIC0 || hdr->magic[1] != WSV_MAGIC1 ||
+        hdr->magic[2] != WSV_MAGIC2 || hdr->magic[3] != WSV_MAGIC3)
+        return WSV_ERR_CORRUPT;
+    if (hdr->comp_bytes == 0 || hdr->comp_bytes > WSV_SLOT_BYTES)
+        return WSV_ERR_CORRUPT;
+
+    return 0;
+}
+
+int WSV_Refresh(void)
+{
+    int rc, slot;
+
+    for (slot = 0; slot < WSV_NUM_SLOTS; slot++)
+    {
+        s_used[slot] = 0;
+        s_name[slot][0] = 0;
+    }
+
+    rc = fs_up();
+    if (rc < 0)
+        return rc;
+
+    for (slot = 0; slot < WSV_NUM_SLOTS; slot++)
+    {
+        wsv_header hdr;
+
+        if (read_header(slot, &hdr) < 0)
+            continue;                 /* absent or unreadable: leave it empty */
+
+        s_used[slot] = 1;
+        memcpy(s_name[slot], hdr.name, WSV_NAME_BYTES);
+        s_name[slot][WSV_NAME_BYTES] = 0;
+    }
+
+    return 0;
+}
+
+int WSV_SlotUsed(int slot)
+{
+    if (slot < 0 || slot >= WSV_NUM_SLOTS)
+        return 0;
+    return s_used[slot];
+}
+
+const char *WSV_SlotName(int slot)
+{
+    if (slot < 0 || slot >= WSV_NUM_SLOTS || !s_used[slot])
+        return "";
+    return s_name[slot];
+}
+
+int WSV_Delete(int slot)
+{
+    char path[24];
+    int rc;
+
+    if (slot < 0 || slot >= WSV_NUM_SLOTS)
+        return WSV_ERR_EMPTY;
+
+    rc = fs_up();
+    if (rc < 0)
+        return rc;
+
+    slot_path(path, slot);
+    rc = filesys_remove(path);
+    if (rc >= 0)
+    {
+        s_used[slot] = 0;
+        s_name[slot][0] = 0;
+    }
+    return rc;
+}
+
+/* --------------------------------------------------------------- RLE codec --
+ * PackBits-style, byte oriented, streaming in both directions.
+ *
+ *   control C < 0x80 : C + 1 literal bytes follow          (1..128)
+ *   control C >= 0x80: one value byte follows, repeated
+ *                      C - 0x80 + 3 times                  (3..130)
+ *
+ * Runs of one or two identical bytes go through the literal path, so the
+ * coder never expands input by more than one control byte per 128 -- worst
+ * case 0.8%, which the slot cap absorbs. Runs longer than 130 split into
+ * consecutive repeat records; the actor-at grid's 8 KB of zeroes costs 126
+ * bytes that way, which is close enough to free.
+ *
+ * The encoder's whole state is one 128-byte literal buffer plus a run
+ * counter, and the decoder's is a count and a value. That is the point: no
+ * window means no plaintext staging buffer, and this port has no RAM for one. */
+#define RLE_MAX_LIT   128u
+#define RLE_MIN_RUN   3u
+#define RLE_MAX_RUN   130u
+
+typedef struct {
+    uint8_t *out;
+    unsigned cap;
+    unsigned len;
+    unsigned plain;               /* bytes fed in, for the header's sanity check */
+    int      full;                /* set once out of room; every later put no-ops */
+
+    uint8_t  lit[RLE_MAX_LIT];
+    unsigned litn;
+    uint8_t  runval;
+    unsigned runn;
+} rle_enc;
+
+typedef struct {
+    const uint8_t *in;
+    unsigned len;
+    unsigned pos;
+    unsigned litrem;              /* literals left in the current record */
+    unsigned runrem;              /* repeats left in the current record  */
+    uint8_t  runval;
+    int      bad;                 /* set on a truncated/corrupt stream    */
+} rle_dec;
+
+static void enc_byte(rle_enc *e, uint8_t b)
+{
+    if (e->len >= e->cap) { e->full = 1; return; }
+    e->out[e->len++] = b;
+}
+
+static void enc_flush_lits(rle_enc *e)
+{
+    unsigned i;
+    if (!e->litn)
+        return;
+    enc_byte(e, (uint8_t)(e->litn - 1u));         /* C < 0x80: litn <= 128 */
+    for (i = 0; i < e->litn; i++)
+        enc_byte(e, e->lit[i]);
+    e->litn = 0;
+}
+
+static void enc_lit(rle_enc *e, uint8_t b)
+{
+    e->lit[e->litn++] = b;
+    if (e->litn == RLE_MAX_LIT)
+        enc_flush_lits(e);
+}
+
+/* Retire the pending run: long enough to be worth a repeat record, or short
+ * enough to fold back into the literal buffer. */
+static void enc_flush_run(rle_enc *e)
+{
+    if (!e->runn)
+        return;
+    if (e->runn >= RLE_MIN_RUN)
+    {
+        enc_flush_lits(e);
+        enc_byte(e, (uint8_t)(0x80u + (e->runn - RLE_MIN_RUN)));
+        enc_byte(e, e->runval);
+    }
+    else
+    {
+        unsigned i;
+        for (i = 0; i < e->runn; i++)
+            enc_lit(e, e->runval);
+    }
+    e->runn = 0;
+}
+
+static void enc_push(rle_enc *e, uint8_t b)
+{
+    e->plain++;
+    if (e->runn && b == e->runval && e->runn < RLE_MAX_RUN)
+    {
+        e->runn++;
+        return;
+    }
+    enc_flush_run(e);
+    e->runval = b;
+    e->runn   = 1;
+}
+
+static void enc_finish(rle_enc *e)
+{
+    enc_flush_run(e);
+    enc_flush_lits(e);
+}
+
+static int dec_byte(rle_dec *d, uint8_t *out)
+{
+    if (d->bad)
+        return 0;
+
+    if (!d->litrem && !d->runrem)
+    {
+        uint8_t c;
+        if (d->pos >= d->len) { d->bad = 1; return 0; }
+        c = d->in[d->pos++];
+        if (c < 0x80u)
+            d->litrem = (unsigned)c + 1u;
+        else
+        {
+            if (d->pos >= d->len) { d->bad = 1; return 0; }
+            d->runrem = (unsigned)(c - 0x80u) + RLE_MIN_RUN;
+            d->runval = d->in[d->pos++];
+        }
+    }
+
+    if (d->litrem)
+    {
+        if (d->pos >= d->len) { d->bad = 1; return 0; }
+        d->litrem--;
+        *out = d->in[d->pos++];
+        return 1;
+    }
+
+    d->runrem--;
+    *out = d->runval;
+    return 1;
+}
+
+/* ------------------------------------------------------------ the streams -- */
+static rle_enc s_enc;
+static rle_dec s_dec;
+
+void WSV_BeginSave(void)
+{
+    memset(&s_enc, 0, sizeof s_enc);
+    s_enc.out = s_buf + WSV_HDR_BYTES;      /* leave room for the header */
+    s_enc.cap = WSV_SLOT_BYTES - WSV_HDR_BYTES;
+}
+
+void WSV_Put(const void *src, unsigned bytes)
+{
+    const uint8_t *p = (const uint8_t *)src;
+    while (bytes--)
+        enc_push(&s_enc, *p++);
+}
+
+void WSV_PutColumns(const void *base, unsigned n, unsigned stride, unsigned nbytes)
+{
+    const uint8_t *b = (const uint8_t *)base;
+    unsigned j, i;
+    for (j = 0; j < nbytes; j++)
+        for (i = 0; i < n; i++)
+            enc_push(&s_enc, b[i * stride + j]);
+}
+
+void WSV_PutColumnsPtr(void *const *recs, unsigned n, unsigned nbytes)
+{
+    unsigned j, i;
+    for (j = 0; j < nbytes; j++)
+        for (i = 0; i < n; i++)
+            enc_push(&s_enc, ((const uint8_t *)recs[i])[j]);
+}
+
+int WSV_EndSave(int slot, const char *name)
+{
+    wsv_header *hdr = (wsv_header *)s_buf;
+    char path[24];
+    unsigned n;
+    int rc;
+
+    if (slot < 0 || slot >= WSV_NUM_SLOTS)
+        return WSV_ERR_EMPTY;
+
+    enc_finish(&s_enc);
+    if (s_enc.full)
+        return WSV_ERR_TOO_BIG;
+
+    hdr->magic[0] = WSV_MAGIC0;
+    hdr->magic[1] = WSV_MAGIC1;
+    hdr->magic[2] = WSV_MAGIC2;
+    hdr->magic[3] = WSV_MAGIC3;
+    hdr->plain_bytes = s_enc.plain;
+    hdr->comp_bytes  = s_enc.len;
+
+    memset(hdr->name, 0, WSV_NAME_BYTES);
+    for (n = 0; n < WSV_NAME_BYTES && name[n]; n++)
+        hdr->name[n] = name[n];
+
+    rc = fs_up();
+    if (rc < 0)
+        return rc;
+
+    slot_path(path, slot);
+    rc = filesys_save_file(path, s_buf, WSV_HDR_BYTES + s_enc.len);
+    if (rc < 0)
+        return rc;
+
+    s_used[slot] = 1;
+    memcpy(s_name[slot], hdr->name, WSV_NAME_BYTES);
+    s_name[slot][WSV_NAME_BYTES] = 0;
+    return 0;
+}
+
+int WSV_BeginLoad(int slot)
+{
+    const wsv_header *hdr = (const wsv_header *)s_buf;
+    char path[24];
+    u32 got = 0;                            /* libpcfx's width, not unsigned */
+    int rc;
+
+    memset(&s_dec, 0, sizeof s_dec);
+    s_dec.bad = 1;                          /* until the payload is in hand */
+
+    if (slot < 0 || slot >= WSV_NUM_SLOTS)
+        return WSV_ERR_EMPTY;
+
+    rc = fs_up();
+    if (rc < 0)
+        return rc;
+
+    slot_path(path, slot);
+    rc = filesys_load_file(path, s_buf, WSV_SLOT_BYTES, &got);
+    if (rc < 0)
+        return rc;
+    if (got < WSV_HDR_BYTES)
+        return WSV_ERR_CORRUPT;
+
+    if (hdr->magic[0] != WSV_MAGIC0 || hdr->magic[1] != WSV_MAGIC1 ||
+        hdr->magic[2] != WSV_MAGIC2 || hdr->magic[3] != WSV_MAGIC3)
+        return WSV_ERR_CORRUPT;
+    if (hdr->comp_bytes > got - WSV_HDR_BYTES)
+        return WSV_ERR_CORRUPT;
+
+    s_dec.in  = s_buf + WSV_HDR_BYTES;
+    s_dec.len = hdr->comp_bytes;
+    s_dec.pos = 0;
+    s_dec.bad = 0;
+    return 0;
+}
+
+void WSV_Get(void *dst, unsigned bytes)
+{
+    uint8_t *p = (uint8_t *)dst;
+    while (bytes--)
+    {
+        uint8_t b = 0;
+        dec_byte(&s_dec, &b);
+        *p++ = b;
+    }
+}
+
+void WSV_GetColumns(void *base, unsigned n, unsigned stride, unsigned nbytes)
+{
+    uint8_t *b = (uint8_t *)base;
+    unsigned j, i;
+    for (j = 0; j < nbytes; j++)
+        for (i = 0; i < n; i++)
+        {
+            uint8_t v = 0;
+            dec_byte(&s_dec, &v);
+            b[i * stride + j] = v;
+        }
+}
+
+void WSV_GetColumnsPtr(void *const *recs, unsigned n, unsigned nbytes)
+{
+    unsigned j, i;
+    for (j = 0; j < nbytes; j++)
+        for (i = 0; i < n; i++)
+        {
+            uint8_t v = 0;
+            dec_byte(&s_dec, &v);
+            ((uint8_t *)recs[i])[j] = v;
+        }
+}
+
+int WSV_EndLoad(void)
+{
+    return s_dec.bad ? WSV_ERR_CORRUPT : 0;
+}

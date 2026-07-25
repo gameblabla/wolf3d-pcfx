@@ -102,7 +102,11 @@
 #define LSM_X   WL_SX(85)
 #define LSM_Y   WL_SY(55)
 #define LSM_W   WL_SX(175)
-#define LSM_H   10*13+10
+/* Sized from the slot count, not the DOS build's literal ten. With three
+ * slots the old 10*13+10 drew a window 91 pixels taller than its contents --
+ * an empty box hanging down over the mouse-back graphic at the bottom of the
+ * screen. */
+#define LSM_H   (MaxSaveGames*13+10)
 
 #define NM_X    WL_SX(50)
 #define NM_Y    WL_SY(100)
@@ -157,6 +161,17 @@ int  HandleMenu(CP_iteminfo *item_i,
                 CP_itemtype *items,
                 void (*routine)(int w));
 void ClearMScreen(void);
+/* Draw pic `chunknum` horizontally centred on the plane at row `y`, from the
+ * pic's own width. The DOS build hardcoded an x per call site, each of them a
+ * value that centred that art on a 320-wide screen; on this port's 256-wide
+ * plane those literals are all ~30 pixels too far right, and the wider banners
+ * run off the edge. */
+void DrawPicCentered(int y,int chunknum);
+/* The "press a key / mouse button" strip along the bottom. Was a hardcoded
+ * (112,184) at three call sites -- DOS coordinates, so on a 240-high plane it
+ * floated 56 pixels short of the bottom, and once the load/save window shrank
+ * to three slots it stopped being hidden behind it. */
+void DrawMouseBack(void);
 void DrawWindow(int x,int y,int w,int h,int wcolor);
 void DrawOutline(int x,int y,int w,int h,int color1,int color2);
 void WaitKeyUp(void);

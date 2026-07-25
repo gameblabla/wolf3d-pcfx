@@ -6,10 +6,13 @@
     #include <unistd.h>
 #endif
 
+#include <stddef.h>         /* offsetof: the actor record image stops at next/prev */
+
 #include "wl_def.h"
 #include "wl_atmos.h"
 #include "wolf_video.h"
 #include "wl_fixmath.h"
+#include "wolf_save.h"      /* saved games live in backup RAM, not a FILE* */
 
 
 /*
@@ -359,7 +362,30 @@ int32_t DoChecksum (void *source, unsigned size, int32_t checksum)
 /*
 ==================
 =
-= SaveTheGame
+= SaveTheGame / LoadTheGame
+=
+= Wolf4SDL wrote these straight to a FILE*, record by record. This port has no
+= filesystem: a saved game lives in the PC-FX's 32 KB backup RAM, through the
+= BIOS filesystem and this port's run coder (platform/wolf_save.h). Two things
+= follow from that, and they are the only real differences from the original.
+=
+= 1. WSV_Put/WSV_Get replace fwrite/fread. They cannot fail individually --
+=    the stream latches its fault and every later call no-ops -- so the checks
+=    the original never made are still not made here; WSV_EndSave/WSV_EndLoad
+=    report the fault once, to the caller in wl_menu.c.
+=
+= 2. The three record ARRAYS (actors, static objects, doors) go out COLUMN by
+=    column instead of record by record. Same bytes, same count, reordered so
+=    that the fields which repeat across records -- and in these structs most
+=    of them do, including every byte of ABI padding -- land next to each
+=    other where a byte run coder can see them. Measured on a synthetic actor
+=    list with the real field mix (tools/test_wolf_save_rle.c): 9000 bytes of
+=    actors compress to 4645 record-major and 1196 column-major. That 3.9x is
+=    what makes three slots fit in the device.
+=
+= The actor list is also stored WITHOUT its next/prev links (OBJ_SAVE_BYTES
+= below). The original wrote them and then took care not to load them back;
+= not writing them saves 8 bytes per actor and removes the trap.
 =
 ==================
 */
@@ -367,40 +393,80 @@ int32_t DoChecksum (void *source, unsigned size, int32_t checksum)
 extern statetype s_grdstand;
 extern statetype s_player;
 
-boolean SaveTheGame (FILE *file, int x, int y)
+/* Bytes of objtype that belong in a save: everything up to the list links,
+ * which are rebuilt by InitActorList/GetNewActor on load. */
+#define OBJ_SAVE_BYTES  ((unsigned)offsetof(objtype,next))
+
+/* Actors are reached by link, not by index, so the column writer needs a
+ * pointer per record. Static (not on the stack) -- this port's stack budget is
+ * 6 KiB and MAXACTORS pointers is 600 bytes of it. */
+static void *s_objptr[MAXACTORS];
+
+/* Gather the live actor list into s_objptr, player first (it is the list
+ * head). Returns the count, clamped to MAXACTORS -- the list cannot exceed it,
+ * but a corrupt link would otherwise run off the end of the array. */
+static unsigned CollectActors (void)
+{
+    objtype *ob;
+    unsigned n = 0;
+
+    for (ob = player; ob && n < MAXACTORS; ob = ob->next)
+        s_objptr[n++] = ob;
+
+    return n;
+}
+
+boolean SaveTheGame (int x, int y)
 {
     int       i,j;
     int       checksum;
-    word      actnum,laststatobjnum;
+    word      actnum,laststatobjnum,count;
     objtype   *ob;
-    objtype   nullobj;
     statobj_t *statobj;
-    doorobj_t *door;
 
     checksum = 0;
 
     DiskFlopAnim (x,y);
-    fwrite (&gamestate,sizeof(gamestate),1,file);
+    WSV_Put (&gamestate,sizeof(gamestate));
     checksum = DoChecksum(&gamestate,sizeof(gamestate),checksum);
 
     DiskFlopAnim (x,y);
-    fwrite (LevelRatios,sizeof(LevelRatios),1,file);
+    WSV_Put (LevelRatios,sizeof(LevelRatios));
     checksum = DoChecksum(LevelRatios,sizeof(LevelRatios),checksum);
 
     DiskFlopAnim (x,y);
-    fwrite (tilemap,sizeof(tilemap),1,file);
+    WSV_Put (tilemap,sizeof(tilemap));
     checksum = DoChecksum(tilemap,sizeof(tilemap),checksum);
 #ifdef REVEALMAP
     DiskFlopAnim (x,y);
-    fwrite (mapseen,sizeof(mapseen),1,file);
+    WSV_Put (mapseen,sizeof(mapseen));
     checksum = DoChecksum(mapseen,sizeof(mapseen),checksum);
 #endif
     DiskFlopAnim (x,y);
 
+    //
+    // The actor-at grid, stored as its DIFFERENCE from the tile map.
+    //
+    // SetupGameLevel builds both from the same map plane and they agree
+    // exactly: for a solid wall, tilemap[x][y] and actorat[x][y] are both the
+    // tile value; for area floor both are 0 (wl_game.c ScanInfoPlane). Only
+    // the cells that something has since moved into -- an actor, a door, a
+    // pushed wall -- differ. Written raw, the grid is 8 KB of a 28 KB save and
+    // most of it is a second copy of the tile map that was just written; XORed
+    // against it, all but a couple of hundred cells are zero and the run coder
+    // takes the whole thing down to a few hundred bytes.
+    //
+    // Exactly reversible whatever the values, because the reader XORs against
+    // the same tile map -- it has already read it back, a few lines above.
+    // The checksum still covers the true actnum, not the difference, so it
+    // means the same thing it did before.
+    //
     for (i = 0; i < mapwidth; i++)
     {
         for (j = 0; j < mapheight; j++)
         {
+            word diff;
+
             ob = actorat[i][j];
 
             if (ISPOINTER(ob))
@@ -408,74 +474,94 @@ boolean SaveTheGame (FILE *file, int x, int y)
             else
                 actnum = (word)(uintptr_t)ob;
 
-            fwrite (&actnum,sizeof(actnum),1,file);
+            diff = (word)(actnum ^ (word)tilemap[i][j]);
+            WSV_Put (&diff,sizeof(diff));
             checksum = DoChecksum(&actnum,sizeof(actnum),checksum);
         }
     }
 
-    fwrite (areaconnect,sizeof(areaconnect),1,file);
-    fwrite (areabyplayer,sizeof(areabyplayer),1,file);
+    WSV_Put (areaconnect,sizeof(areaconnect));
+    WSV_Put (areabyplayer,sizeof(areabyplayer));
 
+    //
+    // actors: a count, then the obclass column on its own, then the whole
+    // record image column by column. obclass comes first (redundantly -- it is
+    // a handful of bytes after coding) because the loader has to know which
+    // record is the player BEFORE it can create the objects to read the rest
+    // of the columns into, and the stream only runs forwards.
+    //
     DiskFlopAnim (x,y);
-    for (ob = player; ob; ob = ob->next)
+    count = (word)CollectActors ();
+    WSV_Put (&count,sizeof(count));
+    for (i = 0; i < (int)count; i++)
     {
-        memcpy (&nullobj,ob,sizeof(nullobj));
-
-        //
-        // player object needs special treatment as it's in WL_AGENT.C and not in
-        // WL_ACT2.C which could cause problems for the relative addressing
-        //
-        if (ob == player)
-            nullobj.state = (statetype *)((uintptr_t)nullobj.state - (uintptr_t)&s_player);
-        else
-            nullobj.state = (statetype *)((uintptr_t)nullobj.state - (uintptr_t)&s_grdstand);
-
-        fwrite (&nullobj,sizeof(nullobj),1,file);
+        byte obclass = ((objtype *)s_objptr[i])->obclass;
+        WSV_Put (&obclass,sizeof(obclass));
     }
 
-    nullobj.active = ac_badobject;          // end of file marker
-    DiskFlopAnim (x,y);
-    fwrite (&nullobj,sizeof(nullobj),1,file);
+    //
+    // the player object needs special treatment as it's in WL_AGENT.C and not
+    // in WL_ACT2.C, which could cause problems for the relative addressing --
+    // so state pointers go out as offsets and are rebased on load. Done in
+    // place and undone straight after, so the column writer sees the same
+    // objects the game is still running on.
+    //
+    for (i = 0; i < (int)count; i++)
+    {
+        ob = (objtype *)s_objptr[i];
+        ob->state = (statetype *)((uintptr_t)ob->state -
+                                  (uintptr_t)(ob == player ? &s_player : &s_grdstand));
+    }
+
+    WSV_PutColumnsPtr (s_objptr,count,OBJ_SAVE_BYTES);
+
+    for (i = 0; i < (int)count; i++)
+    {
+        ob = (objtype *)s_objptr[i];
+        ob->state = (statetype *)((uintptr_t)ob->state +
+                                  (uintptr_t)(ob == player ? &s_player : &s_grdstand));
+    }
 
     DiskFlopAnim (x,y);
     laststatobjnum = (word)(laststatobj - statobjlist);
-    fwrite (&laststatobjnum,sizeof(laststatobjnum),1,file);
+    WSV_Put (&laststatobjnum,sizeof(laststatobjnum));
     checksum = DoChecksum(&laststatobjnum,sizeof(laststatobjnum),checksum);
 
     DiskFlopAnim (x,y);
+    WSV_PutColumns (statobjlist,laststatobjnum,sizeof(*statobjlist),sizeof(*statobjlist));
     for (statobj = &statobjlist[0]; statobj < laststatobj; statobj++)
-    {
-        fwrite (statobj,sizeof(*statobj),1,file);
         checksum = DoChecksum(statobj,sizeof(*statobj),checksum);
-    }
 
     DiskFlopAnim (x,y);
-    for (door = &doorobjlist[0]; door < lastdoorobj; door++)
     {
-        fwrite (door,sizeof(*door),1,file);
-        checksum = DoChecksum(door,sizeof(*door),checksum);
+        word ndoors = (word)(lastdoorobj - doorobjlist);
+        doorobj_t *door;
+        WSV_Put (&ndoors,sizeof(ndoors));
+        WSV_PutColumns (doorobjlist,ndoors,sizeof(*doorobjlist),sizeof(*doorobjlist));
+        for (door = &doorobjlist[0]; door < lastdoorobj; door++)
+            checksum = DoChecksum(door,sizeof(*door),checksum);
     }
 
     DiskFlopAnim (x,y);
-    fwrite (&pwallstate,sizeof(pwallstate),1,file);
+    WSV_Put (&pwallstate,sizeof(pwallstate));
     checksum = DoChecksum(&pwallstate,sizeof(pwallstate),checksum);
-    fwrite (&pwalltile,sizeof(pwalltile),1,file);
+    WSV_Put (&pwalltile,sizeof(pwalltile));
     checksum = DoChecksum(&pwalltile,sizeof(pwalltile),checksum);
-    fwrite (&pwallx,sizeof(pwallx),1,file);
+    WSV_Put (&pwallx,sizeof(pwallx));
     checksum = DoChecksum(&pwallx,sizeof(pwallx),checksum);
-    fwrite (&pwally,sizeof(pwally),1,file);
+    WSV_Put (&pwally,sizeof(pwally));
     checksum = DoChecksum(&pwally,sizeof(pwally),checksum);
-    fwrite (&pwalldir,sizeof(pwalldir),1,file);
+    WSV_Put (&pwalldir,sizeof(pwalldir));
     checksum = DoChecksum(&pwalldir,sizeof(pwalldir),checksum);
-    fwrite (&pwallpos,sizeof(pwallpos),1,file);
+    WSV_Put (&pwallpos,sizeof(pwallpos));
     checksum = DoChecksum(&pwallpos,sizeof(pwallpos),checksum);
 
     //
     // write out checksum
     //
-    fwrite (&checksum,sizeof(checksum),1,file);
+    WSV_Put (&checksum,sizeof(checksum));
 
-    fwrite (&lastgamemusicoffset,sizeof(lastgamemusicoffset),1,file);
+    WSV_Put (&lastgamemusicoffset,sizeof(lastgamemusicoffset));
 
     return true;
 }
@@ -487,50 +573,59 @@ boolean SaveTheGame (FILE *file, int x, int y)
 =
 = LoadTheGame
 =
+= Mirror of SaveTheGame above -- see its comment for the stream and the
+= column-major record layout.
+=
 ==================
 */
 
-boolean LoadTheGame (FILE *file, int x, int y)
+boolean LoadTheGame (int x, int y)
 {
     int       i,j;
     int       actnum = 0;
-    word      laststatobjnum;
+    word      laststatobjnum,count,ndoors;
     word      *map,tile;
     int32_t   checksum,oldchecksum;
-    objtype   *newobj = NULL;
-    objtype   nullobj;
     statobj_t *statobj;
     doorobj_t *door;
 
     checksum = 0;
 
     DiskFlopAnim (x,y);
-    fread (&gamestate,sizeof(gamestate),1,file);
+    WSV_Get (&gamestate,sizeof(gamestate));
     checksum = DoChecksum(&gamestate,sizeof(gamestate),checksum);
 
     DiskFlopAnim (x,y);
-    fread (LevelRatios,sizeof(LevelRatios),1,file);
+    WSV_Get (LevelRatios,sizeof(LevelRatios));
     checksum = DoChecksum(LevelRatios,sizeof(LevelRatios),checksum);
 
     DiskFlopAnim (x,y);
     SetupGameLevel ();
 
     DiskFlopAnim (x,y);
-    fread (tilemap,sizeof(tilemap),1,file);
+    WSV_Get (tilemap,sizeof(tilemap));
     checksum = DoChecksum(tilemap,sizeof(tilemap),checksum);
 #ifdef REVEALMAP
     DiskFlopAnim (x,y);
-    fread (mapseen,sizeof(mapseen),1,file);
+    WSV_Get (mapseen,sizeof(mapseen));
     checksum = DoChecksum(mapseen,sizeof(mapseen),checksum);
 #endif
     DiskFlopAnim (x,y);
 
+    //
+    // Actor-at grid: the stored value is the grid XOR the tile map (see
+    // SaveTheGame). tilemap has just been read back, so undoing it is one XOR.
+    //
     for (i = 0; i < mapwidth; i++)
     {
         for (j = 0; j < mapheight; j++)
         {
-            fread (&actnum,sizeof(word),1,file);
-            checksum = DoChecksum(&actnum,sizeof(word),checksum);
+            word diff = 0, w;
+
+            WSV_Get (&diff,sizeof(diff));
+            w = (word)(diff ^ (word)tilemap[i][j]);
+            actnum = (int)w;
+            checksum = DoChecksum(&w,sizeof(w),checksum);
 
             if (actnum & 0x8000)
                 actorat[i][j] = &objlist[actnum & 0x7fff];
@@ -539,67 +634,81 @@ boolean LoadTheGame (FILE *file, int x, int y)
         }
     }
 
-    fread (areaconnect,sizeof(areaconnect),1,file);
-    fread (areabyplayer,sizeof(areabyplayer),1,file);
+    WSV_Get (areaconnect,sizeof(areaconnect));
+    WSV_Get (areabyplayer,sizeof(areabyplayer));
 
     DiskFlopAnim (x,y);
     InitActorList ();
 
-    while (1)
+    //
+    // actors. The obclass column was written ahead of the record image
+    // precisely so this pass can exist: every object has to be CREATED (and
+    // so its slot in objlist fixed) before any column can be read into it,
+    // and the only thing that decides player-vs-actor is obclass.
+    //
+    count = 0;
+    WSV_Get (&count,sizeof(count));
+    if (count > MAXACTORS)
+        count = MAXACTORS;              // corrupt payload; EndLoad will reject it
+
+    for (i = 0; i < (int)count; i++)
     {
-        fread (&nullobj,sizeof(nullobj),1,file);
+        byte obclass = 0;
+        WSV_Get (&obclass,sizeof(obclass));
+        s_objptr[i] = (obclass == playerobj) ? (void *)player : (void *)GetNewActor();
+    }
 
-        if (nullobj.active == ac_badobject)
-            break;
+    WSV_GetColumnsPtr (s_objptr,count,OBJ_SAVE_BYTES);
 
-        if (nullobj.obclass == playerobj)
-        {
-            newobj = player;
-            nullobj.state = (statetype *)((uintptr_t)nullobj.state + (uintptr_t)&s_player);
-        }
-        else
-        {
-            newobj = GetNewActor();
-            nullobj.state = (statetype *)((uintptr_t)nullobj.state + (uintptr_t)&s_grdstand);
-        }
-
-        //
-        // skip the last 2 members so we don't copy over the links
-        //
-        memcpy (newobj,&nullobj,sizeof(nullobj) - (sizeof(nullobj.next) + sizeof(nullobj.prev)));
+    //
+    // rebase the state pointers the writer stored as offsets
+    //
+    for (i = 0; i < (int)count; i++)
+    {
+        objtype *ob = (objtype *)s_objptr[i];
+        ob->state = (statetype *)((uintptr_t)ob->state +
+                                  (uintptr_t)(ob == player ? &s_player : &s_grdstand));
     }
 
     DiskFlopAnim (x,y);
-    fread (&laststatobjnum,sizeof(laststatobjnum),1,file);
+    WSV_Get (&laststatobjnum,sizeof(laststatobjnum));
+    if (laststatobjnum > MAXSTATS)
+        laststatobjnum = MAXSTATS;      // corrupt payload; EndLoad will reject it
     laststatobj = &statobjlist[laststatobjnum];
     checksum = DoChecksum(&laststatobjnum,sizeof(laststatobjnum),checksum);
 
     DiskFlopAnim (x,y);
+    WSV_GetColumns (statobjlist,laststatobjnum,sizeof(*statobjlist),sizeof(*statobjlist));
     for (statobj = &statobjlist[0]; statobj < laststatobj; statobj++)
-    {
-        fread (statobj,sizeof(*statobj),1,file);
         checksum = DoChecksum(statobj,sizeof(*statobj),checksum);
-    }
 
     DiskFlopAnim (x,y);
+    //
+    // doors. The original read exactly (lastdoorobj - doorobjlist) of them and
+    // relied on SetupGameLevel having already rebuilt that pointer to the same
+    // value the save was written with. It always had -- but the count costs two
+    // bytes and turns a silent desync into an impossible one.
+    //
+    WSV_Get (&ndoors,sizeof(ndoors));
+    if (ndoors > MAXDOORS)
+        ndoors = MAXDOORS;              // corrupt payload; EndLoad will reject it
+    lastdoorobj = &doorobjlist[ndoors];
+    WSV_GetColumns (doorobjlist,ndoors,sizeof(*doorobjlist),sizeof(*doorobjlist));
     for (door = &doorobjlist[0]; door < lastdoorobj; door++)
-    {
-        fread (door,sizeof(*door),1,file);
         checksum = DoChecksum(door,sizeof(*door),checksum);
-    }
 
     DiskFlopAnim(x,y);
-    fread (&pwallstate,sizeof(pwallstate),1,file);
+    WSV_Get (&pwallstate,sizeof(pwallstate));
     checksum = DoChecksum(&pwallstate,sizeof(pwallstate),checksum);
-    fread (&pwalltile,sizeof(pwalltile),1,file);
+    WSV_Get (&pwalltile,sizeof(pwalltile));
     checksum = DoChecksum(&pwalltile,sizeof(pwalltile),checksum);
-    fread (&pwallx,sizeof(pwallx),1,file);
+    WSV_Get (&pwallx,sizeof(pwallx));
     checksum = DoChecksum(&pwallx,sizeof(pwallx),checksum);
-    fread (&pwally,sizeof(pwally),1,file);
+    WSV_Get (&pwally,sizeof(pwally));
     checksum = DoChecksum(&pwally,sizeof(pwally),checksum);
-    fread (&pwalldir,sizeof(pwalldir),1,file);
+    WSV_Get (&pwalldir,sizeof(pwalldir));
     checksum = DoChecksum(&pwalldir,sizeof(pwalldir),checksum);
-    fread (&pwallpos,sizeof(pwallpos),1,file);
+    WSV_Get (&pwallpos,sizeof(pwallpos));
     checksum = DoChecksum(&pwallpos,sizeof(pwallpos),checksum);
 
     if (gamestate.secretcount)
@@ -637,9 +746,9 @@ boolean LoadTheGame (FILE *file, int x, int y)
 
     Thrust (0,0);    // set player->areanumber to the floortile you're standing on
 
-    fread (&oldchecksum,sizeof(oldchecksum),1,file);
+    WSV_Get (&oldchecksum,sizeof(oldchecksum));
 
-    fread (&lastgamemusicoffset,sizeof(lastgamemusicoffset),1,file);
+    WSV_Get (&lastgamemusicoffset,sizeof(lastgamemusicoffset));
 
     if (lastgamemusicoffset < 0)
         lastgamemusicoffset = 0;
