@@ -1154,25 +1154,64 @@ CP_Sound (int blank)
 //
 #define LSA_W   130
 #define LSA_H   42
-#define LSA_X   (((int)screenWidth  - LSA_W) / 2)
-#define LSA_Y   (((int)screenHeight - LSA_H) / 2)
+/* DrawWindow fills w x h and DrawOutline then draws its right and bottom edges
+ * at x+w / y+h, so a box occupies w+1 by h+1 pixels. Centre on THAT, or the
+ * result sits a pixel left of centre. */
+#define LSA_X   (((int)screenWidth  - (LSA_W + 1)) / 2)
+#define LSA_Y   (((int)screenHeight - (LSA_H + 1)) / 2)
+
+/* Where DiskFlopAnim should draw its spinning-disk frames, set by
+ * DrawLSAction to match the layout it just chose. Stays (0,0) when the icon is
+ * not baked, which DiskFlopAnim (wl_main.c) reads as "no animation" -- and
+ * that also drops a full page flip per serialized field, since the anim called
+ * VW_UpdateScreen() every time to present a pic that was never drawn. */
+int LSA_IconX, LSA_IconY;
 
 void
 DrawLSAction (int which)
 {
+    const char *caption = which ? STR_SAVING "..." : STR_LOADING "...";
+    int  iconw = (int)pictable[C_DISKLOADING1PIC - STARTPICS].width;
+    int  iconh = (int)pictable[C_DISKLOADING1PIC - STARTPICS].height;
+    int  gap   = iconw ? 8 : 0;
+    word tw, th;
+    int  group, x;
+
     DrawWindow (LSA_X, LSA_Y, LSA_W, LSA_H, TEXTCOLOR);
     DrawOutline (LSA_X, LSA_Y, LSA_W, LSA_H, 0, HIGHLIGHT);
-    VWB_DrawPic (LSA_X + 8, LSA_Y + 5, C_DISKLOADING1PIC);
 
     fontnumber = 1;
     SETFONTCOLOR (0, TEXTCOLOR);
-    PrintX = LSA_X + 46;
-    PrintY = LSA_Y + 13;
+    VW_MeasurePropString (caption, &tw, &th);
 
-    if (!which)
-        US_Print (STR_LOADING "...");
-    else
-        US_Print (STR_SAVING "...");
+    /* Centre the icon and the caption AS A GROUP.
+     *
+     * The DOS layout was absolute: icon at +8, text at +46, sized so the pair
+     * filled a 130-wide box. This port bakes none of the control-panel pics,
+     * so C_DISKLOADING1PIC has width 0 and draws nothing -- leaving the 46
+     * pixels it would have occupied as empty space, with the caption sitting
+     * against the right half of an otherwise blank panel. Measured on the
+     * reported screen: 45 pixels of gap left of "Loading...", 27 to its right.
+     *
+     * Measuring the group instead centres the caption when there is no icon
+     * and keeps the icon+text pair centred if one is ever baked. */
+    group = iconw + gap + (int)tw;
+    x = LSA_X + (LSA_W - group) / 2;
+    if (x < LSA_X + 2)
+        x = LSA_X + 2;
+
+    LSA_IconX = LSA_IconY = 0;
+    if (iconw)
+    {
+        LSA_IconX = x;
+        LSA_IconY = LSA_Y + (LSA_H - iconh) / 2;
+        VWB_DrawPic (LSA_IconX, LSA_IconY, C_DISKLOADING1PIC);
+        x += iconw + gap;
+    }
+
+    PrintX = x;
+    PrintY = LSA_Y + (LSA_H - (int)th) / 2;
+    US_Print (caption);
 
     VW_UpdateScreen ();
 }
@@ -1274,7 +1313,7 @@ CP_LoadGame (int quick)
             DrawLSAction (0);
             loadedgame = true;
 
-            LoadTheGame (LSA_X + 8, LSA_Y + 5);
+            LoadTheGame (LSA_IconX, LSA_IconY);
 
             if ((rc = WSV_EndLoad ()) < 0)
             {
@@ -1335,7 +1374,7 @@ DrawLoadSaveScreen (int loadsave)
     ClearMScreen ();
     fontnumber = 1;
     DrawMouseBack ();
-    DrawWindow (LSM_X - 10, LSM_Y - 5, LSM_W, LSM_H, BKGDCOLOR);
+    DrawWindow (LSM_WIN_X, LSM_WIN_Y, LSM_W, LSM_H, BKGDCOLOR);
     DrawStripes (10);
 
     //
@@ -1410,7 +1449,7 @@ PrintLSEntry (int w, int color)
 
     DrawOutline (LSM_ENTRY_X, LSM_ENTRY_Y(w), LSM_ENTRY_W, LSM_ENTRY_H, color, color);
 
-    PrintX = LSM_ENTRY_X + 2;
+    PrintX = LSM_TEXT_X;
     PrintY = LSM_ENTRY_Y(w) + 1;
     fontnumber = 0;
 
@@ -1493,18 +1532,18 @@ CP_SaveGame (int quick)
 
             fontnumber = 0;
             if (!SaveGamesAvail[which])
-                VWB_Bar (LSM_X + LSItems.indent + 1, LSM_Y + which * 13 + 1,
-                         LSM_W - LSItems.indent - 16, 10, BKGDCOLOR);
+                VWB_Bar (LSM_ENTRY_X + 1, LSM_ENTRY_Y(which) + 1,
+                         LSM_ENTRY_W - 1, LSM_ENTRY_H - 1, BKGDCOLOR);
             VW_UpdateScreen ();
 
             if (US_LineInput
-                (LSM_X + LSItems.indent + 2, LSM_Y + which * 13 + 1, input, input, true,
-                 MaxGameName - 1, LSM_W - LSItems.indent - 30))
+                (LSM_TEXT_X, LSM_ENTRY_Y(which) + 1, input, input, true,
+                 MaxGameName - 1, LSM_TEXT_W))
             {
                 DrawLSAction (1);
 
                 WSV_BeginSave ();
-                SaveTheGame (LSA_X + 8, LSA_Y + 5);
+                SaveTheGame (LSA_IconX, LSA_IconY);
                 rc = WSV_EndSave (which, input);
 
                 if (rc < 0)
@@ -1526,8 +1565,8 @@ CP_SaveGame (int quick)
             }
             else
             {
-                VWB_Bar (LSM_X + LSItems.indent + 1, LSM_Y + which * 13 + 1,
-                         LSM_W - LSItems.indent - 16, 10, BKGDCOLOR);
+                VWB_Bar (LSM_ENTRY_X + 1, LSM_ENTRY_Y(which) + 1,
+                         LSM_ENTRY_W - 1, LSM_ENTRY_H - 1, BKGDCOLOR);
                 PrintLSEntry (which, HIGHLIGHT);
                 VW_UpdateScreen ();
                 SD_PlaySound (ESCPRESSEDSND);
@@ -3188,7 +3227,8 @@ HandleMenu (CP_iteminfo * item_i, CP_itemtype * items, void (*routine) (int w))
 void
 EraseGun (CP_iteminfo * item_i, CP_itemtype * items, int x, int y, int which)
 {
-    VWB_Bar (x - 1, y, 25, 16, BKGDCOLOR);
+    if (pictable[C_CURSOR1PIC - STARTPICS].width)   /* see DrawGun */
+        VWB_Bar (x - 1, y, 25, 16, BKGDCOLOR);
     SetTextColor (items + which, 0);
 
     PrintX = item_i->x + item_i->indent;
@@ -3225,8 +3265,17 @@ DrawGun (CP_iteminfo * item_i, CP_itemtype * items, int x, int *y, int which, in
      * -> "~w Game"). EraseGun has already repainted the outgoing item, so here
      * we only clear the INCOMING slot's gutter before printing it. */
     *y = basey + which * 13;
-    VWB_Bar (x - 1, *y, 25, 16, BKGDCOLOR);
-    VWB_DrawPic (x, *y, C_CURSOR1PIC);
+    /* Only clear the gutter if there is actually a cursor pic to put in it.
+     * This port bakes none of the control-panel pics, so the bar was erasing a
+     * 25x16 strip to draw nothing into -- harmless while the load/save slot
+     * boxes started 29 pixels in, but they are full width now and the strip
+     * lands inside one. EraseGun presents before the entry is repainted, so it
+     * would show as a hole flashing across the box on every cursor move. */
+    if (pictable[C_CURSOR1PIC - STARTPICS].width)
+    {
+        VWB_Bar (x - 1, *y, 25, 16, BKGDCOLOR);
+        VWB_DrawPic (x, *y, C_CURSOR1PIC);
+    }
     SetTextColor (items + which, 1);
 
     PrintX = item_i->x + item_i->indent;

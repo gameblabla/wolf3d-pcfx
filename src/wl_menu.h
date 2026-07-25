@@ -102,17 +102,32 @@
 #define LSM_X   WL_SX(85)
 #define LSM_Y   WL_SY(55)
 #define LSM_W   WL_SX(175)
-/* Gutter between the window's left edge and the slot boxes -- the DOS build's
- * gun-cursor column. Kept as a constant of its own because PrintLSEntry used
- * to read it out of LSItems.indent, which DrawMenu overwrites (see
- * DrawLoadSaveScreen): the first paint of an entry landed 19 pixels right of
- * every later one, and since this port's glyph renderer does not paint a
- * background the two copies stayed on screen on top of each other. */
-#define LSM_INDENT      WL_SX(24)
-#define LSM_ENTRY_X     (LSM_X + LSM_INDENT)          /* slot box left edge  */
-#define LSM_ENTRY_W     (LSM_W - LSM_INDENT - 15)     /* slot box width      */
+/* The window the slot boxes sit in. */
+#define LSM_WIN_X       (LSM_X - 10)
+#define LSM_WIN_Y       (LSM_Y - 5)
+
+/* Slot boxes, inset from the WINDOW by an equal margin on both sides.
+ *
+ * The DOS layout put them at LSM_X + 24 with a width of LSM_W - 24 - 15, i.e.
+ * a wide left gutter for the gun cursor and a narrow right one. Scaled to this
+ * plane that measured 29 pixels of gap on the left against 5 on the right --
+ * visibly shoved right inside their own window, and 22 pixels narrower than
+ * the space available. This port draws no gun cursor (none of the
+ * control-panel pics are baked; selection is shown by highlight colour), so
+ * the gutter has nothing to hold and the boxes can be centred and full width.
+ *
+ * Derived from LSM_WIN_X/LSM_W rather than LSM_X so the margin stays equal by
+ * construction, and kept as constants rather than read out of LSItems.indent,
+ * which DrawMenu overwrites -- that was the 19-pixel double-draw. */
+#define LSM_INDENT      WL_SX(24)                     /* DOS gutter; cursor x */
+#define LSM_ENTRY_PAD   6                             /* equal left/right gap */
+#define LSM_ENTRY_X     (LSM_WIN_X + LSM_ENTRY_PAD)
+#define LSM_ENTRY_W     (LSM_W - 2 * LSM_ENTRY_PAD)
 #define LSM_ENTRY_Y(w)  (LSM_Y + (w) * 13)            /* slot box top        */
 #define LSM_ENTRY_H     11
+/* Text inside a slot box, and the width US_LineInput may fill when renaming. */
+#define LSM_TEXT_X      (LSM_ENTRY_X + 3)
+#define LSM_TEXT_W      (LSM_ENTRY_W - 6)
 /* Sized from the slot count, not the DOS build's literal ten. With three
  * slots the old 10*13+10 drew a window 91 pixels taller than its contents --
  * an empty box hanging down over the mouse-back graphic at the bottom of the
@@ -187,6 +202,9 @@ void DrawMouseBack(void);
  * drawn with the baked font. See the definition -- this port bakes none of the
  * control-panel pics, so in practice it is always the caption. */
 void DrawMenuTitle(int chunknum,const char *caption);
+/* Anchor DrawLSAction chose for the spinning-disk animation, or (0,0) when the
+ * disk pic is not baked -- DiskFlopAnim treats that as "no animation". */
+extern int LSA_IconX,LSA_IconY;
 void DrawWindow(int x,int y,int w,int h,int wcolor);
 void DrawOutline(int x,int y,int w,int h,int color1,int color2);
 void WaitKeyUp(void);
