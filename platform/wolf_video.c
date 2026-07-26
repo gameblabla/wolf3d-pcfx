@@ -1266,6 +1266,7 @@ int WV_TitleShow(int steps)
  * step), so this is close to the cheapest way to blank the two buffers. */
 void WV_TitleHide(int steps)
 {
+    s_title_ready = 0;
     (void)steps;   /* kept for API stability; no longer used for a ramp */
 
     /* Buffers 0 and 1 just held 16bpp title pixels (display copy and
