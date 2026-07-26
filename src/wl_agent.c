@@ -450,7 +450,7 @@ void DrawHUD (void)
         char str[8];
         int len, x;
 
-        hud_strip_blit (face, HUD_OVERSCAN, (HUD_STRIP_H - fh) / 2);
+        hud_strip_blit (face, HUD_OVERSCAN, (HUD_STRIP_H - fh) / 2 - 8);
         x = HUD_OVERSCAN + (fw ? fw : 24) + HUD_ICON_GAP;
 
         ltoa (gamestate.health, str, 10);
