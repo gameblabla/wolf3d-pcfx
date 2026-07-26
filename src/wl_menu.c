@@ -430,6 +430,7 @@ US_ControlPanel (ScanCode scancode)
                 if (!ingame)
                     StartCPMusic (INTROSONG);
                 VL_FadeOut (0, 255, 0, 0, 0, 10);
+                WaitKeyUp ();
                 break;
 
             default:
