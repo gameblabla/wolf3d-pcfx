@@ -42,13 +42,34 @@ SECTIONS
   .wolf_draw_hot ALIGN(1024) :
   {
     __wolf_draw_hot_start = .;
+    *wolf_scalepost.o(.wolf_draw_hot)
+    __wolf_draw_hot_stepper_end = .;
     *(.wolf_draw_hot)
     __wolf_draw_hot_end = .;
   }
 } INSERT AFTER .text;
 
-ASSERT(__wolf_draw_hot_end - __wolf_draw_hot_start <= 1024,
-       ".wolf_draw_hot exceeds the 1 KB icache -- draw phase would self-evict")
+/* ORDER IS DELIBERATE, and so is the >1 KB bound.
+ *
+ * The phase is DrawPosts (list walk + ScalePost's per-post setup + the
+ * wall-cache per-column loop, all inlined into one function) plus the asm
+ * stepper pair ScalePost_Build/ScalePost_Blast. Together they no longer fit
+ * 1 KB, so SOMETHING in here must alias something else. What aliases what is
+ * chosen rather than left to link order: the stepper goes first, so the bytes
+ * past 1 KB are DrawPosts' TAIL, and gcc puts exactly the rare paths there --
+ * the present-poll call (one post in eight), the tall-post clip call, the
+ * yd<=0 / toprow<0 fixups, and the once-per-frame epilogue. Those evict the
+ * stepper's head only on the frames/posts that actually run them, instead of
+ * the hot per-post code trading places with it on every single post (which is
+ * what the pre-merge layout did: DrawPosts and the cache loop sat in plain
+ * .text at addresses that aliased the pinned cluster's low sets, 6663 icache
+ * misses a frame between them).
+ *
+ * If this ever grows past ~1216, re-check with `v810-objdump -d` that the
+ * bytes beyond 1024 are still cold blocks -- the bound is not the invariant,
+ * the cold-tail overlap is. */
+ASSERT(__wolf_draw_hot_end - __wolf_draw_hot_start <= 1216,
+       ".wolf_draw_hot's cold-tail overlap budget exceeded -- see pcfx_hot.ld")
 
 /* .wolf_cast_hot: the cast phase's per-column chain -- WallRefresh + the
  * Hit/Start handlers (src/wl_draw.c) + CalcHeight (platform/

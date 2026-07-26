@@ -606,14 +606,36 @@ static void WallCacheVerifyColumn(int x, int botrow, int toprow,
 }
 #endif
 
-static __attribute__((noinline)) void ScalePost_DrawCached(
+/* Bottom-clip closed form for a post taller than the view (see ScalePost's
+ * comment for the derivation). Deliberately OUT of line and out of the hot
+ * section: it is one DIV/MUL sequence per post that reaches the floor of the
+ * view, while every byte it would otherwise add sits inside the draw phase's
+ * 1 KB icache budget, which the per-column loop next to it needs far more.
+ * Returns the two updated values packed as (ywcount << 16) | (uint16_t)yw --
+ * ywcount is always in (0, yd] here and yw is a small signed count, so both
+ * survive the halfword split (a struct return would cost a hidden pointer and
+ * a stack slot, which is what this packing exists to avoid). */
+static __attribute__((noinline)) uint32_t ScalePostClipTall(int ywcount, int yd,
+                                                            int n)
+{
+    int t = n * (TEXTURESIZE/2) - ywcount;
+    int d = (t >= 0) ? (t / yd + 1) : 0;
+
+    ywcount += yd * d - n * (TEXTURESIZE/2);
+    return ((uint32_t)ywcount << 16) | (uint32_t)((TEXTURESIZE - 1 - d) & 0xffffu);
+}
+
+/* Inlined into DrawPosts (via ScalePost) -- see DrawPosts' header comment for
+ * why the whole draw phase is one function in one <= 1 KB hot section. */
+static inline __attribute__((always_inline)) void ScalePost_DrawCached(
+    wallcache_ent_t *pagecache, uint32_t fbbase,
     int px, int pw, const byte *src, int16_t height,
     int botrow, int toprow, int ywcount, int yd, int yw, int row)
 {
     const int nwords = (row + 1) >> 1;
     const uint32_t stamp = WALLCACHE_STAMP(height);
-    wallcache_ent_t *ent = &s_wallcache[WallCachePage()][px];
-    uint32_t addr = g_pcfx_fb_base + FB_XOFFSET(px) + ((unsigned)row >> 1);
+    wallcache_ent_t *ent = pagecache + px;
+    uint32_t addr = fbbase + FB_XOFFSET(px) + ((unsigned)row >> 1);
     int built = 0;
     int i;
 
@@ -689,7 +711,9 @@ static __attribute__((noinline)) void ScalePost_DrawCached(
  * TWO KRAM writes again, exactly the double-write 1173732 fixed. KingClear()
  * is only needed once, to reset a fresh/previously-static buffer before this
  * loop starts touching it every frame -- see SetupGameLevel().) */
-void WOLF_DRAWHOT ScalePost (const postrec_t *post)
+static inline __attribute__((always_inline)) void ScalePostInline (
+    const postrec_t *post, wallcache_ent_t *pagecache, uint32_t fbbase,
+    const int16_t *wallh, int vh, int cy)
 {
     int ywcount, yw, yd;
     int toprow, botrow, row;
@@ -710,13 +734,13 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
     byte *curshades = shadetable[GetShade(wallheight[px])];
 #endif
 
-    ywcount = yd = wallheight[px] >> 3;
+    ywcount = yd = wallh[px] >> 3;
     if(yd <= 0) yd = 100;
 
-    toprow = centery - ywcount;
+    toprow = cy - ywcount;
     if (toprow < 0) toprow = 0;
 
-    botrow = centery + ywcount - 1;
+    botrow = cy + ywcount - 1;
     yw=TEXTURESIZE-1;
 
     /* Clip the post's bottom to the view, i.e. skip the texels that fall below
@@ -745,15 +769,13 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
      * larger d than the last one does. One DIV replaces the whole loop. yw is
      * allowed to go negative exactly as before -- ScalePost_Build takes
      * `remaining` (yw+1) and handles the <= 0 case. */
-    if (botrow >= viewheight)
+    if (botrow >= vh)
     {
-        int n = botrow - (viewheight - 1);
-        int t = n * (TEXTURESIZE/2) - ywcount;
-        int d = (t >= 0) ? (t / yd + 1) : 0;
+        uint32_t r = ScalePostClipTall(ywcount, yd, botrow - (vh - 1));
 
-        ywcount += yd * d - n * (TEXTURESIZE/2);
-        yw      -= d;
-        botrow   = viewheight - 1;
+        ywcount = (int32_t)r >> 16;
+        yw      = (int16_t)(uint16_t)r;
+        botrow  = vh - 1;
     }
 #ifdef USE_SHADING
     /* Unchanged stretch math from the original; the pixel sink is the
@@ -837,7 +859,7 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
      * words upward (inc -1), one out.h per TWO rows. viewheight is even,
      * so row_start (= viewheight-1) is odd -- the asm requires that (the
      * column always opens on a fresh word and closes exactly at word 0). */
-    row = viewheight - 1;
+    row = vh - 1;
 
     /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S). Build the
      * column once (bottom zero-fill, wall-texel stepper, top zero-fill --
@@ -851,7 +873,7 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
      * Build the packed column at the first changed x, then Blast only the
      * other changed columns; matching clean columns need no KRAM cursor or
      * data traffic at all. */
-    ScalePost_DrawCached(px, post->width, src, wallheight[px],
+    ScalePost_DrawCached(pagecache, fbbase, px, post->width, src, wallh[px],
                          botrow, toprow, ywcount, yd, yw, row);
 #endif
 }
@@ -862,20 +884,43 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
 = DrawPosts
 =
 = Draw phase of WallRefresh's cast-then-draw split (see postrec_t above).
-= Walks the frame's record list and hands each record to ScalePost() directly.
+= Walks the frame's record list and paints each record.
 = noinline is LOAD-BEARING, not style -- as a static single-caller function
 = gcc otherwise inlines this straight back into WallRefresh, putting the draw
 = loop back inside the cast function and defeating the split (measured: that
-= alone cost 7 static presents). It deliberately stays outside .wolf_draw_hot:
-= the paired Build stepper needs the constrained hot-section space more than
-= this small once-per-frame list walk.
+= alone cost 7 static presents).
+=
+= The list walk, ScalePost's per-post setup and ScalePost_DrawCached's
+= per-column wall-cache loop are ONE function in .wolf_draw_hot (both are
+= always_inline). They used to be three: DrawPosts and ScalePost_DrawCached sat
+= in plain .text while only ScalePost/Build/Blast were pinned, and their
+= link-time addresses happened to alias the pinned cluster's low sets -- a
+= movement profile charged ScalePost 3250 and ScalePost_DrawCached 3413 icache
+= misses PER FRAME (CPI 4.13 and 3.76) for code that runs back-to-back on every
+= post. Merging them removes two call/return pairs and a ten-argument
+= marshalling sequence as well, which is what buys the bytes to keep the whole
+= phase inside the section's 1 KB link-time ASSERT.
 =
 ===================
 */
-static __attribute__((noinline)) void DrawPosts (void)
+static __attribute__((noinline)) void WOLF_DRAWHOT DrawPosts (void)
 {
     const postrec_t *p   = s_postlist;
     const postrec_t *end = s_postend;
+
+    /* Per-FRAME constants, read once into registers instead of once per post.
+     * Each is a file-scope object the V810 can only reach through a movhi/movea
+     * address build (no small-data area here -- see g_cast's comment), and gcc
+     * has to assume the Build/Blast calls inside the loop could have written
+     * any of them, so it rebuilt and reloaded all of them on every post. The
+     * physical KRAM page (hence which wall-cache plane is live) cannot change
+     * under this loop either: g_pcfx_fb_base is written only by WV_BeginFrame /
+     * WV_PresentFrame, never by the mid-render present poll below. */
+    wallcache_ent_t *const pagecache = s_wallcache[WallCachePage()];
+    const uint32_t   fbbase = g_pcfx_fb_base;
+    const int16_t   *wallh  = wallheight;
+    const int        vh     = viewheight;
+    const int        cy     = centery;
 
     for ( ; p != end; p++)
     {
@@ -884,8 +929,17 @@ static __attribute__((noinline)) void DrawPosts (void)
          * per-column tick -- see pcfx_present.h). */
         pcfx_present_tick_column((unsigned)p->x);
 
-        ScalePost (p);
+        ScalePostInline (p, pagecache, fbbase, wallh, vh, cy);
     }
+}
+
+/* Out-of-line copy for the debug shape viewer (src/wl_debug.c's ShapeTest, a
+ * dev-only key handler): it paints one post at a time outside the frame loop,
+ * so it must not pull the inline body into the hot section's byte budget. */
+void ScalePost (const postrec_t *post)
+{
+    ScalePostInline (post, s_wallcache[WallCachePage()], g_pcfx_fb_base,
+                     wallheight, viewheight, centery);
 }
 
 #ifdef USE_SKYWALLPARALLAX

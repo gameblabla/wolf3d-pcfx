@@ -1214,8 +1214,17 @@ typedef struct
     int16_t  x;                         /* first screen column of the post   */
     int16_t  width;                     /* columns it covers                 */
     byte    *source;                    /* texture column                    */
-} postrec_t;
+} __attribute__((aligned(4))) postrec_t;
+/* aligned(4) is LOAD-BEARING: v810-gcc gives structs BYTE alignment by default
+ * and then open-codes every member access as ld.b/st.b plus shifts and ors --
+ * `source` alone cost four ld.b + three shifts + two ors to read, on every post
+ * of every frame, in both the cast (Start*Post fills a record) and draw
+ * (DrawPosts reads it back) phases, whose code size is the icache budget this
+ * renderer is bound by. The same trap is documented for the wall-cache record
+ * in src/wl_draw.c. Field offsets are unchanged; only the alignment is. */
 
+/* The renderer's own copy of this is inlined into DrawPosts (src/wl_draw.c);
+ * this out-of-line one exists for wl_debug.c's ShapeTest alone. */
 void    ScalePost (const postrec_t *post);
 void    ThreeDRefresh (void);
 void    CalcTics (void);
