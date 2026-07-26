@@ -1012,7 +1012,7 @@ static void DrawSndRow (int row, int value, boolean selected)
     US_CPrint (SndRowLabel[row]);
 
     SETFONTCOLOR (TEXTCOLOR, BKGDCOLOR);
-    PrintX = WL_SX(14);
+    PrintX = WL_SX(11);
     PrintY = y;
     US_Print (STR_NONE);
     PrintX = WL_SX(266);
