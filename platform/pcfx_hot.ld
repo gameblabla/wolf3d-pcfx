@@ -78,10 +78,32 @@ ASSERT(__wolf_draw_hot_end - __wolf_draw_hot_start <= 1216,
  * boundary, making its intra-phase conflict pattern a deliberate constant
  * instead of a re-roll every time unrelated code shifts link addresses (see
  * src/wl_draw.c's WOLF_CASTHOT comment for the measured motivation). */
+/* .wolf_open_hot: the cast phase's SECOND pass -- OpenPosts (src/wl_draw.c)
+ * plus CalcHeight (platform/wolf_calcheight.S). It runs once per frame, after
+ * the trace loop has finished, so it is a phase of its own: a 1 KB-aligned
+ * cluster under 1 KB cannot evict itself, exactly like .wolf_draw_hot's
+ * stepper. It shares cache sets with the other phases on purpose -- they never
+ * run at the same time, so the cost is one refill of ~600 bytes per frame. */
+SECTIONS
+{
+  .wolf_open_hot ALIGN(1024) :
+  {
+    __wolf_open_hot_start = .;
+    *(.wolf_open_hot)
+    __wolf_open_hot_end = .;
+  }
+} INSERT AFTER .text;
+
+ASSERT(__wolf_open_hot_end - __wolf_open_hot_start <= 1024,
+       ".wolf_open_hot exceeds the 1 KB icache -- post-open pass would self-evict")
+
 SECTIONS
 {
   .wolf_cast_hot ALIGN(1024) :
   {
+    /* WallRefresh first: it must begin exactly on the 1 KB boundary -- see
+     * WOLF_TRACEHOT in src/wl_draw.c. */
+    *(.wolf_cast_hot.trace)
     *(.wolf_cast_hot)
   }
 } INSERT AFTER .text;

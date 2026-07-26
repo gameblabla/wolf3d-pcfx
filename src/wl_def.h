@@ -1213,8 +1213,28 @@ typedef struct
 {
     int16_t  x;                         /* first screen column of the post   */
     int16_t  width;                     /* columns it covers                 */
-    byte    *source;                    /* texture column                    */
+    int16_t  height;                    /* projected wall height (CalcHeight) */
+    uint16_t flags;                     /* POST_* below                      */
+    /* The cast phase records what it HIT; OpenPosts (src/wl_draw.c) turns that
+     * into the texture-page pointer the draw phase wants, in a second pass
+     * where the trace loop's code is no longer competing for the icache. The
+     * two never coexist -- resolving a post is exactly the moment `open` dies
+     * and `source` is born -- so they share the word rather than costing a
+     * second 256-entry array (RAM here is down to ~24 KB of heap under a 2 MB
+     * cap, so a parallel list is not affordable: one measured 5 KB attempt
+     * pushed SafeMalloc into Quit at level load). */
+    union {
+        byte    *source;                /* texture column, once resolved     */
+        struct {
+            uint16_t hit;               /* tilehit the ray landed on         */
+            int16_t  tex;               /* texture column within the tile    */
+        } open;
+    } u;
 } __attribute__((aligned(4))) postrec_t;
+
+#define POST_HORIZ     1u               /* horizontal wall face (else vert)  */
+#define POST_ADJDOOR   2u               /* pushwall's neighbour is a door    */
+#define POST_RESOLVED  4u               /* u.source already valid (doors)    */
 /* aligned(4) is LOAD-BEARING: v810-gcc gives structs BYTE alignment by default
  * and then open-codes every member access as ld.b/st.b plus shifts and ors --
  * `source` alone cost four ld.b + three shifts + two ors to read, on every post

@@ -284,7 +284,8 @@ void ShapeTest (void)
                 r.x = (int16_t)((screenWidth / 2)
                                 - ((TEXTURESIZE / 2) * scaleFactor));
                 r.width = 1;
-                r.source = addr;
+                r.flags = POST_RESOLVED;
+                r.u.source = addr;
 
                 centery = screenHeight / 2;
                 oldviewheight = viewheight;
@@ -292,13 +293,14 @@ void ShapeTest (void)
 
                 for (x = 0, j = 0; x < TEXTURESIZE * scaleFactor; x++, j++, r.x++)
                 {
+                    r.height = (int16_t)(256 * scaleFactor);
                     wallheight[r.x] = 256 * scaleFactor;
                     ScalePost (&r);
 
                     if (j == scaleFactor)
                     {
                         j = 0;
-                        r.source += TEXTURESIZE;
+                        r.u.source += TEXTURESIZE;
                     }
                 }
 

@@ -2776,3 +2776,49 @@ The remaining profile is still icache-dominated -- WallRefresh alone holds
 ~40% of all instruction-cache misses -- so the next structural lever is
 unchanged from the 2026-07-22 analysis: a two-pass cast that splits the
 per-column code into two footprints that individually approach 1 KB.
+
+## 2026-07-26 pass: measuring past the vblank plateau (`WOLF_PCFX_BENCH_FREERUN`)
+
+Everything below the 45.30 fps entry ran into a measurement problem worth
+recording before the results that used it. The uncapped movement number stopped
+responding to real work reductions: three consecutive changes that cut icache
+misses by 25%, 11% and 10% moved it 45.08 -> 45.18 -> 45.91 -> 45.22, i.e.
+nothing outside noise, while the static run moved 731 -> 870 -> 923 -> 940.
+
+The cause is the presenter, not the renderer. A finished frame can only be
+shown inside the ~19-raster vblank window, once per field, so frame time is
+quantised to whole fields: at 45 fps roughly 70% of frames take one field and
+30% take two, and the freed cycles show up as `pcfx_present_flush` spin
+(61.8M -> 145.4M over the same window) rather than as frames. Uncapped movement
+fps is a step function of render cost here, useless for A/B until the step is
+crossed.
+
+`make BENCH=1 EXTRA="-DWOLF_PCFX_UNCAPPED -DWOLF_PCFX_BENCH_FREERUN"` builds a
+measurement-only image whose `WV_PresentFrame` flips immediately instead of
+pending on vblank (platform/wolf_video.c). It tears, and it is never shipped;
+what it buys is that presented frames per elapsed field become LINEAR in
+renderer cost again, so a 5% saving reads as 5%. Use it for A/B; use the normal
+uncapped build to answer "does it hit 60 fps yet", since only that one carries
+the real presentation constraint.
+
+## 2026-07-26 pass: deferred post opening and an in-window present (60 fps uncapped)
+
+The cast phase is now two passes. The per-column trace records a post's wall
+hit, texture column, and projected height; `OpenPosts()` resolves wall pages
+and fills the `wallheight[]` span after all rays have completed. The resolution
+pass and `CalcHeight` occupy their own 1 KiB-aligned section, while the trace
+loop keeps its DDA state in registers and publishes it only when opening a new
+post. This keeps the common coalesced-post hit path out of the page lookup and
+state-store traffic.
+
+The freerun diagnostic measured **3212/3050 = 63.08 fps**. More importantly,
+the normal tear-safe presenter now polls once immediately after queuing a
+completed page: if rendering ends inside the already legal vblank window, it
+flips in that same field instead of unconditionally missing it. The normal
+uncapped movement run measured **3107/3050 = 61.06 fps**, exceeding the 60 fps
+goal without changing the 256x240 internal frame or KING's 512x256 BG0.
+
+Correctness: the static field-2000 screenshot is pixel-identical (0 differing
+pixels) to the pre-change deferred-present reference. The triple-buffer
+rotation handles both a queued page and an immediately displayed page, so the
+next render target is always a valid non-display page.

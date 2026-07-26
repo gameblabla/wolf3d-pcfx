@@ -78,6 +78,23 @@ int16_t *spanstart;
  * the new accidental layout while the static scene's went DOWN.) */
 #define WOLF_CASTHOT __attribute__((section(".wolf_cast_hot")))
 
+/* WOLF_TRACEHOT: WallRefresh itself, first in .wolf_cast_hot so that it starts
+ * ON the section's 1 KB alignment. It is the single most icache-bound function
+ * in the program and it is larger than the whole cache, so where its own
+ * wrap-around lands is worth choosing rather than inheriting from link order:
+ * anchored at a 1 KB boundary, the bytes past 1024 fall on its per-frame
+ * prologue instead of, as measured before this, on the middle of the per-column
+ * trace loop (four buckets inside the loop were taking ~1M icache misses each
+ * from the self-conflict alone). */
+#define WOLF_TRACEHOT __attribute__((section(".wolf_cast_hot.trace")))
+
+/* WOLF_OPENHOT: the cast phase's second pass (OpenPosts here, CalcHeight in
+ * platform/wolf_calcheight.S) -- its own 1 KB-aligned, <= 1 KB section, so
+ * that pass is conflict-free by construction the way .wolf_draw_hot's stepper
+ * is. It deliberately shares cache sets with the trace loop's section: the two
+ * never run at the same time, so one refill per frame is all that costs. */
+#define WOLF_OPENHOT __attribute__((section(".wolf_cast_hot")))
+
 int16_t *wallheight WOLF_COLHOT;
 
 //
@@ -197,6 +214,29 @@ void    ScaleSkyPost();
 static postrec_t  s_postlist[WV_SCREEN_WIDTH];
 static postrec_t *s_postend;            /* one past the last record; the post
                                            being widened is s_postend[-1]     */
+
+/* ---- DEFERRED POST OPENING: the cast phase's own second pass ---------------
+ * Same medicine as the cast-then-draw split above, applied one level deeper.
+ *
+ * Opening a post used to finish the job on the spot, inside the trace loop:
+ * the vertwall[]/horizwall[]/DOORWALL selection and PM_GetWallPage(). That put
+ * that table-walking code into the same 1 KB direct-mapped icache as the
+ * ~1300-byte trace loop that runs on EVERY column, and the profile showed what
+ * it cost: StartVertPost at CPI 5.60, i.e. mostly re-fetching itself, and 6.9M
+ * of the cast phase's icache misses over the movement bench.
+ *
+ * Now an open only records what it hit (postrec_t's `u.open`, in the word the
+ * resolved texture pointer will occupy) and OpenPosts() resolves the batch
+ * afterwards, with the trace loop's code no longer resident. Doors resolve
+ * inline and mark themselves POST_RESOLVED -- they are rare, and their page
+ * choice depends on doorobjlist state the record does not carry.
+ *
+ * `wallheight[]` is filled by that same pass, per POST SPAN rather than per
+ * column: the merge path's `wallheight[pixx] = wallheight[pixx-1]` existed only
+ * because the height was known at open time. It is read by wl_scale.c's sprite
+ * occlusion (which needs every column) and by the draw phase (which needs only
+ * the post's own), so the post carries it in `height` and the span fill happens
+ * once per post there. */
 
 #ifdef USE_SKYWALLPARALLAX
 byte    *postsourcesky;
@@ -713,14 +753,14 @@ static inline __attribute__((always_inline)) void ScalePost_DrawCached(
  * loop starts touching it every frame -- see SetupGameLevel().) */
 static inline __attribute__((always_inline)) void ScalePostInline (
     const postrec_t *post, wallcache_ent_t *pagecache, uint32_t fbbase,
-    const int16_t *wallh, int vh, int cy)
+    int vh, int cy)
 {
     int ywcount, yw, yd;
     int toprow, botrow, row;
     byte col;
     uint32_t addr;
     const int   px  = post->x;          /* record fields once, into registers */
-    const byte *src = post->source;
+    const byte *src = post->u.source;
 
 #ifdef USE_SKYWALLPARALLAX
     if (tilehit == 16)
@@ -734,7 +774,7 @@ static inline __attribute__((always_inline)) void ScalePostInline (
     byte *curshades = shadetable[GetShade(wallheight[px])];
 #endif
 
-    ywcount = yd = wallh[px] >> 3;
+    ywcount = yd = post->height >> 3;
     if(yd <= 0) yd = 100;
 
     toprow = cy - ywcount;
@@ -873,7 +913,7 @@ static inline __attribute__((always_inline)) void ScalePostInline (
      * Build the packed column at the first changed x, then Blast only the
      * other changed columns; matching clean columns need no KRAM cursor or
      * data traffic at all. */
-    ScalePost_DrawCached(pagecache, fbbase, px, post->width, src, wallh[px],
+    ScalePost_DrawCached(pagecache, fbbase, px, post->width, src, post->height,
                          botrow, toprow, ywcount, yd, yw, row);
 #endif
 }
@@ -918,7 +958,6 @@ static __attribute__((noinline)) void WOLF_DRAWHOT DrawPosts (void)
      * WV_PresentFrame, never by the mid-render present poll below. */
     wallcache_ent_t *const pagecache = s_wallcache[WallCachePage()];
     const uint32_t   fbbase = g_pcfx_fb_base;
-    const int16_t   *wallh  = wallheight;
     const int        vh     = viewheight;
     const int        cy     = centery;
 
@@ -929,7 +968,7 @@ static __attribute__((noinline)) void WOLF_DRAWHOT DrawPosts (void)
          * per-column tick -- see pcfx_present.h). */
         pcfx_present_tick_column((unsigned)p->x);
 
-        ScalePostInline (p, pagecache, fbbase, wallh, vh, cy);
+        ScalePostInline (p, pagecache, fbbase, vh, cy);
     }
 }
 
@@ -939,7 +978,7 @@ static __attribute__((noinline)) void WOLF_DRAWHOT DrawPosts (void)
 void ScalePost (const postrec_t *post)
 {
     ScalePostInline (post, s_wallcache[WallCachePage()], g_pcfx_fb_base,
-                     wallheight, viewheight, centery);
+                     viewheight, centery);
 }
 
 #ifdef USE_SKYWALLPARALLAX
@@ -1033,7 +1072,6 @@ void ScaleSkyPost (void)
  * at CPI 5.87, i.e. nearly every fetch missing. */
 static __attribute__((noinline)) void WOLF_CASTHOT StartVertPost (int texture)
 {
-    int wallpic;
     postrec_t *p;
 
     lastside = 1;
@@ -1041,48 +1079,51 @@ static __attribute__((noinline)) void WOLF_CASTHOT StartVertPost (int texture)
     lasttilehit = tilehit;
     lasttexture = texture;
 
-    wallheight[pixx] = CalcHeight();
     p = s_postend++;
     p->x = (int16_t)pixx;
     p->width = 1;
+    p->height = CalcHeight();
 
-    if (tilehit & BIT_WALL)
-    {
-        //
-        // check for adjacent doors
-        //
-        if (tilemap[xtile - xtilestep][yinttile] & BIT_DOOR)
-            wallpic = DOORWALL+3;
-        else
-            wallpic = vertwall[tilehit & ~BIT_WALL];
-    }
-    else
-        wallpic = vertwall[tilehit];
-
-    p->source = PM_GetWallPage(wallpic) + texture;
+    /* Record; OpenPosts() finishes it. The adjacent-door test is the one thing
+     * here that needs trace state (xtile/xtilestep/yinttile), so it stays --
+     * as a single tilemap bit, not the wallpic choice it feeds. */
+    p->u.open.hit = tilehit;
+    p->u.open.tex = (int16_t)texture;
+    p->flags = (tilemap[xtile - xtilestep][yinttile] & BIT_DOOR)
+               ? POST_ADJDOOR : 0u;
 }
 
-void WOLF_CASTHOT HitVertWall (void)
+/* The trace loop steps its state in registers (see CAST_SYNC): the four values
+ * this needs arrive as arguments rather than through g_cast, so the MERGE path
+ * -- the common one, where the ray lands on the same texture column as the
+ * previous screen column -- touches memory only for the merge key itself. Only
+ * the open path pays to publish, since StartVertPost and CalcHeight read the
+ * block. */
+void WOLF_CASTHOT HitVertWall (fixed xi, fixed yi, int xt, unsigned th)
 {
     int texture;
 
-    texture = ((yintercept - texdelta) >> FIXED2TEXSHIFT) & TEXTUREMASK;
+    texture = ((yi - texdelta) >> FIXED2TEXSHIFT) & TEXTUREMASK;
 
     if (xtilestep == -1)
     {
         texture = TEXTUREMASK - texture;
-        xintercept += TILEGLOBAL;
+        xi += TILEGLOBAL;
     }
 
-    if (lastside == 1 && lastintercept == xtile && lasttilehit == tilehit
+    if (lastside == 1 && lastintercept == xt && lasttilehit == th
         && lasttexture == texture)
     {
-        /* same texture column of the same wall face -- widen the pending post */
-        wallheight[pixx] = wallheight[pixx - 1];
+        /* same texture column of the same wall face -- widen the pending post
+         * (wallheight[] for the widened columns is filled by OpenPosts) */
         s_postend[-1].width++;
         return;
     }
 
+    xintercept = xi;
+    yintercept = yi;
+    xtile      = (short)xt;
+    tilehit    = (word)th;
     StartVertPost (texture);
 }
 
@@ -1101,7 +1142,6 @@ void WOLF_CASTHOT HitVertWall (void)
 /* Open a new horizontal post -- see StartVertPost. */
 static __attribute__((noinline)) void WOLF_CASTHOT StartHorizPost (int texture)
 {
-    int wallpic;
     postrec_t *p;
 
     lastside = 0;
@@ -1109,46 +1149,41 @@ static __attribute__((noinline)) void WOLF_CASTHOT StartHorizPost (int texture)
     lasttilehit = tilehit;
     lasttexture = texture;
 
-    wallheight[pixx] = CalcHeight();
     p = s_postend++;
     p->x = (int16_t)pixx;
     p->width = 1;
+    p->height = CalcHeight();
 
-    if (tilehit & BIT_WALL)
-    {
-        //
-        // check for adjacent doors
-        //
-        if (tilemap[xinttile][ytile - ytilestep] & BIT_DOOR)
-            wallpic = DOORWALL + 2;
-        else
-            wallpic = horizwall[tilehit & ~BIT_WALL];
-    }
-    else
-        wallpic = horizwall[tilehit];
-
-    p->source = PM_GetWallPage(wallpic) + texture;
+    p->u.open.hit = tilehit;
+    p->u.open.tex = (int16_t)texture;
+    p->flags = POST_HORIZ
+               | ((tilemap[xinttile][ytile - ytilestep] & BIT_DOOR)
+                  ? POST_ADJDOOR : 0u);
 }
 
-void WOLF_CASTHOT HitHorizWall (void)
+/* See HitVertWall for why the state arrives in registers. */
+void WOLF_CASTHOT HitHorizWall (fixed xi, fixed yi, int yt, unsigned th)
 {
     int texture;
 
-    texture = ((xintercept - texdelta) >> FIXED2TEXSHIFT) & TEXTUREMASK;
+    texture = ((xi - texdelta) >> FIXED2TEXSHIFT) & TEXTUREMASK;
 
     if (ytilestep == -1)
-        yintercept += TILEGLOBAL;
+        yi += TILEGLOBAL;
     else
         texture = TEXTUREMASK - texture;
 
-    if (lastside == 0 && lastintercept == ytile && lasttilehit == tilehit
+    if (lastside == 0 && lastintercept == yt && lasttilehit == th
         && lasttexture == texture)
     {
-        wallheight[pixx] = wallheight[pixx - 1];
         s_postend[-1].width++;
         return;
     }
 
+    xintercept = xi;
+    yintercept = yi;
+    ytile      = (short)yt;
+    tilehit    = (word)th;
     StartHorizPost (texture);
 }
 
@@ -1174,7 +1209,6 @@ void WOLF_CASTHOT HitHorizDoor (void)
 
     if (lastside == 2 && lasttilehit == tilehit && lasttexture == texture)
     {
-        wallheight[pixx] = wallheight[pixx - 1];
         s_postend[-1].width++;
         return;
     }
@@ -1183,10 +1217,10 @@ void WOLF_CASTHOT HitHorizDoor (void)
     lasttilehit = tilehit;
     lasttexture = texture;
 
-    wallheight[pixx] = CalcHeight();
     p = s_postend++;
     p->x = (int16_t)pixx;
     p->width = 1;
+    p->height = CalcHeight();
 
     switch (doorobjlist[doornum].lock)
     {
@@ -1206,7 +1240,8 @@ void WOLF_CASTHOT HitHorizDoor (void)
             break;
     }
 
-    p->source = PM_GetPage(doorpage) + texture;
+    p->flags = POST_RESOLVED;
+    p->u.source = PM_GetPage(doorpage) + texture;
 }
 
 //==========================================================================
@@ -1231,7 +1266,6 @@ void WOLF_CASTHOT HitVertDoor (void)
 
     if (lastside == 2 && lasttilehit == tilehit && lasttexture == texture)
     {
-        wallheight[pixx] = wallheight[pixx - 1];
         s_postend[-1].width++;
         return;
     }
@@ -1240,10 +1274,10 @@ void WOLF_CASTHOT HitVertDoor (void)
     lasttilehit = tilehit;
     lasttexture = texture;
 
-    wallheight[pixx] = CalcHeight();
     p = s_postend++;
     p->x = (int16_t)pixx;
     p->width = 1;
+    p->height = CalcHeight();
 
     switch (doorobjlist[doornum].lock)
     {
@@ -1263,7 +1297,8 @@ void WOLF_CASTHOT HitVertDoor (void)
             break;
     }
 
-    p->source = PM_GetPage(doorpage) + texture;
+    p->flags = POST_RESOLVED;
+    p->u.source = PM_GetPage(doorpage) + texture;
 }
 
 //==========================================================================
@@ -1746,7 +1781,7 @@ static __attribute__((noinline)) int PushWallBackTile (int32_t xstep, int32_t ys
             yintercept = yinttemp;
             yinttile = yintercept >> TILESHIFT;
             tilehit = pwalltile;
-            HitVertWall();
+            HitVertWall(xintercept, yintercept, xtile, tilehit);
             return 1;
         }
     }
@@ -1767,7 +1802,7 @@ static __attribute__((noinline)) int PushWallBackTile (int32_t xstep, int32_t ys
             xintercept = xinttemp;
             xinttile = xintercept >> TILESHIFT;
             tilehit = pwalltile;
-            HitHorizWall();
+            HitHorizWall(xintercept, yintercept, ytile, tilehit);
             return 1;
         }
     }
@@ -1883,7 +1918,7 @@ static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
             yinttile = yintercept >> TILESHIFT;
             tilehit = pwalltile;
 
-            HitVertWall();
+            HitVertWall(xintercept, yintercept, xtile, tilehit);
         }
         else
         {
@@ -1897,7 +1932,7 @@ static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
             yinttile = yintercept >> TILESHIFT;
             tilehit = pwalltile;
 
-            HitVertWall();
+            HitVertWall(xintercept, yintercept, xtile, tilehit);
         }
     }
     else
@@ -1928,7 +1963,7 @@ static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
                 xinttile = xintercept >> TILESHIFT;
                 tilehit = pwalltile;
 
-                HitHorizWall();
+                HitHorizWall(xintercept, yintercept, ytile, tilehit);
             }
             else
             {
@@ -1936,7 +1971,7 @@ static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
                 xintercept = (fixed)xtile << TILESHIFT;
                 tilehit = pwalltile;
 
-                HitVertWall();
+                HitVertWall(xintercept, yintercept, xtile, tilehit);
             }
         }
         else
@@ -1947,7 +1982,7 @@ static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
                 xintercept = (fixed)xtile << TILESHIFT;
                 tilehit = pwalltile;
 
-                HitVertWall();
+                HitVertWall(xintercept, yintercept, xtile, tilehit);
             }
             else
             {
@@ -1967,7 +2002,7 @@ static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
                 xinttile = xintercept >> TILESHIFT;
                 tilehit = pwalltile;
 
-                HitHorizWall();
+                HitHorizWall(xintercept, yintercept, ytile, tilehit);
             }
         }
     }
@@ -2006,7 +2041,7 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
             xinttile = xintercept >> TILESHIFT;
             tilehit = pwalltile;
 
-            HitHorizWall();
+            HitHorizWall(xintercept, yintercept, ytile, tilehit);
         }
         else
         {
@@ -2020,7 +2055,7 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
             xinttile = xintercept >> TILESHIFT;
             tilehit = pwalltile;
 
-            HitHorizWall();
+            HitHorizWall(xintercept, yintercept, ytile, tilehit);
         }
     }
     else
@@ -2052,7 +2087,7 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
 
                 tilehit = pwalltile;
 
-                HitVertWall();
+                HitVertWall(xintercept, yintercept, xtile, tilehit);
             }
             else
             {
@@ -2060,7 +2095,7 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
                 yintercept = ytile << TILESHIFT;
                 tilehit = pwalltile;
 
-                HitHorizWall();
+                HitHorizWall(xintercept, yintercept, ytile, tilehit);
             }
         }
         else
@@ -2071,7 +2106,7 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
                 yintercept = ytile << TILESHIFT;
                 tilehit = pwalltile;
 
-                HitHorizWall();
+                HitHorizWall(xintercept, yintercept, ytile, tilehit);
             }
             else
             {
@@ -2092,7 +2127,7 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
 
                 tilehit = pwalltile;
 
-                HitVertWall();
+                HitVertWall(xintercept, yintercept, xtile, tilehit);
             }
         }
     }
@@ -2114,7 +2149,88 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
 =====================
 */
 
-void WOLF_CASTHOT WallRefresh (void)
+/* Second pass of the cast phase: finish the posts the trace loop only recorded
+ * (see openrec_t). Runs once per frame over ~40 records, so the ~750 bytes of
+ * code it holds -- CalcHeight, the wallpic tables, PM_GetWallPage -- is
+ * resident only here instead of inside the 256-column trace loop.
+ *
+ * .wolf_open_hot is its own 1 KB-aligned section (platform/pcfx_hot.ld) holding
+ * exactly this function and CalcHeight, so the pass cannot evict itself. */
+static __attribute__((noinline)) void WOLF_OPENHOT OpenPosts (void)
+{
+    postrec_t *p;
+    int16_t *const wallh = wallheight;
+
+    for (p = s_postlist; p != s_postend; p++)
+    {
+        const unsigned f = p->flags;
+
+        if (!(f & POST_RESOLVED))
+        {
+            /* Read the record out before writing the pointer that shares its
+             * word (see postrec_t's union). */
+            const unsigned hit = p->u.open.hit;
+            const int      tex = p->u.open.tex;
+            const word *const tab = (f & POST_HORIZ) ? horizwall : vertwall;
+            int wallpic;
+
+            if (hit & BIT_WALL)
+                wallpic = (f & POST_ADJDOOR)
+                          ? (DOORWALL + ((f & POST_HORIZ) ? 2 : 3))
+                          : tab[hit & ~BIT_WALL];
+            else
+                wallpic = tab[hit];
+
+            p->u.source = PM_GetWallPage(wallpic) + tex;
+        }
+
+        /* wallheight[] per column, from the finished post span -- every column
+         * of the view belongs to exactly one post, so this covers all of them. */
+        {
+            int16_t       *w   = wallh + p->x;
+            int16_t *const end = w + p->width;
+            const int16_t  h   = p->height;
+
+            do { *w++ = h; } while (w != end);
+        }
+    }
+}
+
+/* ---- THE TRACE LOOP'S STATE LIVES IN REGISTERS -----------------------------
+ *
+ * The nine values the DDA steps -- the two intercepts, the two tile
+ * coordinates, the two intercept-tile coordinates, the two tile steps and the
+ * hit tile -- are file-scope (g_cast) because the hit/door/pushwall handlers
+ * read them. That is fine at the boundary, but it also meant gcc had to treat
+ * every one of them as memory INSIDE the loop: a movement profile showed the
+ * compiled inner step reloading yintercept/xtilestep and storing back
+ * yintercept/xtile/yinttile on EVERY iteration, plus rebuilding the tilemap and
+ * spotvis base addresses each time (no small-data area on this toolchain -- see
+ * g_cast's comment). About half the work of a DDA step was that bookkeeping,
+ * and the bytes it takes are charged to the function that misses the V810's
+ * 1 KB direct-mapped icache more than any other in the program.
+ *
+ * So the loop steps LOCALS, and publishes them to g_cast only where control
+ * genuinely leaves it: before a handler call, once per column at most. Handlers
+ * that can change the state (doors and pushwalls that decline the hit and let
+ * the trace continue) are read back through CAST_RELOAD, so their view of the
+ * world stays exactly what it was when they ran inline. */
+#define CAST_SYNC()                                                            \
+    do {                                                                       \
+        xintercept = xi;   yintercept = yi;                                    \
+        xinttile   = xit;  yinttile   = yit;                                   \
+        xtile      = (short)xt;  ytile = (short)yt;                            \
+        tilehit    = (word)th;                                                 \
+    } while (0)
+
+#define CAST_RELOAD()                                                          \
+    do {                                                                       \
+        xi  = xintercept;  yi  = yintercept;                                   \
+        xit = xinttile;    yit = yinttile;                                     \
+        xt  = xtile;       yt  = ytile;                                        \
+    } while (0)
+
+void WOLF_TRACEHOT WallRefresh (void)
 {
     int16_t   angle;
     int32_t   xstep,ystep;
@@ -2128,11 +2244,32 @@ void WOLF_CASTHOT WallRefresh (void)
     const int32_t *ftan  = finetangent;
     const int16_t  mid   = midangle;
 
+    /* Whether the player stands in the back tile of a moving pushwall depends
+     * only on the frame's focal tile, so it is one test per frame, not one per
+     * column (it used to be re-read and re-compared 256 times). */
+    const int backtile = (tilemap[focaltx][focalty] == BIT_WALL);
+
+    /* tilemap[t] and spotvis[t] are the SAME tile index, one step apart in the
+     * loop, but two file-scope arrays: the V810 has to rebuild a 32-bit base
+     * address for each (no small-data area -- see g_cast) and redo the
+     * <<MAPSHIFT every time. One base plus the constant distance between the
+     * two arrays turns the second access into a displacement off the pointer
+     * the first one already formed. */
+    byte *const     tmap  = &tilemap[0][0];
+    const ptrdiff_t spotd = (byte *)&spotvis[0][0] - tmap;
+
     lastside = -1;                      /* no post pending -- see coalescing
                                            comment near postrec_t            */
     s_postend = s_postlist;             /* start this frame's post list      */
     for (pixx = 0; pixx < vieww; pixx++)
     {
+        int32_t  xi, yi;                /* xintercept, yintercept            */
+        int      xt, yt;                /* xtile, ytile                      */
+        int      xit, yit;              /* xinttile, yinttile                */
+        int      xts, yts;              /* xtilestep, ytilestep              */
+        unsigned th;                    /* tilehit                           */
+        byte    *tp;                    /* &tilemap[tile]; +spotd is spotvis  */
+
         /* No KING KRAM cursor run or VDC VRAM stream is open here -- every
          * drawer below re-seeks its own cursor -- so this is a valid
          * pcfx_present.h poll site; catches the vblank window mid-render
@@ -2153,77 +2290,98 @@ void WOLF_CASTHOT WallRefresh (void)
         //
         // setup xstep/ystep based on angle
         //
-        /* PC-FX: binary-search quadrant dispatch (was a 4-way if/elseif
-         * chain). angle's own two wrap corrections above already cost one
-         * comparison each; the original chain then paid up to 3 MORE
-         * sequential compares to reach the 270-359 arc. Splitting on ANG180
-         * first bounds every arc to at most 2 compares instead of up to 3 --
-         * see bench/README.md's dated entry for this change for the
-         * measured effect (this is a pure branch-count change, same
-         * fill-in values per arc, no new state carried across columns). */
-        if (angle < ANG180)
+        /* ONE arm instead of four, by folding the quadrant into arithmetic.
+         *
+         * Writing the original four arcs out with a = angle - 90*quadrant and
+         * A = ftan[a], B = ftan[ANG90-1-a] shows they are the same expression
+         * throughout:
+         *
+         *   quadrant  0     1     2     3
+         *   xtilestep +1    -1    -1    +1
+         *   ytilestep -1    -1    +1    +1
+         *   xstep     +B    -A    -B    +A     <- sign is always xtilestep's,
+         *   ystep     -A    -B    +A    +B        source swaps on odd arcs
+         *   xpartial  up    down  down  up     <- follows xtilestep
+         *   ypartial  down  down  up    up     <- follows ytilestep
+         *
+         * so the only per-arc data is: swap A/B (arc odd), negate x (arcs 1,2),
+         * negate y (arcs 0,1). All three are bits of the arc index, and each
+         * choice is a mask/xor rather than a branch.
+         *
+         * This is a CODE SIZE change first and a branch-count change second.
+         * The four spelled-out arms compiled to roughly 500 of WallRefresh's
+         * 1360 bytes, in the function that misses the V810's 1 KB
+         * direct-mapped icache more than anything else in the program. Values
+         * produced are bit-identical to the arms above, arc by arc. */
         {
-            if (angle < ANG90)                              // 0-89 degree arc
+            int      arc, a, sa, sb;
+            longword mx, my;
+
+            if (angle < ANG180)
             {
-                xtilestep = 1;
-                ytilestep = -1;
-                xstep = ftan[ANG90 - 1 - angle];
-                ystep = -ftan[angle];
-                xpartial = xpartialup;
-                ypartial = ypartialdown;
+                if (angle < ANG90) { arc = 0; a = angle;          }
+                else               { arc = 1; a = angle - ANG90;  }
             }
-            else                                             // 90-179 degree arc
+            else
             {
-                xtilestep = -1;
-                ytilestep = -1;
-                xstep = -ftan[angle - ANG90];
-                ystep = -ftan[ANG180 - 1 - angle];
-                xpartial = xpartialdown;
-                ypartial = ypartialdown;
+                if (angle < ANG270) { arc = 2; a = angle - ANG180; }
+                else                { arc = 3; a = angle - ANG270; }
             }
+
+            sa = ftan[a];
+            sb = ftan[ANG90 - 1 - a];
+
+            /* (xsrc,ysrc) = arc&1 ? (A,B) : (B,A) -- i.e. exchange on EVEN */
+            {
+                const int swap = -((arc & 1) ^ 1);
+                const int d    = (sa ^ sb) & swap;
+
+                sa ^= d;                        /* sa := x source */
+                sb ^= d;                        /* sb := y source */
+            }
+
+            /* mx/my are 0 or ~0: the arc's x/y negate bits, which are also
+             * exactly the tile-step signs and which partial to take. */
+            mx = (longword)-(((arc + 1) >> 1) & 1);
+            my = (longword)-((arc >> 1) ^ 1);
+
+            xts       = 1 + 2 * (int)mx;
+            yts       = 1 + 2 * (int)my;
+            xstep     = ((int32_t)sa ^ (int32_t)mx) - (int32_t)mx;
+            ystep     = ((int32_t)sb ^ (int32_t)my) - (int32_t)my;
+            xpartial  = xpartialup ^ ((xpartialup ^ xpartialdown) & mx);
+            ypartial  = ypartialup ^ ((ypartialup ^ ypartialdown) & my);
         }
-        else
-        {
-            if (angle < ANG270)                             // 180-269 degree arc
-            {
-                xtilestep = -1;
-                ytilestep = 1;
-                xstep = -ftan[ANG270 - 1 - angle];
-                ystep = ftan[angle - ANG180];
-                xpartial = xpartialdown;
-                ypartial = ypartialup;
-            }
-            else                                             // 270-359 degree arc
-            {
-                xtilestep = 1;
-                ytilestep = 1;
-                xstep = ftan[angle - ANG270];
-                ystep = ftan[ANG360 - 1 - angle];
-                xpartial = xpartialup;
-                ypartial = ypartialup;
-            }
-        }
+
+        /* The handlers read the two steps out of g_cast; they never change
+         * within a column, so they go out once here and are stepped from
+         * registers below. */
+        xtilestep = (short)xts;
+        ytilestep = (short)yts;
 
         //
         // initialise variables for intersection testing
         //
-        yintercept = WallFixedMul(ystep,xpartial) + viewy;
-        yinttile = yintercept >> TILESHIFT;
-        xtile = focaltx + xtilestep;
+        yi  = WallFixedMul(ystep,xpartial) + viewy;
+        yit = yi >> TILESHIFT;
+        xt  = focaltx + xts;
 
-        xintercept = WallFixedMul(xstep,ypartial) + viewx;
-        xinttile = xintercept >> TILESHIFT;
-        ytile = focalty + ytilestep;
+        xi  = WallFixedMul(xstep,ypartial) + viewx;
+        xit = xi >> TILESHIFT;
+        yt  = focalty + yts;
 
+        th  = 0;
         texdelta = 0;
 
         //
         // special treatment when player is in back tile of pushwall
         //
-        if (tilemap[focaltx][focalty] == BIT_WALL)
+        if (backtile)
         {
+            CAST_SYNC();
             if (PushWallBackTile (xstep, ystep))
                 continue;
+            CAST_RELOAD();
         }
 
 //
@@ -2236,40 +2394,49 @@ void WOLF_CASTHOT WallRefresh (void)
             //
             // check intersections with vertical walls
             //
-            if ((xtile - xtilestep) == xinttile && (ytile - ytilestep) == yinttile)
-                yinttile = ytile;
+            if ((xt - xts) == xit && (yt - yts) == yit)
+                yit = yt;
 
-            if ((ytilestep == -1 && yinttile <= ytile) || (ytilestep == 1 && yinttile >= ytile))
+            if ((yts == -1 && yit <= yt) || (yts == 1 && yit >= yt))
                 goto horizentry;
 vertentry:
 #ifdef REVEALMAP
-            mapseen[xtile][yinttile] = true;
+            mapseen[xt][yit] = true;
 #endif
-            tilehit = tilemap[xtile][yinttile];
+            tp = tmap + ((unsigned)xt << MAPSHIFT) + (unsigned)yit;
+            th = *tp;
 
-            if (tilehit)
+            if (th)
             {
-                if (tilehit & BIT_DOOR)
+                if (th & BIT_DOOR)
                 {
                     //
                     // hit a vertical door (outlined -- see TraceVertDoor)
                     //
+                    CAST_SYNC();
                     if (!TraceVertDoor (ystep))
+                    {
+                        CAST_RELOAD();
                         goto passvert;
+                    }
                 }
-                else if (tilehit == BIT_WALL)
+                else if (th == BIT_WALL)
                 {
                     //
                     // hit a sliding vertical wall (outlined -- see PushWallVert)
                     //
+                    CAST_SYNC();
                     if (!PushWallVert (xstep, ystep))
+                    {
+                        CAST_RELOAD();
                         goto passvert;
+                    }
                 }
                 else
                 {
-                    xintercept = (fixed)xtile << TILESHIFT;
+                    xi = (fixed)xt << TILESHIFT;
 
-                    HitVertWall();
+                    HitVertWall(xi, yi, xt, th);
                 }
 
                 break;
@@ -2279,10 +2446,10 @@ passvert:
             //
             // mark the tile as visible and setup for next step
             //
-            spotvis[xtile][yinttile] = true;
-            xtile += xtilestep;
-            yintercept += ystep;
-            yinttile = yintercept >> TILESHIFT;
+            tp[spotd] = true;
+            xt  += xts;
+            yi  += ystep;
+            yit  = yi >> TILESHIFT;
         }
 
         continue;
@@ -2292,41 +2459,50 @@ passvert:
             //
             // check intersections with horizontal walls
             //
-            if ((xtile - xtilestep) == xinttile && (ytile - ytilestep) == yinttile)
-                xinttile = xtile;
+            if ((xt - xts) == xit && (yt - yts) == yit)
+                xit = xt;
 
-            if ((xtilestep == -1 && xinttile <= xtile) || (xtilestep == 1 && xinttile >= xtile))
+            if ((xts == -1 && xit <= xt) || (xts == 1 && xit >= xt))
                 goto vertentry;
 
 horizentry:
 #ifdef REVEALMAP
-            mapseen[xinttile][ytile] = true;
+            mapseen[xit][yt] = true;
 #endif
-            tilehit = tilemap[xinttile][ytile];
+            tp = tmap + ((unsigned)xit << MAPSHIFT) + (unsigned)yt;
+            th = *tp;
 
-            if (tilehit)
+            if (th)
             {
-                if (tilehit & BIT_DOOR)
+                if (th & BIT_DOOR)
                 {
                     //
                     // hit a horizontal door (outlined -- see TraceHorizDoor)
                     //
+                    CAST_SYNC();
                     if (!TraceHorizDoor (xstep))
+                    {
+                        CAST_RELOAD();
                         goto passhoriz;
+                    }
                 }
-                else if (tilehit == BIT_WALL)
+                else if (th == BIT_WALL)
                 {
                     //
                     // hit a sliding horizontal wall (outlined -- see PushWallHoriz)
                     //
+                    CAST_SYNC();
                     if (!PushWallHoriz (xstep, ystep))
+                    {
+                        CAST_RELOAD();
                         goto passhoriz;
+                    }
                 }
                 else
                 {
-                    yintercept = (fixed)ytile << TILESHIFT;
+                    yi = (fixed)yt << TILESHIFT;
 
-                    HitHorizWall();
+                    HitHorizWall(xi, yi, yt, th);
                 }
 
                 break;
@@ -2336,12 +2512,17 @@ passhoriz:
             //
             // mark the tile as visible and setup for next step
             //
-            spotvis[xinttile][ytile] = true;
-            ytile += ytilestep;
-            xintercept += xstep;
-            xinttile = xintercept >> TILESHIFT;
+            tp[spotd] = true;
+            yt  += yts;
+            xi  += xstep;
+            xit  = xi >> TILESHIFT;
         }
     }
+
+    /* The trace loop is finished, so its code is out of the way: resolve every
+     * post the frame opened (heights, texture pages, wallheight spans) with
+     * only this pass's own ~600 bytes competing for the icache. */
+    OpenPosts ();
 
     /* Casting is done; nothing has been drawn yet. Run the whole batch now --
      * the draw phase's 832 bytes of code stay icache-resident across every

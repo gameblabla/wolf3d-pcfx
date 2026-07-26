@@ -1384,7 +1384,9 @@ void WV_PresentFrame(void)
 
     /* Ensure the PREVIOUS flip already completed before reusing/naming a new
      * pending buffer -- bounded spin, costs nothing if it's long done. */
+#ifndef WOLF_PCFX_BENCH_FREERUN
     pcfx_present_flush();
+#endif
 
     /* Rebuild the VDC HUD/text tilemap for this frame: begin() clears it, then
      * pcfx_hud_frame() (re)places the in-game HUD strip if DrawHUD submitted one
@@ -1394,12 +1396,42 @@ void WV_PresentFrame(void)
     pcfx_text_begin();
     pcfx_hud_frame();
     pcfx_text_stage();                 /* snapshot the finished VDC text tilemap */
+#ifdef WOLF_PCFX_BENCH_FREERUN
+    /* MEASUREMENT BUILD ONLY (bench/README.md): flip the moment the frame is
+     * finished, without waiting for vblank. The shipping presenter can only
+     * flip inside a ~19-raster window once per field, which quantises frame
+     * time to whole fields and makes the movement-bench fps a step function --
+     * a real 10% cut in render work can leave it unchanged. Flipping freely
+     * (and tearing, which is why this is never shipped) makes presented frames
+     * per elapsed field a LINEAR measure of renderer cost again. */
+    king_set_display_page(page);
+    s_pend_buf = -1;
+    g_pcfx_present_pend = 0;
+    pcfx_weapon_present();
+    pcfx_text_flush();
+#else
     s_pend_buf = page;
     g_pcfx_present_pend = 1;
 
+    /* The renderer can finish inside the legal [240..258] flip window.  It
+     * used to leave that freshly queued page for the next frame's BeginFrame
+     * or column poll, guaranteeing that this window was missed even though the
+     * completed image and its VDC HUD snapshot are already safe to show.  One
+     * opportunistic poll here costs nothing outside that narrow case and lets
+     * a sub-field renderer actually sustain one tear-free present per field. */
+    pcfx_present_tick();
+#endif
+
     if (s_gameplay_frame)
     {
-        s_back_page = 3 - s_display_buf - page;   /* neither shown nor pending */
+        /* Normally `page` is still pending and there is exactly one remaining
+         * page.  The immediate poll above can instead have displayed it
+         * already; then either of the other two is free, so choose the next
+         * one.  Using the old 3-display-page expression after such a flip can
+         * produce -1 or 3 and corrupt the triple-buffer rotation. */
+        s_back_page = g_pcfx_present_pend
+                    ? 3 - s_display_buf - page   /* neither shown nor pending */
+                    : (page + 1) % 3;
         s_static_active = 0;
     }
     else

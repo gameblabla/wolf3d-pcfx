@@ -44,12 +44,14 @@
  * caller-saved (see wolf_fixedmul.S) -- this leaf function uses only those,
  * so nothing needs to be preserved.
  */
-	/* .wolf_cast_hot: linked with WallRefresh and the Hit/Start handlers
-	 * (its only callers) into one contiguous, deliberately-placed cluster
-	 * -- see src/wl_draw.c's WOLF_CASTHOT and platform/pcfx_hot.ld. */
+	/* .wolf_open_hot: linked with OpenPosts (src/wl_draw.c), the deferred
+	 * post-open pass that is now its main caller, into one 1 KB-aligned
+	 * cluster that cannot evict itself -- see src/wl_draw.c's WOLF_OPENHOT
+	 * and platform/pcfx_hot.ld. The door drawers still call it from inside
+	 * the trace loop, which is rare enough not to matter. */
 #include "wl_cast_offs.h"
 
-	.section .wolf_cast_hot, "ax"
+	.section .wolf_open_hot, "ax"
 	.align 2
 	.global	_CalcHeight
 
