@@ -2290,67 +2290,36 @@ void WOLF_TRACEHOT WallRefresh (void)
         //
         // setup xstep/ystep based on angle
         //
-        /* ONE arm instead of four, by folding the quadrant into arithmetic.
-         *
-         * Writing the original four arcs out with a = angle - 90*quadrant and
-         * A = ftan[a], B = ftan[ANG90-1-a] shows they are the same expression
-         * throughout:
-         *
-         *   quadrant  0     1     2     3
-         *   xtilestep +1    -1    -1    +1
-         *   ytilestep -1    -1    +1    +1
-         *   xstep     +B    -A    -B    +A     <- sign is always xtilestep's,
-         *   ystep     -A    -B    +A    +B        source swaps on odd arcs
-         *   xpartial  up    down  down  up     <- follows xtilestep
-         *   ypartial  down  down  up    up     <- follows ytilestep
-         *
-         * so the only per-arc data is: swap A/B (arc odd), negate x (arcs 1,2),
-         * negate y (arcs 0,1). All three are bits of the arc index, and each
-         * choice is a mask/xor rather than a branch.
-         *
-         * This is a CODE SIZE change first and a branch-count change second.
-         * The four spelled-out arms compiled to roughly 500 of WallRefresh's
-         * 1360 bytes, in the function that misses the V810's 1 KB
-         * direct-mapped icache more than anything else in the program. Values
-         * produced are bit-identical to the arms above, arc by arc. */
+        if (angle < ANG180)
         {
-            int      arc, a, sa, sb;
-            longword mx, my;
-
-            if (angle < ANG180)
+            if (angle < ANG90)
             {
-                if (angle < ANG90) { arc = 0; a = angle;          }
-                else               { arc = 1; a = angle - ANG90;  }
+                xts = 1;  yts = -1;
+                xstep = ftan[ANG90 - 1 - angle];
+                ystep = -ftan[angle];
+                xpartial = xpartialup;  ypartial = ypartialdown;
             }
             else
             {
-                if (angle < ANG270) { arc = 2; a = angle - ANG180; }
-                else                { arc = 3; a = angle - ANG270; }
+                xts = -1;  yts = -1;
+                xstep = -ftan[angle - ANG90];
+                ystep = -ftan[ANG180 - 1 - angle];
+                xpartial = xpartialdown;  ypartial = ypartialdown;
             }
-
-            sa = ftan[a];
-            sb = ftan[ANG90 - 1 - a];
-
-            /* (xsrc,ysrc) = arc&1 ? (A,B) : (B,A) -- i.e. exchange on EVEN */
-            {
-                const int swap = -((arc & 1) ^ 1);
-                const int d    = (sa ^ sb) & swap;
-
-                sa ^= d;                        /* sa := x source */
-                sb ^= d;                        /* sb := y source */
-            }
-
-            /* mx/my are 0 or ~0: the arc's x/y negate bits, which are also
-             * exactly the tile-step signs and which partial to take. */
-            mx = (longword)-(((arc + 1) >> 1) & 1);
-            my = (longword)-((arc >> 1) ^ 1);
-
-            xts       = 1 + 2 * (int)mx;
-            yts       = 1 + 2 * (int)my;
-            xstep     = ((int32_t)sa ^ (int32_t)mx) - (int32_t)mx;
-            ystep     = ((int32_t)sb ^ (int32_t)my) - (int32_t)my;
-            xpartial  = xpartialup ^ ((xpartialup ^ xpartialdown) & mx);
-            ypartial  = ypartialup ^ ((ypartialup ^ ypartialdown) & my);
+        }
+        else if (angle < ANG270)
+        {
+            xts = -1;  yts = 1;
+            xstep = -ftan[ANG270 - 1 - angle];
+            ystep = ftan[angle - ANG180];
+            xpartial = xpartialdown;  ypartial = ypartialup;
+        }
+        else
+        {
+            xts = 1;  yts = 1;
+            xstep = ftan[angle - ANG270];
+            ystep = ftan[ANG360 - 1 - angle];
+            xpartial = xpartialup;  ypartial = ypartialup;
         }
 
         /* The handlers read the two steps out of g_cast; they never change

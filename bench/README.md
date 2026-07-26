@@ -2822,3 +2822,20 @@ Correctness: the static field-2000 screenshot is pixel-identical (0 differing
 pixels) to the pre-change deferred-present reference. The triple-buffer
 rotation handles both a queued page and an immediately displayed page, so the
 next render target is always a valid non-display page.
+
+## 2026-07-27 follow-up: active translation benchmark
+
+The 3050-field mixed `movement.cmds` result was not a sufficient proxy for
+continuous aggressive motion: its late run can become nearly static after the
+player meets level geometry. `fwdback.cmds` provides the relevant 1350..2850
+window, where the view translates continuously in both directions. It exposed
+the real workload at 39.80 fps (39.76 fps with the tearing-only freerun
+presenter), proving that this is ray-cast cost rather than vblank quantisation.
+
+The compact branchless quadrant fold reduced the cast function's static size,
+but its mask/swap arithmetic is paid on all 256 rays. Restoring the direct
+four-quadrant assignments increases active forward/back throughput to
+**1022/1500 = 40.84 fps** with the normal tear-safe presenter (**41.12 fps**
+freerun), a 2.6% real improvement. The 3D view (rows 0..207) at static field
+2000 remains pixel-identical; the 158 whole-image differences are confined to
+the independently timed HUD face at rows 217..239.
