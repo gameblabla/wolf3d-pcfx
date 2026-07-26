@@ -1,7 +1,7 @@
 /* wolf_video.h -- Wolf3D platform video/input API for the NEC PC-FX.
  *
  * Replaces doom-pcfx/platform/i_system_pcfx.c's role, stripped down to the
- * pieces this port needs: KING/VCE bring-up, the double-buffer KRAM presenter,
+ * pieces this port needs: KING/VCE bring-up, the triple-buffer KRAM presenter,
  * palette upload + fade, and FX-Pad polling. NOT ported: the RAINBOW/HuC6271
  * sky layer and all ADPCM/CD-DA sound (this port is silent for now; audio is a
  * separate task). See platform/pcfx_kram.h for the KRAM cursor/draw primitives
@@ -25,14 +25,17 @@
 void WV_Init(void);
 
 /* Call at the top of each rendered frame, before the renderer starts writing
- * into KRAM via the pcfx_kram.h cursor API. Waits for the previous flip, then
- * selects the now-hidden render page in g_pcfx_fb_base. */
+ * into KRAM via the pcfx_kram.h cursor API. Currently just a cheap deferred-present poll
+ * hook (see platform/pcfx_present.h); the renderer should draw into
+ * g_pcfx_fb_base as soon as this returns. */
 void WV_BeginFrame(void);
 
-/* Call once the frame is fully drawn into KRAM (g_pcfx_fb_base). Gameplay
- * leaves the frame pending so CPU-only game logic overlaps the vblank wait;
- * static screens publish immediately. The flip also publishes the staged VDC
- * weapon sprite and BG-tile text/HUD uploads. */
+/* Call once the frame is fully drawn into KRAM (g_pcfx_fb_base). Marks the
+ * frame pending and hands the presenter the flip; returns without blocking on
+ * the raster except to make sure the PREVIOUS frame's flip already completed
+ * (bounded spin -- see pcfx_present_flush in pcfx_present.h). Also flushes the
+ * VDC weapon sprite (pcfx_weapon_present) and BG-tile text/HUD
+ * (pcfx_text_flush) uploads that were staged since the last call. */
 void WV_PresentFrame(void);
 
 /* --------------------------------------------------------- title screen ---

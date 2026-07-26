@@ -54,17 +54,11 @@
 #define WSND_ADPCM_RATEBITS (WSND_ADPCM_RATE << 2)
 typedef char wolf_sfx_rate_matches_generator[(WOLF_SFX_RATE == 8000) ? 1 : -1];
 
-/* KRAM page 1 is 0x40000 words, but the KING engine's KRAM auto-increment --
- * used by both the CD->KRAM DMA that loads this bank and the ADPCM playback
- * address that reads it -- wraps within a 0x20000-word HALF, holding bit 17
- * fixed (KING_GetADPCMHalfWord in pcfxemu's king.c). A bank that crossed word
- * 0x20000 would wrap back over word 0 and silently eat the RAINBOW floor
- * stream instead of failing, so the real budget is 0x20000, not the full page.
- * gen_wolf_sfx.py refuses to emit a bank past the same bound; this is the
- * belt-and-braces check on the linked-in side, so a hand-edited base or a
- * regenerated header can't quietly overflow. */
+/* The bank lives wholly in KRAM page 1 bank B. ADPCM auto-increment holds
+ * bit 17 fixed, so crossing word 0x40000 would wrap over word 0x20000. */
 typedef char wolf_sfx_bank_fits_kram_page1[
-    (WOLF_SFX_KRAM_BASE_WORD + (WOLF_SFX_BANK_BYTES + 1u) / 2u <= 0x20000u) ? 1 : -1];
+    (WOLF_SFX_KRAM_BASE_WORD >= 0x20000u &&
+     WOLF_SFX_KRAM_BASE_WORD + (WOLF_SFX_BANK_BYTES + 1u) / 2u <= 0x40000u) ? 1 : -1];
 
 static int s_ready = 0;
 

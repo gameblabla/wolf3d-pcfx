@@ -21,8 +21,8 @@
 
 /* Scratch window for eris_cd_read_dma()'s CD->RAM bounce: one sector (the
  * size libpcfx recommends as the throughput floor), placed in page 0's
- * unclaimed tail (only words 0..2*KFB_PAGE_WORDS-1 hold the two
- * framebuffers, see pcfx_kram.h). The SCSI-DMA engine is already routed to
+ * unclaimed bank B (the two page-0 framebuffers occupy bank A; the third is
+ * on hardware page 1, see pcfx_kram.h). The SCSI-DMA engine is already routed to
  * page 0 by the time any mappack/bootpack load runs: WV_Init() completes at
  * the top of SignonScreen() (its rainbow loader routes SCSI to page 1 only
  * transiently) before CAL_SetupMapFile()/wolf_bootpack_load() ever call down
@@ -118,7 +118,7 @@ static int wpak_cd_try_dma(unsigned lba, void *buf, unsigned bytes)
 {
     /* Route the SCSI-DMA engine to page 0, where the scratch window lives.
      * king_set_page_setting_raw() is interrupt-atomic (pcfx.h). */
-    king_set_page_setting_raw(KING_PAGES_STEADY);
+    king_set_page_setting_raw(KING_PAGES_CURRENT);
     return eris_cd_read_dma(lba, (unsigned char *)buf, bytes,
                             WPAK_SCRATCH_KRAM_WORD, WPAK_SCRATCH_WORDS);
 }
@@ -191,8 +191,8 @@ int wolf_cd_read_kram(unsigned lba, unsigned kram_word, unsigned bytes, int page
     /* Route the SCSI-DMA engine at the destination page for the duration, then
      * put it back: the mappack/bootpack readers bounce through a page 0
      * scratch window and would otherwise land in the middle of this asset. */
-    king_set_page_setting_raw(page1 ? (KING_PAGES_STEADY | KPS_SCSI1)
-                                    : KING_PAGES_STEADY);
+    king_set_page_setting_raw(page1 ? (KING_PAGES_CURRENT | KPS_SCSI1)
+                                    : KING_PAGES_CURRENT);
     eris_cd_set_attempts(WPAK_CD_ATTEMPTS);
 
     if (s_kram_pref == CD_KRAM_DMA) {
@@ -205,7 +205,7 @@ int wolf_cd_read_kram(unsigned lba, unsigned kram_word, unsigned bytes, int page
             s_kram_pref = CD_KRAM_DMA;
     }
 
-    king_set_page_setting_raw(KING_PAGES_STEADY);
+    king_set_page_setting_raw(KING_PAGES_CURRENT);
     eris_cdda_notify_cd_read();   /* a data read stops the CD-DA engine */
     eris_cd_bus_settle();         /* drain to BUS FREE before the next command */
     return ok;

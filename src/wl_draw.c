@@ -653,7 +653,7 @@ static __attribute__((noinline)) void WOLF_DRAWHOT DrawPosts (void)
         /* Valid poll site: ScalePost re-seeks its own KRAM cursor, and the
          * previous post closed its run (same contract as the cast loop's
          * per-column tick -- see pcfx_present.h). */
-        pcfx_present_tick();
+        pcfx_present_tick_column((unsigned)p->x);
 
         ScalePost (p);
     }
@@ -1843,8 +1843,10 @@ void WOLF_CASTHOT WallRefresh (void)
     {
         /* No KING KRAM cursor run or VDC VRAM stream is open here -- every
          * drawer below re-seeks its own cursor -- so this is a valid
-         * pcfx_present.h poll site for the per-field RAINBOW service. */
-        pcfx_present_tick();
+         * pcfx_present.h poll site; catches the vblank window mid-render
+         * instead of paying it as a blind spin in the next frame's
+         * pcfx_present_flush(). */
+        pcfx_present_tick_column((unsigned)pixx);
 
         //
         // setup to trace a ray through pixx view pixel

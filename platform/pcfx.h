@@ -8,7 +8,7 @@
  * glue — no Doom dependency). See that file for the full hardware-access-method
  * commentary; kept here unabridged since it documents real hardware quirks that
  * matter for this port too (the Tetsu raster double-read workaround in
- * particular is load-bearing for the vblank presenter in wolf_video.c).
+ * particular is load-bearing for the triple-buffer presenter in wolf_video.c).
  *
  * ACCESS METHOD: under pcfx-headless (mednafen) the KING index/data registers and
  * the KRAM auto-increment respond to 16-bit *memory-mapped* stores in the
@@ -155,7 +155,8 @@ static inline __attribute__((always_inline)) void write_kram(uint16_t v)
 static inline __attribute__((always_inline)) void king_kram_set_cursor(uint32_t word_addr, int inc)
 {
     uint32_t v = (word_addr & KING_KRAM_ADDR_MASK)
-               | (((uint32_t)inc & KING_KRAM_INC_MASK) << KING_KRAM_INC_SHIFT);
+               | (((uint32_t)inc & KING_KRAM_INC_MASK) << KING_KRAM_INC_SHIFT)
+               | (word_addr & 0x80000000u);
     king_out_idx(KING_REG_KRAMWA);
     __asm__ volatile ("out.w %0, 0x604[r0]" : : "r"(v));
     king_out_idx(KING_REG_KRAMWD);
@@ -165,9 +166,8 @@ static inline __attribute__((always_inline)) void king_kram_set_cursor(uint32_t 
 static inline void king_kram_write_addr(uint32_t word_addr)
 { king_kram_set_cursor(word_addr, 1); }
 
-/* KRAM write cursor with an explicit hardware page (bit 31). Page 0 holds the
- * double-buffered framebuffer; page 1 holds the RAINBOW stream and the ADPCM
- * sound bank (see the KRAM map in pcfx_kram.h). */
+/* KRAM write cursor with an explicit hardware page (bit 31). The third
+ * framebuffer shares page 1 with RAINBOW and ADPCM; see pcfx_kram.h. */
 static inline void king_kram_set_cursor_page(uint32_t word_addr, int inc, int page)
 {
     uint32_t v = (word_addr & KING_KRAM_ADDR_MASK)
@@ -186,7 +186,8 @@ static inline void king_kram_set_cursor_page(uint32_t word_addr, int inc, int pa
 static inline void king_kram_set_read(uint32_t word_addr, int inc)
 {
     uint32_t v = (word_addr & KING_KRAM_ADDR_MASK)
-               | (((uint32_t)inc & KING_KRAM_INC_MASK) << KING_KRAM_INC_SHIFT);
+               | (((uint32_t)inc & KING_KRAM_INC_MASK) << KING_KRAM_INC_SHIFT)
+               | (word_addr & 0x80000000u);
     king_out_idx(KING_REG_KRAMRA);
     __asm__ volatile ("out.w %0, 0x604[r0]" : : "r"(v));
 }
@@ -210,9 +211,9 @@ static inline void king_reg32(uint16_t reg, uint32_t val)
 
 /* ---- KRAM page assignment (KING register 0x0F) ----------------------------
  * KRAM is two hardware pages of 0x40000 words; this register says, per KING
- * consumer, which page it addresses. Page 0 holds the double-buffered
- * framebuffer (platform/pcfx_kram.h); page 1 holds the RAINBOW floor/ceiling
- * stream and the ADPCM sound bank (platform/wolf_sound.c).
+ * consumer, which page it addresses. Framebuffers 0/1 are on page 0 and
+ * framebuffer 2, RAINBOW, and ADPCM occupy disjoint regions of page 1
+ * (platform/pcfx_kram.h).
  *
  * Written as a raw 32-bit register store. This is the HuC6272-manual NIBBLE
  * layout: D0 = SCP (SCSI), D4 = BGP (BG), D8 = SOP (ADPCM), D12 = RAP
@@ -232,6 +233,12 @@ static inline void king_reg32(uint16_t reg, uint32_t val)
  * re-routes the SCSI engine (a CD->KRAM page 1 load) must restore exactly
  * this, or the next mappack read would land in the sound bank. */
 #define KING_PAGES_STEADY (KPS_RAINBOW1 | KPS_ADPCM1)
+
+/* BG normally reads page 0, but the third full-size framebuffer lives on
+ * hardware page 1. CD/SCSI helpers must preserve the currently displayed
+ * page when they temporarily rewrite REG.0F. */
+extern uint32_t g_pcfx_bg_page_bit;
+#define KING_PAGES_CURRENT (KING_PAGES_STEADY | g_pcfx_bg_page_bit)
 
 /* Interrupt-atomic: a tic IRQ landing between the 0x600 select and the 0x604
  * data write corrupts the routing on real hardware, and a corrupted REG.0F

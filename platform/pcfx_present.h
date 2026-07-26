@@ -1,12 +1,12 @@
-/* pcfx_present.h — vblank-safe presentation and per-field service hooks.
+/* pcfx_present.h — deferred (poll-serviced) presentation for gameplay frames.
  *
  * Vendored from doom-pcfx/platform/pcfx_present.h verbatim (engine-agnostic
  * contract; implementation lives in wolf_video.c here instead of
- * i_system_pcfx.c). WV_PresentFrame records the finished frame as PENDING;
- * gameplay can advance CPU-only logic while pcfx_present_poll() waits to flip
- * it and publish the VDC weapon/text uploads inside the Tetsu raster's safe
- * window. WV_BeginFrame waits before the old display page is reused. The
- * cheap poll sites also keep field-rate RAINBOW work serviced.
+ * i_system_pcfx.c). With the triple-buffered presenter, WV_PresentFrame does
+ * not spin for the raster: it records the finished frame as PENDING and
+ * returns, and the flip + VDC weapon/text uploads are executed by
+ * pcfx_present_poll() from cheap call sites (main loop, tic wait) whenever the
+ * Tetsu raster happens to be inside the safe window.
  *
  * THREADING/HARDWARE CONTRACT: everything here runs on the main thread. Poll
  * sites must only be placed where no KING KRAM cursor run is open (the poll
@@ -47,6 +47,18 @@ void pcfx_present_flush(void);
 static inline void pcfx_present_tick(void)
 {
     if (g_pcfx_present_pend | g_pcfx_rainbow_pend)
+        pcfx_present_poll();
+}
+
+/* Renderer-column poll. A pending flip still gets checked at every safe site;
+ * RAINBOW-only service is sampled every eight columns. At 512x256, eight
+ * ray-cast columns consume less than the 14-raster RAINBOW re-arm window even
+ * at the 20 fps target, while avoiding hundreds of raster reads and calls per
+ * frame merely to discover that the field has not changed. */
+static inline void pcfx_present_tick_column(unsigned x)
+{
+    if (g_pcfx_present_pend ||
+        (g_pcfx_rainbow_pend && (x & 7u) == 0))
         pcfx_present_poll();
 }
 

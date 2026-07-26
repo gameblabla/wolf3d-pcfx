@@ -2,7 +2,7 @@
 #
 # Engine: Wolf4SDL-derived core (src/) compiled little-endian for the V810.
 # Platform backend: platform/ (KING video, VCE palette, FX-Pad, CD hooks) —
-# vendored/adapted from ../../doom-pcfx/platform, with a double-buffer KRAM
+# vendored/adapted from ../../doom-pcfx/platform, same triple-buffer KRAM
 # model, VDC-tile HUD and VDC hardware-sprite weapon.
 #
 # Toolchain: /opt/v810-gcc (GCC 4.9.4 v810) + libpcfx + pcfx-cdlink.

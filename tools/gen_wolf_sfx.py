@@ -38,22 +38,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wolf_formats as wf
 
 # KING KRAM is 1 MB: two hardware pages of 0x40000 words (512 KB) each. This
-# port's page 0 is the double-buffered framebuffer (see platform/pcfx_kram.h);
-# page 1 holds the RAINBOW floor/ceiling stream from word 0 AND this ADPCM bank
-# from KRAM_BASE. The bank is NOT free to use the rest of the page, though: the
+# page 1 holds framebuffer 2 at 0x10000, the RAINBOW stream near word 0, and
+# this ADPCM bank from KRAM_BASE. The bank is NOT free to use the rest of the
+# page, though: the
 # KING engine's KRAM auto-increment -- used by both the CD->KRAM DMA load and
 # the ADPCM playback address -- wraps within a 0x20000-word HALF, holding bit 17
 # fixed (see KING_GetADPCMHalfWord in pcfxemu/mednafen/pcfx/king.c: the address
 # advance is `(addr & 0x20000) | ((addr + 1) & 0x1FFFF)`). A bank, or a
-# still-playing sound within it, that crossed word 0x20000 would wrap back to
-# word 0 of that half and eat the RAINBOW stream instead of failing. So the real
-# budget is KRAM_BASE + bank_words <= 0x20000, not <= 0x40000.
+# still-playing sound within it, that crossed the end of its half would wrap
+# back to the start of that half instead of failing.
 #
-# KRAM_BASE reserves 0x1000 words (8 KB) for RAINBOW, ~10x the 780-byte floor
-# stream this port actually uses (src/generated/wolf_rainbow_floor.bin), and
-# must stay 256-word aligned so the first sound is addressable by SAL.
-KRAM_BASE    = 0x01000
-BANK_BUDGET_BYTES = (0x20000 - KRAM_BASE) * 2   # 248 KB
+# Bank A contains RAINBOW and the third full-size framebuffer. Put ADPCM in
+# bank B, with 0x1000 words of headroom; SAL still requires 256-word alignment.
+KRAM_BASE    = 0x21000
+BANK_BUDGET_BYTES = (0x40000 - KRAM_BASE) * 2
 
 # DST_RATE MUST be one of the KING ADPCM hardware rates -- the rate field is two
 # bits, so only 32000/16000/8000/4000 exist (libpcfx adpcm_rate). A rate outside

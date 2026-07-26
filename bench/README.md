@@ -2525,3 +2525,61 @@ expected for latency overlap rather than renderer instruction removal, the
 profile is essentially flat; the gain is ten additional completed gameplay
 frames in the fixed 3050-field movement window, with no icache, DRAM, KRAM
 traffic, resolution, or visual-quality tradeoff.
+
+## 2026-07-26 pass: full-resolution cross-page triple buffer + bounded RAINBOW polling (16.82 -> 20.12 fps)
+
+The bottleneck was the presenter, not Wolf's ray caster. A clean reproduction
+of `8f0cc6d` measured static(3000)=536 and movement=856/3050 fields =
+**16.82 fps**. The double-buffer contract had to wait before reusing the old
+display page, leaving renderer throughput on the table even after the deferred
+flip overlapped some CPU-only game logic.
+
+Restoring three 0x10000-word buffers first reached only **18.16 fps**. The
+hardware-correct rotation program added after the old 21.42 fps measurement
+made that layout expensive: the third buffer was in KRAM bank B, so two out of
+every three flips stopped KING and rewrote all 16 microprogram slots to move
+the legal eight-access rotation schedule between banks.
+
+The adopted layout keeps KING BG0 at **512x256** and keeps all three buffers at
+their full 0x10000-word size:
+
+- framebuffer 0: KRAM page 0, bank A, word 0x00000
+- framebuffer 1: KRAM page 0, bank A, word 0x10000
+- framebuffer 2: KRAM page 1, bank A, word 0x10000
+- RAINBOW: KRAM page 1, bank A, near word 0
+- ADPCM bank: KRAM page 1, bank B, from word 0x21000
+
+The third framebuffer uses the cursor's hardware-page bit and the presenter
+switches REG.0F's BG page nibble on its flip. The rotation program remains the
+one hardware-legal bank-A schedule for every buffer. CD/SCSI page changes now
+preserve that dynamic BG page bit. The generated ADPCM base and its compile-time
+half-bank bound moved together. This step measured static=550 and movement
+**18.93 fps**.
+
+The remaining profiler hotspot was `pcfx_present_poll`: the always-armed
+RAINBOW flag made all three renderer phases call it at every column, even when
+no page flip was pending and the raster was nowhere near the once-per-field
+re-arm window. A pending flip is still checked at every safe site. RAINBOW-only
+polls are sampled every eight columns, comfortably inside its 14-raster
+restart window at the target rate. Four-column sampling measured 19.89 fps;
+eight-column sampling reached the target:
+
+| signal | double-buffer baseline | final |
+|---|---:|---:|
+| static(3000) | 536 | **594** |
+| movement, 1300..4350 | 856 = 16.82 fps | **1024 = 20.12 fps** |
+| repeated clean movement run | — | **1024 = 20.12 fps** |
+| `pcfx_present_poll` static profile share | 5.12% (cross-page pre-throttle) | **1.33%** |
+| static icache miss rate | 7.441% (cross-page pre-throttle) | **5.777%** |
+
+Correctness gates:
+
+- The 512x256 KING BG0 size registers are unchanged.
+- Static field 2000's complete 3D view (rows 0..207) is pixel-identical to the
+  unthrottled full-resolution cross-page build: **0 differing pixels**.
+- `bench/fwdback.cmds` reaches gameplay and shows a clean translated view with
+  no stranded wall/floor pixels.
+- The final 3000-field KING profile reports **zero exact same-field KRAM
+  collisions** for CPU writes versus ADPCM/RAINBOW reads.
+- A clean normal (non-BENCH) CD build succeeds and the full-colour title is
+  intact.

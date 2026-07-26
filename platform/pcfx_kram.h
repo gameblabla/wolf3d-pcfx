@@ -72,20 +72,20 @@
 /* ---- KRAM memory map -------------------------------------------------------
  * KING KRAM is 1 MB: two hardware pages of 0x40000 words (512 KB) each.
  *
- * Page 0 is the double-buffered framebuffer: two 0x10000-word (128 KB) affine
- * buffers at words 0 and 0x10000 (KFB_PAGE_WORDS apart), 0x20000 words total;
- * pcfx_fb_page_base(0..1). Its tail from 2*KFB_PAGE_WORDS is the CD->RAM DMA
- * bounce window (platform/pcfx_mappack.c).
+ * Page 0 holds two 0x10000-word (128 KB) affine buffers at words 0 and
+ * 0x10000. Page 1 holds the third at word 0x10000. All three therefore use
+ * KRAM bank A while retaining the 512x256 BG0 geometry. Page 0 bank B is the
+ * CD->RAM DMA bounce area (platform/pcfx_mappack.c).
  *
- * Page 1 is the resident asset page: the RAINBOW floor/ceiling stream from word
- * 0 (platform/wolf_video.c), then the ADPCM sound bank from
- * WOLF_SFX_KRAM_BASE_WORD (platform/wolf_sound.c). Both must stay below word
- * 0x20000 — KING's KRAM auto-increment wraps within a 0x20000-word half — which
- * wolf_sound.c asserts at compile time. Which consumer reads which page is the
- * KING_PAGES_STEADY assignment in pcfx.h. */
+ * Page 1 also holds the RAINBOW stream near word 0 in bank A and the ADPCM
+ * sound bank in bank B (word 0x21000 onward). wolf_sound.c asserts the sound
+ * bank stays within that half. */
 
-/* Number of gameplay framebuffers: one displayed and one being rendered. */
-#define KFB_NUM_BUFS    2
+/* Number of gameplay framebuffers. Buffer 2 exists so the presenter can defer
+ * the vsync page flip: frame N+1 renders into the third buffer while frame N
+ * waits (pending) for the raster to reach the tear-safe window, instead of the
+ * CPU spinning up to a whole field for it. See platform/pcfx_present.h. */
+#define KFB_NUM_BUFS    3
 
 /* KRAM word address of logical pixel (0,0) in the current render (back) page. */
 extern uint32_t g_pcfx_fb_base;
@@ -93,10 +93,15 @@ extern uint32_t g_pcfx_fb_base;
 /* KRAM word address of pixel (0,0) for a given page (0..KFB_NUM_BUFS-1). */
 static inline uint32_t pcfx_fb_page_base(int page)
 {
-    return (uint32_t)page * KFB_PAGE_WORDS + KFB_Y_ROWS * KFB_ROW_WORDS + KFB_X_WORDS;
+    uint32_t page_base = (page == 2)
+        ? (0x80000000u | KFB_PAGE_WORDS)
+        : (uint32_t)page * KFB_PAGE_WORDS;
+    return page_base + KFB_Y_ROWS * KFB_ROW_WORDS + KFB_X_WORDS;
 }
 
-/* KRAM base of the currently DISPLAYED buffer (the one on screen). */
+/* KRAM base of the currently DISPLAYED buffer (the one on screen). With three
+ * gameplay buffers this can't be inferred from g_pcfx_fb_base; the presenter
+ * (wolf_video.c) tracks it explicitly. */
 uint32_t pcfx_fb_display_base(void);
 
 /* KRAM word offset of logical column x's row 0 (column x IS physical KRAM

@@ -207,7 +207,7 @@ void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags)
              * per-segment loop holds an open KING KRAM cursor run (see
              * pcfx_present.h contract). Between columns, no cursor/VRAM
              * stream is open. */
-            pcfx_present_tick();
+            pcfx_present_tick_column((unsigned)x1);
 
             if (wallheight[x1] < height)
             {

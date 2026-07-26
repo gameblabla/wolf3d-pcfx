@@ -1,7 +1,7 @@
 /* wolf_video.c -- Wolf3D platform video/input backend for the NEC PC-FX.
  *
  * Adapted from doom-pcfx/platform/i_system_pcfx.c: same KING BG0 8bpp direct-
- * KRAM-write architecture and double-buffered presenter. doom's sky
+ * KRAM-write architecture and triple-buffer deferred presenter. doom's sky
  * layer became a flat two-colour floor/ceiling here (the rainbow_* section
  * below), and sound lives in its own file -- platform/wolf_sound.c owns the
  * ADPCM voices; this file only owns the KRAM page assignment they share.
@@ -56,10 +56,11 @@
 #define KRAM_CG_UNIT     1024u               /* CG base granularity, in words   */
 
 uint32_t g_pcfx_fb_base;         /* KRAM word address of the current back-buffer's (0,0), see pcfx_kram.h */
+uint32_t g_pcfx_bg_page_bit;     /* KPS_BG1 while framebuffer 2 is displayed */
 
-static int s_back_page    = 1;   /* buffer being drawn this frame (0..1)        */
-static int s_display_buf  = 0;   /* buffer currently latched for display (0..1) */
-static int s_pend_buf     = -1;  /* buffer awaiting its vblank flip             */
+static int s_back_page    = 1;   /* buffer being drawn this frame (0..2)        */
+static int s_display_buf  = 0;   /* buffer currently latched for display (0..2) */
+static int s_pend_buf     = -1;  /* buffer awaiting its flip (deferred present) */
 
 /* ------------------------------------------------- VCE palette staging -----
  * C6261 2.1.3 (5), the colour-palette DATA WRITE register (CPW, R02):
@@ -174,10 +175,11 @@ static void wv_palette_flush_in_blank(void)
  *
  * WV_TitleShow/WV_TitleHide switch BG0 between 64K and 256-colour at runtime,
  * mid-active-display and with the microprogram running. Route those (and the
- * microprogram downloads) through this window. It is counted so nested
- * reconfiguration operations remain safe. The blanking wait is deliberately
- * OUTSIDE the IRQ-off region -- spinning up to a field with interrupts masked
- * would stall the tic clock and CD servicing. */
+ * microprogram downloads) through this window. Counted, because
+ * king_bg0_rotate_mprog() is called both standalone and from inside a larger
+ * reconfiguration. The blanking wait is deliberately OUTSIDE the IRQ-off
+ * region -- spinning up to a field with interrupts masked would stall the tic
+ * clock and CD servicing. */
 static int s_king_reconfig_depth;
 
 static void king_reconfig_begin(void)
@@ -206,9 +208,11 @@ static void king_reconfig_end(void)
  * The 3D renderer marks each gameplay frame by calling WV_BeginFrame(); every
  * other presenter (title/menu/loading/intermission/text -- all of which just
  * draw once and then spin in an input/blink wait-loop calling VW_UpdateScreen
- * repeatedly WITHOUT redrawing) never does. While NOT in a gameplay frame,
- * PIN to a single buffer so the drawn image is always the one shown and the
- * same page is drawn into on the next partial redraw. s_gameplay_frame is
+ * repeatedly WITHOUT redrawing) never does. Rotating the display among three
+ * KRAM buffers on those idle presents flips to buffers that don't hold the
+ * static image -> visible flicker. Fix: while NOT in a gameplay frame, PIN to
+ * a single buffer (no rotation) so the drawn image is always the one shown and
+ * the same page is drawn into on the next partial redraw. s_gameplay_frame is
  * armed by WV_BeginFrame and consumed by WV_PresentFrame. */
 static int s_gameplay_frame = 0; /* set by WV_BeginFrame for the current frame  */
 static int s_static_active  = 0; /* currently pinned to one buffer (see above)  */
@@ -281,7 +285,7 @@ static void king_bg0_affine_apply(void)
     king_reg16(0x3d, 0x007f);   /* center Y */
 }
 
-/* ---- BG0 rotation microprogram, per displayed KRAM bank -------------------
+/* ---- BG0 rotation microprogram --------------------------------------------
  * The 16 microprogram words are NOT two alternative programs. C6272_2 3.6.7.3:
  * "Load the Bank A access microprogram into storage locations 0-7, and the Bank
  * B access microprogram into storage locations 8-F... the BG plane processing
@@ -310,9 +314,10 @@ static void king_bg0_affine_apply(void)
  * its CG base selects and otherwise uses the opcodes for a bus-contention
  * model, so a 16-slot fill renders identically there.
  *
- * Both double-buffered framebuffers occupy bank A (words 0..0x1FFFF), so the
- * legal eight-access program is fixed in bank-A slots 0..7 and bank B remains
- * NOP. */
+ * The third full-size framebuffer lives at word 0x10000 on hardware page 1,
+ * so all three display buffers are in bank A. The legal bank-A schedule can
+ * remain resident instead of stopping KING and downloading 16 slots on two
+ * out of every three flips. */
 static void king_bg0_rotate_mprog(void)
 {
     uint16_t prog[16];
@@ -327,16 +332,20 @@ static void king_bg0_rotate_mprog(void)
     king_reconfig_end();
 }
 
-/* Point BG0 (and its sub layer) at the pixel data for framebuffer `page` (0..1).
+/* Point BG0 (and its sub layer) at the pixel data for framebuffer `page` (0..2).
  * CG base is in 1024-word units (REG.20-REG.2B hold A10 and up; A0..A9 are
- * implicitly zero -- C6272_1 3.3): 0/64, i.e. words 0/0x10000. */
+ * implicitly zero -- C6272_1 3.3): 0/64/64. Page 2 shares page 1's word
+ * address but selects KRAM hardware page 1 through REG.0F. */
 static void king_set_display_page(int page)
 {
     uint32_t base = pcfx_fb_page_base(page);
-    uint32_t cg   = base / KRAM_CG_UNIT;
+    uint32_t cg   = (base & KING_KRAM_ADDR_MASK) / KRAM_CG_UNIT;
+    int hwpage = (base >> 31) & 1;
     uint32_t psw;
 
     psw = pcfx_irq_save();
+    g_pcfx_bg_page_bit = hwpage ? KPS_BG1 : 0u;
+    king_reg32(0x0Fu, KING_PAGES_CURRENT);
     king_set_bat_cg_addr(KING_BG0, 0, cg);
     king_set_bat_cg_addr(KING_BG0SUB, 0, cg);
     /* Reassert every flip -- see king_bg0_affine_apply()'s comment above. */
@@ -589,7 +598,8 @@ void WV_SceneFrameTick(void)
 
 static void rainbow_init(void)
 {
-    king_set_page_setting_raw(KING_PAGES_STEADY);   /* RAINBOW + ADPCM -> KRAM page 1 up front */
+    g_pcfx_bg_page_bit = 0;
+    king_set_page_setting_raw(KING_PAGES_CURRENT);  /* RAINBOW + ADPCM -> KRAM page 1 up front */
     rainbow_hw_setup();
     rainbow_load_floor_cd();
     tetsu_set_rainbow_palette((uint16_t)RB_PALETTE_OFFSET);
@@ -600,16 +610,21 @@ static void rainbow_init(void)
     g_pcfx_rainbow_pend = 1;   /* open the per-field re-arm gate (pcfx_present.h) */
 }
 
-/* ---------------------------------------------------------- presentation --
+/* ------------------------------------------------- deferred presentation --
  * (call contract in platform/pcfx_present.h; ported from doom-pcfx's
  * i_system_pcfx.c minus the RAINBOW re-arm branch -- there is no sky here.
  * Originally this acted on the wide [208..258] window and then spun in place
  * to raster 240 (past the VDCs' common SATB-latch boundary) before publishing
  * the weapon/HUD uploads, so the flip and the SATB-safe publish could be
- * several hundred raster lines apart. The action window is now [240..258]:
- * pure vblank, already past the SATB latch, so the flip and uploads happen
- * together. Gameplay leaves the flip pending while the CPU advances game
- * logic, then WV_BeginFrame waits before the old display page is reused. */
+ * several hundred raster lines apart. With pcfx_present_tick() now called
+ * from real per-column poll sites during rendering (wl_draw.c/wl_scale.c),
+ * the window is caught far more often *before* raster 240, so that spin was
+ * mostly just paid inline instead of at the old sole call site
+ * (pcfx_present_flush() in WV_PresentFrame) -- no net win. Instead, narrow the
+ * action window to [240..258]: pure vblank, already past the SATB latch, so
+ * the flip and the uploads happen together with no spin at all. Frames where
+ * no poll site catches the raster before 240 still fall through to
+ * pcfx_present_flush()'s bounded busy-wait, same as before. */
 /* Body of pcfx_present_poll(), forced inline. pcfx_present_flush()'s spin
  * loop below is the hottest call site of this logic in the program -- a
  * BENCH=1 headless profile (see the tetsu_get_raster inlining commit on this
@@ -786,8 +801,26 @@ static void wv_wait_vsync(void)
     uint32_t spin = 0;
     while (pcfx_tetsu_raster_stable() < 240u && spin++ < 400000u) { }
 
-    /* Service field-rate RAINBOW work and any flip left pending by a bounded
-     * present wait. No KRAM/VDC cursor is open across this palette path. */
+    /* PC-FX: service any page flip still PENDING from before this fade started.
+     * WV_PresentFrame only records a finished frame as pending and returns --
+     * the actual king_set_display_page() (and s_display_buf update) happens
+     * later, from pcfx_present_tick()/pcfx_present_poll() at a cheap call
+     * site, whenever the raster is caught inside this exact vblank window.
+     * VL_FadeOut's 30-step ramp below has no such call site of its own: it
+     * only spins on the raster and writes palette registers, never touching
+     * the present queue. A caller that enters a fade with a flip still
+     * outstanding (routine -- WV_PresentFrame's own bounded
+     * pcfx_present_flush() doesn't guarantee one lands before returning)
+     * would have that flip sit unserviced for the whole ~0.5s ramp: the
+     * palette dims whatever is ACTUALLY on screen (correctly), but
+     * s_display_buf/s_back_page stay stale, so the next static screen's own
+     * draws (e.g. LevelCompleted's post-fade clear) land on a page distinct
+     * from the one still queued to be shown -- the still-pending OLDER
+     * gameplay frame displays first, fading back in under the new screen's
+     * own ramp, before the freshly composed page ever gets its turn. Safe to
+     * call here: this window is the same one WV_BeginFrame's own
+     * opportunistic poll uses, and no KRAM/VDC cursor is open across a pure
+     * palette write. */
     pcfx_present_tick();
 
     /* Blocking ramps (WV_FadeTo, title_fade_step) stage their palette right
@@ -913,7 +946,7 @@ static void king_video_init(void)
      * for an internal-dot rotated plane. king_bg0_rotate_mprog() above owns the
      * program and its full derivation, including why the previous all-16-slot
      * KING_CODE_ROTATE fill is malformed rather than merely expensive. Loaded
-     * here for bank A, which contains both framebuffers.
+     * here for bank A; all three framebuffer locations use that bank.
      *
      * Note this is also NOT `ROTATE | BG0_CG_offset` (an even older form in
      * this file: 0x20,0x21,0x22,0x23). 3.6.7.2 requires offset 0 on a rotated
@@ -938,8 +971,14 @@ static void king_video_init(void)
                               TETSU_COLORS_256, TETSU_COLORS_16,
                               1, 0, 1, 0, 0, 0, 0);
 
-    /* Clear both framebuffers (words 0..0x1FFFF) to index 0. */
-    king_kram_fill_at(0, 0, (uint32_t)KFB_PAGE_WORDS * KFB_NUM_BUFS);
+    /* Clear the two page-0 buffers and the page-1 buffer independently. */
+    king_kram_fill_at(0, 0, 2u * KFB_PAGE_WORDS);
+    {
+        uint32_t psw = pcfx_irq_save();
+        king_kram_set_cursor_page(KFB_PAGE_WORDS, 1, 1);
+        king_kram_fill(0, KFB_PAGE_WORDS);
+        pcfx_irq_restore(psw);
+    }
 
     /* Neutral-black VCE palette until the first real palette upload, so an
      * undefined power-up palette can't flash on real hardware. */
@@ -1245,19 +1284,13 @@ void WV_VdcBlank(int blank)
 /* -------------------------------------------------------------- present ---- */
 void WV_BeginFrame(void)
 {
-    /* Double buffering cannot draw into the old display page until the
-     * previous flip has latched. Gameplay deliberately leaves that flip
-     * pending so CPU-only work can overlap the wait. */
-    pcfx_present_flush();
-    g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
-
     /* Leaving a pinned static screen (menu/title/loading) for gameplay: move
      * the back page off-screen before the 3D renderer draws into it, so the
      * first gameplay frame isn't drawn straight onto the visible buffer. */
     if (s_static_active)
     {
         s_static_active = 0;
-        s_back_page = 1 - s_display_buf;
+        s_back_page = (s_display_buf + 1) % 3;
         g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
     }
     s_gameplay_frame = 1;
@@ -1275,7 +1308,10 @@ void WV_BeginFrame(void)
      * early-outs when the state already matches. */
     WV_VdcBlank(0);
 
-    /* Service the per-field RAINBOW re-arm before any KRAM/VDC stream opens. */
+    /* Cheap opportunistic poll: if the previous frame's flip is still pending
+     * and the raster happens to already be in its window, service it now
+     * instead of waiting for WV_PresentFrame to force it. Safe to call here
+     * because nothing has opened a KRAM/VDC VRAM cursor run yet this frame. */
     pcfx_present_tick();
 }
 
@@ -1290,17 +1326,14 @@ volatile uint32_t g_bench_present_count = 0;
 
 void WV_PresentFrame(void)
 {
-    /* g_pcfx_fb_base is authoritative here. It normally names s_back_page;
-     * after a deferred gameplay-to-static transition it deliberately remains
-     * on the pending off-screen page so the static screen replaces that frame
-     * without ever drawing into the visible old page. */
-    const int page = (int)(g_pcfx_fb_base / KFB_PAGE_WORDS);
+    const int page = s_back_page;      /* the page the renderer just drew into */
 
 #ifdef WOLF_PCFX_BENCH_MAP1
     g_bench_present_count++;
 #endif
 
-    /* Ensure no earlier bounded wait left a flip outstanding. */
+    /* Ensure the PREVIOUS flip already completed before reusing/naming a new
+     * pending buffer -- bounded spin, costs nothing if it's long done. */
     pcfx_present_flush();
 
     /* Rebuild the VDC HUD/text tilemap for this frame: begin() clears it, then
@@ -1316,27 +1349,17 @@ void WV_PresentFrame(void)
 
     if (s_gameplay_frame)
     {
-        /* Do not spin here. The CPU can advance input/actors/game logic while
-         * this flip waits for vblank; WV_BeginFrame flushes it before the old
-         * display page is touched by the next renderer pass. Leave
-         * g_pcfx_fb_base on the finished/pending page meanwhile: if gameplay
-         * exits to a static screen without a fade, that screen composes
-         * off-screen and replaces the pending gameplay image atomically. */
-        s_back_page = 1 - page;                   /* old display after flip */
+        s_back_page = 3 - s_display_buf - page;   /* neither shown nor pending */
         s_static_active = 0;
     }
     else
     {
-        /* Static screens redraw without WV_BeginFrame, so they cannot carry a
-         * deferred flip: publish now, then pin drawing to the shown page. */
-        pcfx_present_flush();
-
         /* Static screen: pin -- keep drawing into the very page we're about to
          * show, so idle re-presents (no redraw) never flip to a stale buffer. */
         s_back_page = page;
         s_static_active = 1;
-        g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
     }
+    g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
     s_gameplay_frame = 0;
 }
 
