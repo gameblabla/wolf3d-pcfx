@@ -21,14 +21,14 @@
 
 /* Scratch window for eris_cd_read_dma()'s CD->RAM bounce: one sector (the
  * size libpcfx recommends as the throughput floor), placed in page 0's
- * unclaimed tail (only words 0..3*KFB_PAGE_WORDS-1 hold the three
+ * unclaimed tail (only words 0..2*KFB_PAGE_WORDS-1 hold the two
  * framebuffers, see pcfx_kram.h). The SCSI-DMA engine is already routed to
  * page 0 by the time any mappack/bootpack load runs: WV_Init() completes at
  * the top of SignonScreen() (its rainbow loader routes SCSI to page 1 only
  * transiently) before CAL_SetupMapFile()/wolf_bootpack_load() ever call down
  * here -- but the DMA path below restates the routing anyway rather than
  * depending on that call order holding forever. */
-#define WPAK_SCRATCH_KRAM_WORD  (3u * KFB_PAGE_WORDS)
+#define WPAK_SCRATCH_KRAM_WORD  (2u * KFB_PAGE_WORDS)
 #define WPAK_SCRATCH_WORDS      1024u
 
 #ifdef HAVE_GENERATED_LBAS

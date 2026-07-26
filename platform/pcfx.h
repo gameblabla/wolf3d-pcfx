@@ -8,7 +8,7 @@
  * glue — no Doom dependency). See that file for the full hardware-access-method
  * commentary; kept here unabridged since it documents real hardware quirks that
  * matter for this port too (the Tetsu raster double-read workaround in
- * particular is load-bearing for the triple-buffer presenter in wolf_video.c).
+ * particular is load-bearing for the vblank presenter in wolf_video.c).
  *
  * ACCESS METHOD: under pcfx-headless (mednafen) the KING index/data registers and
  * the KRAM auto-increment respond to 16-bit *memory-mapped* stores in the
@@ -166,7 +166,7 @@ static inline void king_kram_write_addr(uint32_t word_addr)
 { king_kram_set_cursor(word_addr, 1); }
 
 /* KRAM write cursor with an explicit hardware page (bit 31). Page 0 holds the
- * triple-buffered framebuffer; page 1 holds the RAINBOW stream and the ADPCM
+ * double-buffered framebuffer; page 1 holds the RAINBOW stream and the ADPCM
  * sound bank (see the KRAM map in pcfx_kram.h). */
 static inline void king_kram_set_cursor_page(uint32_t word_addr, int inc, int page)
 {
@@ -210,7 +210,7 @@ static inline void king_reg32(uint16_t reg, uint32_t val)
 
 /* ---- KRAM page assignment (KING register 0x0F) ----------------------------
  * KRAM is two hardware pages of 0x40000 words; this register says, per KING
- * consumer, which page it addresses. Page 0 holds the triple-buffered
+ * consumer, which page it addresses. Page 0 holds the double-buffered
  * framebuffer (platform/pcfx_kram.h); page 1 holds the RAINBOW floor/ceiling
  * stream and the ADPCM sound bank (platform/wolf_sound.c).
  *

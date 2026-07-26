@@ -72,10 +72,10 @@
 /* ---- KRAM memory map -------------------------------------------------------
  * KING KRAM is 1 MB: two hardware pages of 0x40000 words (512 KB) each.
  *
- * Page 0 is the triple-buffered framebuffer: three 0x10000-word (128 KB) affine
- * buffers at words 0, 0x10000 and 0x20000 (KFB_PAGE_WORDS apart), 0x30000 words
- * total; pcfx_fb_page_base(0..2). Its tail from 3*KFB_PAGE_WORDS is the CD->RAM
- * DMA bounce window (platform/pcfx_mappack.c).
+ * Page 0 is the double-buffered framebuffer: two 0x10000-word (128 KB) affine
+ * buffers at words 0 and 0x10000 (KFB_PAGE_WORDS apart), 0x20000 words total;
+ * pcfx_fb_page_base(0..1). Its tail from 2*KFB_PAGE_WORDS is the CD->RAM DMA
+ * bounce window (platform/pcfx_mappack.c).
  *
  * Page 1 is the resident asset page: the RAINBOW floor/ceiling stream from word
  * 0 (platform/wolf_video.c), then the ADPCM sound bank from
@@ -84,11 +84,8 @@
  * wolf_sound.c asserts at compile time. Which consumer reads which page is the
  * KING_PAGES_STEADY assignment in pcfx.h. */
 
-/* Number of gameplay framebuffers. Buffer 2 exists so the presenter can defer
- * the vsync page flip: frame N+1 renders into the third buffer while frame N
- * waits (pending) for the raster to reach the tear-safe window, instead of the
- * CPU spinning up to a whole field for it. See platform/pcfx_present.h. */
-#define KFB_NUM_BUFS    3
+/* Number of gameplay framebuffers: one displayed and one being rendered. */
+#define KFB_NUM_BUFS    2
 
 /* KRAM word address of logical pixel (0,0) in the current render (back) page. */
 extern uint32_t g_pcfx_fb_base;
@@ -99,9 +96,7 @@ static inline uint32_t pcfx_fb_page_base(int page)
     return (uint32_t)page * KFB_PAGE_WORDS + KFB_Y_ROWS * KFB_ROW_WORDS + KFB_X_WORDS;
 }
 
-/* KRAM base of the currently DISPLAYED buffer (the one on screen). With three
- * gameplay buffers this can't be inferred from g_pcfx_fb_base; the presenter
- * (wolf_video.c) tracks it explicitly. */
+/* KRAM base of the currently DISPLAYED buffer (the one on screen). */
 uint32_t pcfx_fb_display_base(void);
 
 /* KRAM word offset of logical column x's row 0 (column x IS physical KRAM

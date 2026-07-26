@@ -1,12 +1,11 @@
-/* pcfx_present.h — deferred (poll-serviced) presentation for gameplay frames.
+/* pcfx_present.h — vblank-safe presentation and per-field service hooks.
  *
  * Vendored from doom-pcfx/platform/pcfx_present.h verbatim (engine-agnostic
  * contract; implementation lives in wolf_video.c here instead of
- * i_system_pcfx.c). With the triple-buffered presenter, WV_PresentFrame does
- * not spin for the raster: it records the finished frame as PENDING and
- * returns, and the flip + VDC weapon/text uploads are executed by
- * pcfx_present_poll() from cheap call sites (main loop, tic wait) whenever the
- * Tetsu raster happens to be inside the safe window.
+ * i_system_pcfx.c). WV_PresentFrame records the finished frame as PENDING,
+ * then waits for pcfx_present_poll() to flip it and publish the VDC
+ * weapon/text uploads inside the Tetsu raster's safe window. The cheap poll
+ * sites also keep field-rate RAINBOW work serviced.
  *
  * THREADING/HARDWARE CONTRACT: everything here runs on the main thread. Poll
  * sites must only be placed where no KING KRAM cursor run is open (the poll

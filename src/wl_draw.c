@@ -1843,9 +1843,7 @@ void WOLF_CASTHOT WallRefresh (void)
     {
         /* No KING KRAM cursor run or VDC VRAM stream is open here -- every
          * drawer below re-seeks its own cursor -- so this is a valid
-         * pcfx_present.h poll site; catches the vblank window mid-render
-         * instead of paying it as a blind spin in the next frame's
-         * pcfx_present_flush(). */
+         * pcfx_present.h poll site for the per-field RAINBOW service. */
         pcfx_present_tick();
 
         //

@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wolf_formats as wf
 
 # KING KRAM is 1 MB: two hardware pages of 0x40000 words (512 KB) each. This
-# port's page 0 is the triple-buffered framebuffer (see platform/pcfx_kram.h);
+# port's page 0 is the double-buffered framebuffer (see platform/pcfx_kram.h);
 # page 1 holds the RAINBOW floor/ceiling stream from word 0 AND this ADPCM bank
 # from KRAM_BASE. The bank is NOT free to use the rest of the page, though: the
 # KING engine's KRAM auto-increment -- used by both the CD->KRAM DMA load and
