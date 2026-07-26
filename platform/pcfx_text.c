@@ -39,7 +39,7 @@
  * They occupy the bottom PCFX_TEXT_HUD_ROWS cell rows. Unlike the font CG (static), the
  * HUD CG is re-uploaded when a widget changes (pcfx_text_hud_update). */
 #define HUD_TILE_BASE    0x80
-#define HUD_ROW0         (PCFX_TEXT_ROWS - PCFX_TEXT_HUD_ROWS)   /* first HUD cell row */
+#define HUD_ROW0         (PCFX_TEXT_ROWS - PCFX_TEXT_HUD_ROWS - 1)   /* first HUD cell row; shifted 1 row (8px) up */
 /* The in-game HUD occupies the FULL 32-col screen width, HUD_COLS wide x
  * PCFX_TEXT_HUD_ROWS (4) tall -- face+health bottom-left, ammo icon+count
  * bottom-right, both fitting a single 32px-tall band (src/wl_agent.c
