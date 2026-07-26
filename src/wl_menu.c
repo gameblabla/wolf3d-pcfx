@@ -22,7 +22,6 @@
 //
 // PRIVATE PROTOTYPES
 //
-int  CP_ReadThis (int);
 void SetTextColor (CP_itemtype *items, int hlight);
 
 #ifdef SPEAR
@@ -58,7 +57,7 @@ CP_itemtype MainMenu[] = {
     {1, "", CP_LoadGame},
     {0, "", CP_SaveGame},
     {1, "", CP_ChangeView},
-    {2, "", CP_ReadThis},
+    {0, "", 0},
     {1, "", CP_ViewScores},
     {1, "", 0},
     {1, "", 0}
@@ -336,14 +335,6 @@ US_ControlPanel (ScanCode scancode)
     //
     switch (scancode)
     {
-        case sc_F1:
-#if defined(SPEAR) || defined(GOODTIMES)
-            BossKey ();
-#else
-            HelpScreens ();
-#endif
-            goto finishup;
-
         case sc_F2:
             CP_SaveGame (0);
             goto finishup;
@@ -521,25 +512,6 @@ DrawMainMenu (void)
     DrawMenu (&MainItems, &MainMenu[0]);
     VW_UpdateScreen ();
 }
-
-#ifndef GOODTIMES
-#ifndef SPEAR
-////////////////////////////////////////////////////////////////////
-//
-// READ THIS!
-//
-////////////////////////////////////////////////////////////////////
-int
-CP_ReadThis (int blank)
-{
-    StartCPMusic (CORNER_MUS);
-    HelpScreens ();
-    StartCPMusic (MENUSONG);
-    return true;
-}
-#endif
-#endif
-
 
 #if defined(SPEAR) || defined(GOODTIMES)
 ////////////////////////////////////////////////////////////////////
@@ -3988,9 +3960,6 @@ CheckForEpisodes (void)
 #endif
 
 #ifndef SPEAR
-#ifndef GOODTIMES
-    strncat (helpfilename,extension,sizeof(helpfilename) - strlen(helpfilename) - 1);
-#endif
     strncat (endfilename,extension,sizeof(endfilename) - strlen(endfilename) - 1);
 #endif
 #endif

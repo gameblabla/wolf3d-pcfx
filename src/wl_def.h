@@ -1449,9 +1449,8 @@ void SpawnBJVictory (void);
 =============================================================================
 */
 
-extern  char    helpfilename[13],endfilename[13];
+extern  char    endfilename[13];
 
-extern  void    HelpScreens (void);
 extern  void    EndText (void);
 
 

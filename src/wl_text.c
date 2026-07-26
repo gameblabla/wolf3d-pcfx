@@ -620,16 +620,12 @@ void ShowArticle (char *article)
     ControlInfo ci;
 
 #ifndef JAPAN
-    /* PC-FX: HELPART/ENDART1.. text-article chunks (ARTSEXTERN's
-     * grsegs[helpextern]/grsegs[endextern+episode]) are not part of this
-     * port's baked boot pack (tools/wolf_assets.py bakes fonts/icons/HUD
-     * only, not the "Read This!"/level-complete story text), so `article`
-     * is NULL here -- unreachable while param_tedlevel forced a direct
-     * E1M1 boot (see wl_main.c), but "Read This!" is the shareware main
-     * menu's DEFAULT highlighted item, so this is one of the very first
-     * things a player can reach. CacheLayout()'s `*text == '^'` scan
-     * dereferences a NULL pointer and hangs boot. Skip gracefully instead,
-     * same "unbaked asset, no-op" pattern used throughout this port. */
+    /* PC-FX: ENDART1.. text-article chunks (ARTSEXTERN's
+     * grsegs[endextern+episode]) are not part of this port's baked boot pack
+     * (tools/wolf_assets.py bakes fonts/icons/HUD only, not level-complete
+     * story text), so `article` is NULL here. CacheLayout()'s `*text == '^'`
+     * scan would dereference it; skip gracefully, following the same
+     * "unbaked asset, no-op" pattern used throughout this port. */
     if (!article)
         return;
 #endif
@@ -743,56 +739,8 @@ void ShowArticle (char *article)
 #ifndef JAPAN
 #ifdef ARTSEXTERN
 int     endextern = T_ENDART1;
-#ifndef SPEAR
-int     helpextern = T_HELPART;
 #endif
-#endif
-char helpfilename[13] = "HELPART.",
-    endfilename[13] = "ENDART1.";
-#endif
-
-/*
-=================
-=
-= HelpScreens
-=
-=================
-*/
-#ifndef SPEAR
-void HelpScreens (void)
-{
-    int     artnum;
-    char    *text;
-#ifndef ARTSEXTERN
-    void    *layout;
-#endif
-
-
-#ifdef JAPAN
-    ShowArticle (0);
-    VW_FadeOut();
-    FreeMusic ();
-#else
-
-#ifdef ARTSEXTERN
-    artnum = helpextern;
-    text = (char *)grsegs[artnum];
-#else
-    CA_LoadFile (helpfilename,&layout);
-    text = (char *)layout;
-#endif
-
-    ShowArticle (text);
-
-#ifndef ARTSEXTERN
-    free(layout);
-#endif
-
-    VW_FadeOut();
-
-    FreeMusic ();
-#endif
-}
+char endfilename[13] = "ENDART1.";
 #endif
 
 //
