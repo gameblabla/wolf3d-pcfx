@@ -47,21 +47,27 @@
 	/* .wolf_cast_hot: linked with WallRefresh and the Hit/Start handlers
 	 * (its only callers) into one contiguous, deliberately-placed cluster
 	 * -- see src/wl_draw.c's WOLF_CASTHOT and platform/pcfx_hot.ld. */
+#include "wl_cast_offs.h"
+
 	.section .wolf_cast_hot, "ax"
 	.align 2
 	.global	_CalcHeight
 
 _CalcHeight:
+	/* xintercept/yintercept now live in src/wl_draw.c's single g_cast block
+	 * (see its comment): one base materialization serves both, and the two
+	 * offsets come from src/wl_cast_offs.h, which wl_draw.c static-asserts
+	 * against the struct's real layout. */
 	/* r6 = gx = xintercept - viewx */
-	movhi	hi(_xintercept), r0, r10
-	ld.w	lo(_xintercept)[r10], r6
+	movhi	hi(_g_cast), r0, r13
+	movea	lo(_g_cast), r13, r13
+	ld.w	WOLF_CAST_OFF_XINTERCEPT[r13], r6
 	movhi	hi(_viewx), r0, r10
 	ld.w	lo(_viewx)[r10], r7
 	sub	r7, r6
 
 	/* r8 = gy = yintercept - viewy */
-	movhi	hi(_yintercept), r0, r10
-	ld.w	lo(_yintercept)[r10], r8
+	ld.w	WOLF_CAST_OFF_YINTERCEPT[r13], r8
 	movhi	hi(_viewy), r0, r10
 	ld.w	lo(_viewy)[r10], r9
 	sub	r9, r8

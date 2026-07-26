@@ -8,6 +8,7 @@
 #include "wolf_video.h"
 #include "pcfx_weapon.h"
 #include "pcfx_present.h"
+#include "wl_cast_offs.h"
 
 /*
 =============================================================================
@@ -197,10 +198,6 @@ static postrec_t  s_postlist[WV_SCREEN_WIDTH];
 static postrec_t *s_postend;            /* one past the last record; the post
                                            being widened is s_postend[-1]     */
 
-static int   lastside = -1;
-static int   lastintercept;
-static word  lasttilehit;
-static int   lasttexture;
 #ifdef USE_SKYWALLPARALLAX
 byte    *postsourcesky;
 #endif
@@ -208,19 +205,82 @@ byte    *postsourcesky;
 //
 // ray tracing variables
 //
-short    focaltx,focalty;
-longword xpartialup,xpartialdown,ypartialup,ypartialdown;
+/* ONE block, ONE base register.
+ *
+ * These were nineteen independent file-scope objects. The V810 has no
+ * PC-relative or short absolute addressing usable here (the toolchain's small
+ * data area is unavailable: -fdata-sections makes gcc emit `.bss.NAME` rather
+ * than `.sbss` for SDA-eligible objects, so gp-relative relocations no longer
+ * resolve), so every single read or write of one of them cost a `movhi` (plus
+ * often a `movea`) to rebuild its 32-bit address first. In WallRefresh alone
+ * that was 101 address-materialization instructions -- about 400 of its 1550
+ * bytes, in the function that misses the 1 KB direct-mapped icache more than
+ * any other in the program.
+ *
+ * Gathered into one struct, gcc materializes the base once per function and
+ * every access becomes a single `ld/st disp[base]`. The whole block also lands
+ * in one 2 KiB DRAM page (.wolf_col_hot), so the DDA's read/write traffic stops
+ * ping-ponging the shared last-page tracker between scattered .bss addresses.
+ *
+ * xintercept/yintercept are members 0 and 1 because platform/wolf_calcheight.S
+ * reads them through the same base; WOLF_CAST_OFF_XINTERCEPT/_YINTERCEPT in
+ * wl_cast_offs.h are what that file uses, and the static asserts below are what
 
-short   midangle WOLF_COLHOT;
+ * g_cast itself is not static only because that asm names it; everything else
+ * here is private to this file (verified:
+ * no other translation unit references any of these names).
+ *
+ * The names below are #defined back to their original spellings, so the ray
+ * caster reads exactly as it did. viewx/viewy/viewsin/viewcos deliberately stay
+ * out: they are declared in wl_def.h and read across the engine, and `viewx` is
+ * also an objtype member (ob->viewx), which a macro of that name would wreck. */
+typedef struct {
+    fixed    xintercept, yintercept;    /* offsets 0 and 4: see wl_cast_offs.h */
+    fixed    xinttile, yinttile;
+    longword xpartialup, xpartialdown, ypartialup, ypartialdown;
+    int      pixx;
+    int      lastside;
+    int      lastintercept;
+    int      lasttexture;
+    word     tilehit;
+    word     lasttilehit;
+    word     texdelta;
+    short    xtile, ytile;
+    short    xtilestep, ytilestep;
+    short    focaltx, focalty;
+    short    midangle;
+} __attribute__((aligned(4))) castvars_t;
 
-word    tilehit;
-int     pixx;
+castvars_t g_cast WOLF_COLHOT = { .lastside = -1 };
 
-short   xtile,ytile;
-short   xtilestep,ytilestep;
-fixed   xintercept,yintercept;
-fixed   xinttile,yinttile;
-word    texdelta;
+/* wolf_calcheight.S hard-codes these two offsets. */
+typedef char wolf_cast_off_check[
+    (__builtin_offsetof(castvars_t, xintercept) == WOLF_CAST_OFF_XINTERCEPT &&
+     __builtin_offsetof(castvars_t, yintercept) == WOLF_CAST_OFF_YINTERCEPT)
+    ? 1 : -1];
+
+#define xintercept    g_cast.xintercept
+#define yintercept    g_cast.yintercept
+#define xinttile      g_cast.xinttile
+#define yinttile      g_cast.yinttile
+#define xpartialup    g_cast.xpartialup
+#define xpartialdown  g_cast.xpartialdown
+#define ypartialup    g_cast.ypartialup
+#define ypartialdown  g_cast.ypartialdown
+#define pixx          g_cast.pixx
+#define lastside      g_cast.lastside
+#define lastintercept g_cast.lastintercept
+#define lasttexture   g_cast.lasttexture
+#define tilehit       g_cast.tilehit
+#define lasttilehit   g_cast.lasttilehit
+#define texdelta      g_cast.texdelta
+#define xtile         g_cast.xtile
+#define ytile         g_cast.ytile
+#define xtilestep     g_cast.xtilestep
+#define ytilestep     g_cast.ytilestep
+#define focaltx       g_cast.focaltx
+#define focalty       g_cast.focalty
+#define midangle      g_cast.midangle
 
 word    horizwall[MAXWALLTILES],vertwall[MAXWALLTILES];
 
@@ -2006,10 +2066,18 @@ void WOLF_CASTHOT WallRefresh (void)
     int32_t   xstep,ystep;
     longword  xpartial,ypartial;
 
+    /* Loop-invariant, but file-scope, so gcc must assume the outlined hit,
+     * post-open and pushwall handlers below could write them, and reloads all
+     * three every column. They cannot -- nothing in the cast chain touches the
+     * view geometry or the tangent table -- so read them once. */
+    const int      vieww = viewwidth;
+    const int32_t *ftan  = finetangent;
+    const int16_t  mid   = midangle;
+
     lastside = -1;                      /* no post pending -- see coalescing
                                            comment near postrec_t            */
     s_postend = s_postlist;             /* start this frame's post list      */
-    for (pixx = 0; pixx < viewwidth; pixx++)
+    for (pixx = 0; pixx < vieww; pixx++)
     {
         /* No KING KRAM cursor run or VDC VRAM stream is open here -- every
          * drawer below re-seeks its own cursor -- so this is a valid
@@ -2021,7 +2089,7 @@ void WOLF_CASTHOT WallRefresh (void)
         //
         // setup to trace a ray through pixx view pixel
         //
-        angle = midangle + pixelangle[pixx];                // delta for this pixel
+        angle = mid + pixelangle[pixx];                     // delta for this pixel
 
         if (angle < 0)                                      // -90 - -1 degree arc
             angle += ANG360;                                // -90 is the same as 270
@@ -2045,8 +2113,8 @@ void WOLF_CASTHOT WallRefresh (void)
             {
                 xtilestep = 1;
                 ytilestep = -1;
-                xstep = finetangent[ANG90 - 1 - angle];
-                ystep = -finetangent[angle];
+                xstep = ftan[ANG90 - 1 - angle];
+                ystep = -ftan[angle];
                 xpartial = xpartialup;
                 ypartial = ypartialdown;
             }
@@ -2054,8 +2122,8 @@ void WOLF_CASTHOT WallRefresh (void)
             {
                 xtilestep = -1;
                 ytilestep = -1;
-                xstep = -finetangent[angle - ANG90];
-                ystep = -finetangent[ANG180 - 1 - angle];
+                xstep = -ftan[angle - ANG90];
+                ystep = -ftan[ANG180 - 1 - angle];
                 xpartial = xpartialdown;
                 ypartial = ypartialdown;
             }
@@ -2066,8 +2134,8 @@ void WOLF_CASTHOT WallRefresh (void)
             {
                 xtilestep = -1;
                 ytilestep = 1;
-                xstep = -finetangent[ANG270 - 1 - angle];
-                ystep = finetangent[angle - ANG180];
+                xstep = -ftan[ANG270 - 1 - angle];
+                ystep = ftan[angle - ANG180];
                 xpartial = xpartialdown;
                 ypartial = ypartialup;
             }
@@ -2075,8 +2143,8 @@ void WOLF_CASTHOT WallRefresh (void)
             {
                 xtilestep = 1;
                 ytilestep = 1;
-                xstep = finetangent[angle - ANG270];
-                ystep = finetangent[ANG360 - 1 - angle];
+                xstep = ftan[angle - ANG270];
+                ystep = ftan[ANG360 - 1 - angle];
                 xpartial = xpartialup;
                 ypartial = ypartialup;
             }

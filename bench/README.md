@@ -2651,3 +2651,128 @@ standard movement window now records 1534/3050 = **30.15 fps**, and the stricter
 steady-state fields 2000..4000 record 999 presentations in 2000 NTSC fields =
 **29.94 fps**. This is the expected measured representation of a constant
 30 Hz cadence at the 59.94 Hz field rate.
+
+## 2026-07-26 pass: 37.56 -> 45.30 fps uncapped (poll throttle, cache record, inlined FixedMul, SAT skip, one cast-state block)
+
+Goal for this pass: reach **45 fps uncapped while moving**, with no visual
+regression, no internal-resolution change and no change to KING BG0's 512x256
+size. Starting point was `37e1e73`: uncapped movement 1911/3050 fields =
+**37.56 fps**, static(3000)=707. The shipping build stays paced at 30 Hz; what
+this pass buys it is headroom, not a new cadence.
+
+Measurement note first, because it invalidated the pass's own opening numbers:
+`BENCH=1` and `EXTRA=...` change `CFLAGS` without touching any source
+timestamp, so plain `make` happily relinked objects built with the *other*
+flags. The first "uncapped baseline" measured here was really a non-BENCH
+image sitting in the main menu (static(3000)=3441, movement 8.88 fps). The
+Makefile now writes a `build/.cflags` stamp that every object depends on.
+`bench/measure.sh` also now resolves its output directory absolutely, and
+`EXTRA=-DWOLF_PCFX_UNCAPPED` skips `gameplay_pace_30hz` so raw throughput can
+be measured at all.
+
+### What landed, in measured order
+
+| step | movement | static(3000) |
+|---|---:|---:|
+| baseline `37e1e73` | 1911 = 37.56 fps | 707 |
+| packed wall-cache record | 1951 = 38.34 | 647 |
+| eighth-column present poll | 2192 = **43.08** | 685 |
+| inlined FixedMul in WallRefresh | 2210 = 43.43 | 695 |
+| weapon SAT publish skip | 2223 = 43.69 | 697 |
+| single cast-state block | 2270 = 44.61 | 733 |
+| hoisted loop-invariant globals | 2305 = **45.30** | 731 |
+
+**The eighth-column present poll is most of the pass (+12.4% alone).**
+`pcfx_present_tick_column` checked the pending page flip at *every* cast and
+draw column, and a flip is outstanding from `WV_PresentFrame` until the next
+vblank -- i.e. across most of a frame's columns. Nearly every column therefore
+paid a stable (double) `in.h 0x300` raster read plus the call, only to learn
+the raster was still in the visible area. `IN_H` was 4.5% of all cycles at
+2382 executions per field. Both services now sample on the same eighth-column
+phase; eight columns is about six rasters at this frame rate, comfortably
+inside both the 19-raster flip window ([240..258]) and the 14-raster RAINBOW
+re-arm window.
+
+**One cast-state block was the second largest (+2.1%).** The nineteen
+file-scope ray-cast variables (`xintercept`, `xtile`, `tilehit`, `pixx`,
+`xpartial*`, the `last*` post-merge state, ...) each cost a `movhi` (often plus
+a `movea`) to rebuild a 32-bit address before every single read or write:
+**101 address-materialization instructions inside WallRefresh alone**, ~400 of
+its 1550 bytes, in the function that misses the 1 KB direct-mapped icache more
+than anything else in the program. Gathered into one `g_cast` struct in
+`.wolf_col_hot`, gcc materializes the base once per function and every access
+becomes a single `ld/st disp[base]`: WallRefresh drops to 1366 bytes and 60
+such instructions. `wolf_calcheight.S` reads `xintercept`/`yintercept` through
+the same base via `src/wl_cast_offs.h`, static-asserted against
+`__builtin_offsetof`. `viewx/viewy/viewsin/viewcos` deliberately stay out --
+they are engine-wide, and `viewx` is also an `objtype` member.
+
+Hoisting `viewwidth`, `finetangent` and `midangle` into locals then added
+another +1.5%: they are loop-invariant, but file-scope, so gcc had to assume
+the outlined hit/post-open/pushwall handlers could write them and reloaded all
+three every column.
+
+The other two: `_FixedMul` sits in plain .text tens of KB from the cast
+cluster, so WallRefresh's two calls a column were two guaranteed icache misses
+each plus the eviction of whatever cast lines shared their sets -- the leaf and
+its return bucket were charged ~4.3% of all cycles for ~390 calls a frame.
+Inlining it there (the out-of-line copy stays for the cold callers) removes the
+tenant rather than relocating it. And `pcfx_weapon_present` re-pushed all 768
+SAT halfwords to both VDCs every presented frame although Wolf3D does not bob
+the weapon; 128 word compares now replace the upload.
+
+The wall-cache record change also carries a codegen trap worth remembering:
+**v810-gcc gives structs byte alignment by default** and open-codes every
+member access as four `ld.b`/`st.b` plus shifts. The first version of the
+packed record measured *slower* than the four separate arrays for exactly that
+reason; `__attribute__((aligned(4)))` on the struct type is what turns them
+into single `ld.w`/`st.w`.
+
+### Measured and rejected
+
+- **Small data area (`-msda=8`).** Structurally the right fix for the same
+  `movhi` problem, program-wide. It cannot be used here: with
+  `-fdata-sections` gcc emits `.bss.NAME`/`.data.NAME` rather than
+  `.sbss`/`.sdata` for SDA-eligible objects, so the default script never
+  collects them into gp's 64 KB window and the link fails with "relocation
+  truncated to fit: R_V810_SDA_16_16_OFFSET". Dropping `-fdata-sections` does
+  link (WallRefresh 1550 -> 1346 bytes, static 697 -> 798) but movement
+  *regressed* to 38.48 fps, and the same build at `-msda=0` did not boot at
+  all -- losing data `--gc-sections` moves too much else. The `g_cast` block
+  above gets the same win for the code that matters without disturbing global
+  data layout.
+- **Zero-fill elision.** The exact wall cache makes this provably safe now (a
+  valid entry describes the page's complete 208 rows, so every row outside the
+  union of the old and new wall spans is already 0), which is what the
+  2026-07-23 attempt lacked. But an instrumented movement run put the union
+  span at **90.1%** of the full column -- during movement the page's
+  three-frames-ago wall height differs enough that almost nothing is elided.
+  Not worth the stepper surgery. (Probe removed; it lived in
+  `ScalePost_DrawCached`.)
+
+### Correctness gates
+
+- Static field 2000 and movement field 1700: **0 differing pixels** against the
+  pre-pass build, across the whole 256x240 image.
+- `WALLCACHE_VERIFY`: **0** mismatches on both the 2850-field fwdback run and
+  the 4350-field movement run (`bench/verify.sh`).
+- RAINBOW floor decoded on **every one of 531 sampled fields** (y4m capture,
+  floor luminance constant) -- the check the eighth-column throttle needed.
+- Normal (non-BENCH) build: full-colour title intact; title -> episode ->
+  difficulty -> gameplay all reached. Difficulty screen pixel-identical to the
+  pre-pass build; in-game frame's 3D view pixel-identical, 165 whole-image
+  pixels differing = the independently timed HUD face animation.
+- Later movement fields differ between builds and always will: game speed is
+  driven by the free-running hardware timer, so a build with different frame
+  timing samples `CalcTics` at different instants and diverges in camera phase.
+  Both images are clean, correctly rendered scenes. The static shot is the
+  strict pixel gate; see `bench/shotcmp.py`'s header.
+
+### Where this leaves things
+
+Uncapped **45.30 fps** (reproduced twice, identical counts); the shipping
+30 Hz-paced build still measures 30.09 fps with far more margin than before.
+The remaining profile is still icache-dominated -- WallRefresh alone holds
+~40% of all instruction-cache misses -- so the next structural lever is
+unchanged from the 2026-07-22 analysis: a two-pass cast that splits the
+per-column code into two footprints that individually approach 1 KB.
