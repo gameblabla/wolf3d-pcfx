@@ -25,16 +25,14 @@
 void WV_Init(void);
 
 /* Call at the top of each rendered frame, before the renderer starts writing
- * into KRAM via the pcfx_kram.h cursor API. Currently just a cheap deferred-present poll
- * hook (see platform/pcfx_present.h); the renderer should draw into
- * g_pcfx_fb_base as soon as this returns. */
+ * into KRAM via the pcfx_kram.h cursor API. Waits for the previous flip, then
+ * selects the now-hidden render page in g_pcfx_fb_base. */
 void WV_BeginFrame(void);
 
-/* Call once the frame is fully drawn into KRAM (g_pcfx_fb_base). Marks the
- * frame pending and waits for its vblank flip before returning, so the old
- * display page is safe to reuse as the next back buffer. It also flushes the
- * VDC weapon sprite (pcfx_weapon_present) and BG-tile text/HUD
- * (pcfx_text_flush) uploads staged since the last call. */
+/* Call once the frame is fully drawn into KRAM (g_pcfx_fb_base). Gameplay
+ * leaves the frame pending so CPU-only game logic overlaps the vblank wait;
+ * static screens publish immediately. The flip also publishes the staged VDC
+ * weapon sprite and BG-tile text/HUD uploads. */
 void WV_PresentFrame(void);
 
 /* --------------------------------------------------------- title screen ---

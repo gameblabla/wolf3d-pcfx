@@ -2464,3 +2464,64 @@ raster-position-aware probe, not an end-of-frame one.
 
 The implementation remains in `d427aa6`. Do not re-land it on the strength of
 the two invariants above: they are necessary, demonstrably not sufficient.
+
+## 2026-07-26 pass: double-buffer shadow-map retry (measured, NOT adopted) + deferred gameplay flip (adopted)
+
+The switch from three KRAM framebuffers to two (`3f7f2ca`) made the earlier
+tank3d/maka-style shadow design worth measuring again. The exact constraint is
+CPU RAM, not KRAM: the current 256x240 packed view contains 30720 words, so a
+literal `uint16_t` shadow for both physical pages needs 122880 bytes. The clean
+BENCH link ends at `0x1f6770` with a 6 KiB stack guard below `0x200000`, leaving
+about 32 KiB usable; the full shadow still cannot fit.
+
+A compact, conservative variant was implemented and measured instead. Each
+page/column kept one byte per eight KRAM words (15 blocks per 240-row column,
+7680 bytes total). Hand-written V810 `ScalePost_Blast` assembly OR-reduced each
+8-word block and skipped it only when both the new block and that physical
+page's shadow said "all zero"; sprites invalidated every block they touched.
+Unknown/nonzero blocks always took the real KRAM write path, so stale data could
+only cause a redundant write. The 512x256 KING BG0 geometry and packed affine
+layout were unchanged.
+
+The implementation was visually correct but slower, and is reverted:
+
+| clean static profile / movement bench | double-buffer HEAD | compact shadow |
+|---|---:|---:|
+| movement, 1300..4350 | 846 = **16.63 fps** | 740 = **14.54 fps** |
+| instructions/field | 129074 | 132443 |
+| icache miss-rate | 6.726% | 7.179% |
+| 2 KiB DRAM penalty cycles/field | 39650 | 43311 |
+| KING CPU writes/field | 3956 | 1586 |
+
+The static screenshots are pixel-identical (0 differing pixels). The shadow
+does eliminate about 60% of KRAM writes, but the comparison loop and fragmented
+direct-window runs raise ST.W CPI from 4.83 to 8.21 and worsen both cache
+surfaces. This is a useful negative result: KRAM write count alone is not a
+performance proxy once each retained run needs a KING reseek and loses the
+load/store alternation of the contiguous blast.
+
+The adopted change uses the double-buffer contract more profitably without a
+shadow. `WV_PresentFrame` now leaves a completed gameplay flip pending instead
+of spinning immediately. Input, actors, and other CPU-only game logic run while
+the raster approaches vblank; `WV_BeginFrame` flushes the flip before the old
+display page can be reused. Static screens still flush immediately, and the
+finished gameplay page remains the drawing target until the next BeginFrame so
+an unfaded gameplay-to-static transition composes off-screen rather than into
+the still-visible old page.
+
+Two deterministic clean A/B runs produced the same result both times:
+
+| signal | blocking double buffer | deferred gameplay flip |
+|---|---:|---:|
+| static(3000) | 537 | 536 |
+| movement, 1300..4350 | 846 = **16.63 fps** | 856 = **16.82 fps (+1.1%)** |
+| instructions/field | 129074 | 129075 |
+| icache miss-rate | 6.726% | 6.725% |
+| 2 KiB DRAM penalty cycles/field | 39650 | 39631 |
+| KING CPU writes/field | 3956 | 3955 |
+
+The static 256x240 screenshot is pixel-identical (0 differing pixels). As
+expected for latency overlap rather than renderer instruction removal, the
+profile is essentially flat; the gain is ten additional completed gameplay
+frames in the fixed 3050-field movement window, with no icache, DRAM, KRAM
+traffic, resolution, or visual-quality tradeoff.

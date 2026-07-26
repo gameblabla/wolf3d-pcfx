@@ -2,10 +2,11 @@
  *
  * Vendored from doom-pcfx/platform/pcfx_present.h verbatim (engine-agnostic
  * contract; implementation lives in wolf_video.c here instead of
- * i_system_pcfx.c). WV_PresentFrame records the finished frame as PENDING,
- * then waits for pcfx_present_poll() to flip it and publish the VDC
- * weapon/text uploads inside the Tetsu raster's safe window. The cheap poll
- * sites also keep field-rate RAINBOW work serviced.
+ * i_system_pcfx.c). WV_PresentFrame records the finished frame as PENDING;
+ * gameplay can advance CPU-only logic while pcfx_present_poll() waits to flip
+ * it and publish the VDC weapon/text uploads inside the Tetsu raster's safe
+ * window. WV_BeginFrame waits before the old display page is reused. The
+ * cheap poll sites also keep field-rate RAINBOW work serviced.
  *
  * THREADING/HARDWARE CONTRACT: everything here runs on the main thread. Poll
  * sites must only be placed where no KING KRAM cursor run is open (the poll

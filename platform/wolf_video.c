@@ -608,8 +608,8 @@ static void rainbow_init(void)
  * the weapon/HUD uploads, so the flip and the SATB-safe publish could be
  * several hundred raster lines apart. The action window is now [240..258]:
  * pure vblank, already past the SATB latch, so the flip and uploads happen
- * together. WV_PresentFrame waits on this path before handing the other KRAM
- * buffer back to the renderer. */
+ * together. Gameplay leaves the flip pending while the CPU advances game
+ * logic, then WV_BeginFrame waits before the old display page is reused. */
 /* Body of pcfx_present_poll(), forced inline. pcfx_present_flush()'s spin
  * loop below is the hottest call site of this logic in the program -- a
  * BENCH=1 headless profile (see the tetsu_get_raster inlining commit on this
@@ -1246,9 +1246,10 @@ void WV_VdcBlank(int blank)
 void WV_BeginFrame(void)
 {
     /* Double buffering cannot draw into the old display page until the
-     * previous flip has latched. PresentFrame normally completed it already;
-     * this also services a flip left pending by its bounded wait. */
+     * previous flip has latched. Gameplay deliberately leaves that flip
+     * pending so CPU-only work can overlap the wait. */
     pcfx_present_flush();
+    g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
 
     /* Leaving a pinned static screen (menu/title/loading) for gameplay: move
      * the back page off-screen before the 3D renderer draws into it, so the
@@ -1289,7 +1290,11 @@ volatile uint32_t g_bench_present_count = 0;
 
 void WV_PresentFrame(void)
 {
-    const int page = s_back_page;      /* the page the renderer just drew into */
+    /* g_pcfx_fb_base is authoritative here. It normally names s_back_page;
+     * after a deferred gameplay-to-static transition it deliberately remains
+     * on the pending off-screen page so the static screen replaces that frame
+     * without ever drawing into the visible old page. */
+    const int page = (int)(g_pcfx_fb_base / KFB_PAGE_WORDS);
 
 #ifdef WOLF_PCFX_BENCH_MAP1
     g_bench_present_count++;
@@ -1309,24 +1314,29 @@ void WV_PresentFrame(void)
     s_pend_buf = page;
     g_pcfx_present_pend = 1;
 
-    /* With only two KRAM buffers the old display page cannot become writable
-     * until this flip has latched. Wait for vblank and publish the staged VDC
-     * overlays together with it. */
-    pcfx_present_flush();
-
     if (s_gameplay_frame)
     {
-        s_back_page = 1 - page;                   /* old display, now hidden */
+        /* Do not spin here. The CPU can advance input/actors/game logic while
+         * this flip waits for vblank; WV_BeginFrame flushes it before the old
+         * display page is touched by the next renderer pass. Leave
+         * g_pcfx_fb_base on the finished/pending page meanwhile: if gameplay
+         * exits to a static screen without a fade, that screen composes
+         * off-screen and replaces the pending gameplay image atomically. */
+        s_back_page = 1 - page;                   /* old display after flip */
         s_static_active = 0;
     }
     else
     {
+        /* Static screens redraw without WV_BeginFrame, so they cannot carry a
+         * deferred flip: publish now, then pin drawing to the shown page. */
+        pcfx_present_flush();
+
         /* Static screen: pin -- keep drawing into the very page we're about to
          * show, so idle re-presents (no redraw) never flip to a stale buffer. */
         s_back_page = page;
         s_static_active = 1;
+        g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
     }
-    g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
     s_gameplay_frame = 0;
 }
 
