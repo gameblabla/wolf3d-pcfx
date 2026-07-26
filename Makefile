@@ -52,7 +52,7 @@ ELF       := $(OBJDIR)/$(TARGET).elf
 BIN       := $(TARGET).bin
 MAP       := $(OBJDIR)/$(TARGET).map
 
-.PHONY: all cd clean
+.PHONY: all cd zip clean
 all: cd
 
 # Flag stamp: BENCH=1 and EXTRA=... change CFLAGS without changing any source
@@ -195,6 +195,10 @@ cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR
 	$(MAKE) out.bin
 	$(CDLINK) cdlink.txt $(TARGET)
 	@echo "built $(TARGET).cue / $(TARGET).bin  (program $$(stat -c%s $(BIN)) bytes, $(words $(CDDA_WAVS)) CD-DA tracks)"
+
+zip: cd
+	zip $(TARGET).zip $(TARGET).cue $(TARGET).bin $(TARGET)_SONG*.bin
+	@echo "created $(TARGET).zip"
 
 clean:
 	rm -rf $(OBJDIR) out.bin $(BIN) $(TARGET).cue $(TARGET).bin src/generated $(TARGET)_t*.bin
