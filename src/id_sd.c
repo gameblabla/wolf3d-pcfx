@@ -668,11 +668,11 @@ void SD_StopDigitized (void)
 //      floor track rather than sit silent.
 static const int wolf_music_level_track[60] =
 {
-    /* Episode 1 (0-9): floors */
-    CDDA_TRACK_SONG131, CDDA_TRACK_SONG131, CDDA_TRACK_SONG131, CDDA_TRACK_SONG131,
-    CDDA_TRACK_SONG131, CDDA_TRACK_SONG131, CDDA_TRACK_SONG131, CDDA_TRACK_SONG131,
-    CDDA_TRACK_SONG129,     /* boss  -- unconfirmed, best guess */
-    CDDA_TRACK_SONG131,     /* secret -- unconfirmed, falls back to floor track */
+    /* Episode 1 (0-9) */
+    CDDA_TRACK_SONG133, CDDA_TRACK_SONG133, CDDA_TRACK_SONG133, CDDA_TRACK_SONG133,
+    CDDA_TRACK_SONG133, CDDA_TRACK_SONG133, CDDA_TRACK_SONG133, CDDA_TRACK_SONG133,
+    CDDA_TRACK_SONG133,     /* boss */
+    CDDA_TRACK_SONG133,     /* secret */
 
     /* Episode 2 (10-19): floors */
     CDDA_TRACK_SONG128, CDDA_TRACK_SONG128, CDDA_TRACK_SONG128, CDDA_TRACK_SONG128,
