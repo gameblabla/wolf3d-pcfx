@@ -41,6 +41,7 @@
 #include <pcfx/types.h>
 #include <pcfx/tetsu.h>
 #include <pcfx/vdc.h>
+#include <string.h>       /* memcpy: SAT publish mirror */
 
 #include "pcfx_weapons.h"   /* generated */
 #include "pcfx_weapon.h"
@@ -99,8 +100,13 @@ static inline void tetsu_write_reg(int reg, u16 val)
     __asm__ volatile ("out.h %0, 0x304[r0]" : : "r"((int)val));
 }
 
-/* One shared SAT (x/y/pattern common to both chips; word3 flags differ). */
-static u16 s_sat[64 * 4];
+/* One shared SAT (x/y/pattern common to both chips; word3 flags differ).
+ * s_sat_published mirrors what pcfx_weapon_present last pushed to VDC VRAM, so
+ * an unchanged frame can skip the upload (see there). Both are word-aligned:
+ * the compare and the copy walk them 32 bits at a time. */
+static u16 s_sat[64 * 4] __attribute__((aligned(4)));
+static u16 s_sat_published[64 * 4] __attribute__((aligned(4)));
+static int s_sat_published_valid;
 static int s_nsprites;
 /* s_slot_fidx[slot] = frame add() requested for this slot this frame (-1 = the
  * slot is unused).  s_slot_bank[slot] is the bank encoded into this frame's RAM
@@ -287,14 +293,40 @@ void pcfx_weapon_present(void)
      *    coherent pair for one extra frame; if it is caught, the new pair is ready. */
 
     /* 1) Complete any changed frame in its inactive pattern bank. */
+    int patterns_changed = 0;
     for (int slot = 0; slot < NUM_SLOTS; slot++) {
         int fidx = s_slot_fidx[slot];
         int bank = s_slot_bank[slot];
         if (fidx >= 0 && fidx != s_uploaded_fidx[slot][bank]) {
             upload_frame(slot, bank, fidx);
             s_uploaded_fidx[slot][bank] = fidx;
+            patterns_changed = 1;
         }
     }
+
+    /* 1a) Skip step 2 entirely when this frame's SAT is byte-for-byte the one
+     * already in VRAM and no pattern bank moved.
+     *
+     * Wolf3D does not bob or sway the weapon: outside a firing animation the
+     * assembled SAT is identical frame after frame, yet step 2 re-pushed all
+     * 768 VDC halfwords (VDC0's 256 entries plus VDC1's re-flagged copy) every
+     * presented frame regardless -- a movement profile charged that ~1.4% of
+     * all RAM-code cycles. The SATB source in VRAM is persistent and both VDCs
+     * run repeated SATB DMA off it, so re-writing identical words is a pure
+     * no-op; 128 word compares replace them. Any pattern upload above forces a
+     * publish, since that is what moves the active bank the SAT names. */
+    if (!patterns_changed) {
+        const uint32_t *cur = (const uint32_t *)s_sat;
+        const uint32_t *pub = (const uint32_t *)s_sat_published;
+        int i;
+        for (i = 0; i < (int)(sizeof(s_sat) / sizeof(uint32_t)); i++)
+            if (cur[i] != pub[i])
+                break;
+        if (i == (int)(sizeof(s_sat) / sizeof(uint32_t)) && s_sat_published_valid)
+            return;
+    }
+    memcpy(s_sat_published, s_sat, sizeof(s_sat));
+    s_sat_published_valid = 1;
 
     /* 2) Publish the two SAT sources in VRAM.
      *

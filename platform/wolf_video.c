@@ -230,7 +230,16 @@ static unsigned s_game_pacer_remainder;
  * the next tear-safe field window. */
 static void gameplay_pace_30hz(void)
 {
-    uint32_t now = pcfx_get_clock_ticks();
+    uint32_t now;
+
+#ifdef WOLF_PCFX_UNCAPPED
+    /* Dev/benchmark builds (EXTRA=-DWOLF_PCFX_UNCAPPED): let the renderer run
+     * as fast as it can so bench/measure.sh reports raw throughput. */
+    s_game_pacer_active = 0;
+    return;
+#endif
+
+    now = pcfx_get_clock_ticks();
 
     if (!s_game_pacer_active)
     {

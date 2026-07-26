@@ -50,15 +50,23 @@ static inline void pcfx_present_tick(void)
         pcfx_present_poll();
 }
 
-/* Renderer-column poll. A pending flip still gets checked at every safe site;
- * RAINBOW-only service is sampled every eight columns. At 512x256, eight
- * ray-cast columns consume less than the 14-raster RAINBOW re-arm window even
- * at the 20 fps target, while avoiding hundreds of raster reads and calls per
- * frame merely to discover that the field has not changed. */
+/* Renderer-column poll, sampled every eight columns.
+ *
+ * The RAINBOW re-arm window is 14 rasters and the page-flip window is 19
+ * ([240..258], see wolf_video.c), while eight ray-cast columns take well under
+ * either -- around six rasters at 40 fps and fewer as the renderer gets
+ * faster -- so both windows are still caught with margin.
+ *
+ * The flip used to be checked at EVERY column. That made the raster read the
+ * program's single most-executed I/O access: a flip is outstanding from
+ * WV_PresentFrame until the next vblank, i.e. across most of the frame's
+ * columns, so nearly every column paid a stable (double) `in.h 0x300` plus the
+ * call merely to learn the raster was still in the visible area. Sampling both
+ * services on the same eighth-column phase collapses that to one poll per eight
+ * columns without widening the worst-case latency past either window. */
 static inline void pcfx_present_tick_column(unsigned x)
 {
-    if (g_pcfx_present_pend ||
-        (g_pcfx_rainbow_pend && (x & 7u) == 0))
+    if ((x & 7u) == 0 && (g_pcfx_present_pend | g_pcfx_rainbow_pend))
         pcfx_present_poll();
 }
 

@@ -11,7 +11,7 @@
 # g_bench_present_count is read out of a `--dump ram` image at its ELF address.
 set -u
 CUE=$(readlink -f "$1"); ELF=$(readlink -f "$2"); LABEL="$3"
-OUT=${4:-/tmp}
+OUT=$(mkdir -p "${4:-/tmp}" && cd "${4:-/tmp}" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 CMDS="$HERE/movement.cmds"
 EMU="$HERE/../pcfxemu/pcfx-headless-prof"

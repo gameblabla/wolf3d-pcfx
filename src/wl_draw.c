@@ -385,6 +385,47 @@ int16_t CalcHeight (void);
 
 //==========================================================================
 
+/* FixedMul, inlined at WallRefresh's two per-column call sites.
+ *
+ * Same instruction sequence as platform/wolf_fixedmul.S -- see that file for
+ * why v810-gcc cannot derive it from the C source and what V810's MUL leaves
+ * in r30 -- but emitted INTO the caller instead of jumped to.
+ *
+ * That matters far more than the jal/jmp pair it saves. `_FixedMul` lives in
+ * plain .text, tens of KB away from the .wolf_cast_hot cluster, so the two
+ * calls a column made were two guaranteed misses in the 1 KB direct-mapped
+ * icache each -- plus the eviction of whatever cast-loop lines share its sets.
+ * A movement profile charged the leaf and its return bucket ~4.3% of ALL
+ * cycles for ~390 calls a frame (~55 cycles a call for 13 instructions of
+ * work). Inlining deletes the tenant from the cache instead of relocating it.
+ *
+ * The out-of-line _FixedMul stays for the cold callers (wl_scale.c, wl_agent.c,
+ * wl_game.c, Setup3DView, TransformActor); duplicating this into those would
+ * cost hot-cluster icache footprint for call sites that run a handful of times
+ * a frame. */
+static inline fixed WallFixedMul(fixed a, fixed b)
+{
+    fixed lo = a, hi, bias;
+
+    __asm__ ("mul   %3, %0\n\t"          /* %0 = lo32(a*b); r30 = hi32(a*b) */
+             "mov   r30, %1\n\t"
+             "movhi 1, r0, %2\n\t"       /* 0x8000 is not an addi immediate:  */
+             "addi  -0x8000, %2, %2\n\t" /* build it as 0x10000 - 0x8000      */
+             "add   %2, %0\n\t"          /* rounding add; CY on carry-out     */
+             "bnc   1f\n\t"
+             "add   1, %1\n"              /* propagate into the high half      */
+             "1:\n\t"
+             "shr   16, %0\n\t"
+             "shl   16, %1\n\t"
+             "or    %1, %0"                /* bits [16:47] of the rounded product */
+             : "+r"(lo), "=&r"(hi), "=&r"(bias)
+             : "r"(b)
+             : "r30", "cc");
+    return lo;
+}
+
+//==========================================================================
+
 /* platform/wolf_scalepost.S: hand-scheduled V810 asm for ScalePost's whole
  * hot column -- bottom zero-fill, wall-texel stepper, top zero-fill -- as a
  * single leaf routine (one call/return per column instead of three).
@@ -415,11 +456,34 @@ static uint16_t s_postbuf[WV_SCREEN_HEIGHT / 2] __attribute__((aligned(4)));
  *
  * Sprites are composited afterward and therefore mark every column they touch;
  * those columns are forced through the wall drawer when the page rotates back
- * in, erasing the old sprite before current sprites are drawn. */
-static const byte *s_wallcache_source[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
-static int16_t s_wallcache_height[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
-static byte s_wallcache_valid[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
-static byte s_wallcache_sprite_dirty[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
+ * in, erasing the old sprite before current sprites are drawn.
+ *
+ * PC-FX layout note: the four pieces of per-column state used to be four
+ * separate arrays, so testing one column touched four unrelated DRAM pages and
+ * paid the V810's +3 cycle page-change penalty on (nearly) every one of them,
+ * 256 columns a frame. They are now ONE naturally-aligned 8-byte record per
+ * (page, column): the whole test is two ld.w from the same record -- one DRAM
+ * page, and the second word is already open. `stamp` packs the projected wall
+ * height with the valid/sprite-dirty flags so the compare is a single word
+ * equality against WALLCACHE_STAMP(height):
+ *   bit0   = valid            (0 while invalid  -> never equals a stamp)
+ *   bit1   = sprite dirty     (set              -> never equals a stamp)
+ *   31..16 = height           (differs          -> never equals a stamp)
+ * exactly reproducing the old
+ *   dirty || !valid || source != src || height != h
+ * test, with no reachable false match. */
+/* (v810-gcc defaults structs to byte alignment and then open-codes every
+ * member access as four ld.b/st.b plus shifts -- confirmed by objdump. The
+ * explicit aligned(4) is what makes these single ld.w/st.w.) */
+typedef struct {
+    const byte *source;
+    uint32_t    stamp;
+} __attribute__((aligned(4))) wallcache_ent_t;
+
+#define WALLCACHE_STAMP(h) (((uint32_t)(uint16_t)(h) << 16) | 1u)
+#define WALLCACHE_DIRTY_BIT 2u
+
+static wallcache_ent_t s_wallcache[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
 
 static unsigned WallCachePage(void)
 {
@@ -430,14 +494,13 @@ static unsigned WallCachePage(void)
 
 void WallCacheInvalidate(void)
 {
-    memset(s_wallcache_valid, 0, sizeof(s_wallcache_valid));
-    memset(s_wallcache_sprite_dirty, 0, sizeof(s_wallcache_sprite_dirty));
+    memset(s_wallcache, 0, sizeof(s_wallcache));
 }
 
 void WallCacheMarkSpriteColumn(int x)
 {
     if ((unsigned)x < WV_SCREEN_WIDTH)
-        s_wallcache_sprite_dirty[WallCachePage()][x] = 1;
+        s_wallcache[WallCachePage()][x].stamp |= WALLCACHE_DIRTY_BIT;
 }
 
 #ifdef WALLCACHE_VERIFY
@@ -488,38 +551,32 @@ static __attribute__((noinline)) void ScalePost_DrawCached(
     int botrow, int toprow, int ywcount, int yd, int yw, int row)
 {
     const int nwords = (row + 1) >> 1;
-    const unsigned page = WallCachePage();
+    const uint32_t stamp = WALLCACHE_STAMP(height);
+    wallcache_ent_t *ent = &s_wallcache[WallCachePage()][px];
+    uint32_t addr = g_pcfx_fb_base + FB_XOFFSET(px) + ((unsigned)row >> 1);
     int built = 0;
     int i;
 
-    for (i = 0; i < pw; i++)
+    for (i = 0; i < pw; i++, ent++, addr += KFB_ROW_WORDS)
     {
-        const int x = px + i;
-        int changed = s_wallcache_sprite_dirty[page][x]
-            || !s_wallcache_valid[page][x]
-            || s_wallcache_source[page][x] != src
-            || s_wallcache_height[page][x] != height;
-        uint32_t addr;
+        int changed = (ent->source != src) | (ent->stamp != stamp);
 
 #ifdef WALLCACHE_DISABLE
         changed = 1;       /* correctness A/B: same 30 Hz pacing, redraw all */
 #endif
 
-        s_wallcache_sprite_dirty[page][x] = 0;
         if (!changed)
         {
 #ifdef WALLCACHE_VERIFY
-            WallCacheVerifyColumn(x, botrow, toprow, ywcount, yd,
+            WallCacheVerifyColumn(px + i, botrow, toprow, ywcount, yd,
                                   src + yw, yw + 1);
 #endif
             continue;
         }
 
-        s_wallcache_source[page][x] = src;
-        s_wallcache_height[page][x] = height;
-        s_wallcache_valid[page][x] = 1;
+        ent->source = src;
+        ent->stamp = stamp;   /* also clears the sprite-dirty bit */
 
-        addr = g_pcfx_fb_base + FB_XOFFSET(x) + ((unsigned)row >> 1);
         FB_at(addr, -1);
         if (!built)
         {
@@ -2028,11 +2085,11 @@ void WOLF_CASTHOT WallRefresh (void)
         //
         // initialise variables for intersection testing
         //
-        yintercept = FixedMul(ystep,xpartial) + viewy;
+        yintercept = WallFixedMul(ystep,xpartial) + viewy;
         yinttile = yintercept >> TILESHIFT;
         xtile = focaltx + xtilestep;
 
-        xintercept = FixedMul(xstep,ypartial) + viewx;
+        xintercept = WallFixedMul(xstep,ypartial) + viewx;
         xinttile = xintercept >> TILESHIFT;
         ytile = focalty + ytilestep;
 

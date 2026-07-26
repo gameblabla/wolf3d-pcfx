@@ -55,11 +55,23 @@ MAP       := $(OBJDIR)/$(TARGET).map
 .PHONY: all cd clean
 all: cd
 
-$(OBJDIR)/%.o: %.c
+# Flag stamp: BENCH=1 and EXTRA=... change CFLAGS without changing any source
+# file's timestamp, so plain make would happily relink stale objects built with
+# the OTHER flags -- which silently invalidates every A/B measurement made off
+# that image (this has bitten benchmark passes before). Every object depends on
+# a stamp file holding the current CFLAGS, rewritten only when they differ, so
+# changing BENCH/EXTRA forces the rebuild it implies and repeating a build with
+# unchanged flags stays incremental.
+FLAGSTAMP := $(OBJDIR)/.cflags
+$(shell mkdir -p $(OBJDIR); \
+        [ "$$(cat $(FLAGSTAMP) 2>/dev/null)" = "$(CFLAGS)" ] || \
+        printf '%s' "$(CFLAGS)" > $(FLAGSTAMP))
+
+$(OBJDIR)/%.o: %.c $(FLAGSTAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(OBJDIR)/%.o: %.S
+$(OBJDIR)/%.o: %.S $(FLAGSTAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
