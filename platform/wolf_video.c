@@ -61,6 +61,147 @@ static int s_back_page    = 1;   /* buffer being drawn this frame (0..2)        
 static int s_display_buf  = 0;   /* buffer currently latched for display (0..2) */
 static int s_pend_buf     = -1;  /* buffer awaiting its flip (deferred present) */
 
+/* ------------------------------------------------- VCE palette staging -----
+ * C6261 2.1.3 (5), the colour-palette DATA WRITE register (CPW, R02):
+ * "writing data to the colour palette RAM DURING DISPLAY shows NOISE ON THE
+ * SCREEN". (6), the read register, carries the identical warning. That is the
+ * manual's own statement, not an inference.
+ *
+ * Every palette upload here went straight to the VCE from the game loop, i.e.
+ * across live rasters. upload_palette() writes all 256 entries and is called
+ * per damage/bonus flash frame (WV_SetPaletteRGB/WV_RestorePalette from
+ * UpdatePaletteShifts) and once per step of every fade -- and WV_FadeTo's
+ * wv_wait_vsync() deliberately waits the vblank OUT before uploading, so each
+ * of those 256-entry bursts landed at the very TOP of active display, the
+ * worst possible phase. That is the brief-glitch-lines class seen on console
+ * and never in pcfxemu, whose VCE just stores palette writes into an array
+ * with no noise model.
+ *
+ * So stage entries and flush the dirty span inside the vblank window instead:
+ * from pcfx_present_poll_body() (the presenter's existing [240..258] window)
+ * and from wv_wait_vsync() (the blocking fade path). Redundant entries are
+ * dropped, so a steady palette costs nothing. 512 entries covers both the
+ * 0..255 game palette and RAINBOW's private window at offset 256; the whole
+ * lot is roughly one scanline of out.h writes, against an 18-line window. */
+#define WV_VCE_PAL_ENTRIES 512
+
+static uint16_t s_vce_pal[WV_VCE_PAL_ENTRIES];
+static uint32_t s_vce_pal_known[WV_VCE_PAL_ENTRIES / 32];
+static int s_vce_pal_lo = WV_VCE_PAL_ENTRIES;
+static int s_vce_pal_hi = -1;
+
+/* Replaces every direct tetsu_set_palette() call in this file. */
+static inline __attribute__((always_inline)) void wv_set_palette(uint16_t entry, uint16_t yuv)
+{
+    unsigned i = (unsigned)entry;
+    if (i >= WV_VCE_PAL_ENTRIES)
+        return;
+    if ((s_vce_pal_known[i >> 5] & (1u << (i & 31))) != 0 && s_vce_pal[i] == yuv)
+        return;
+    s_vce_pal[i] = yuv;
+    s_vce_pal_known[i >> 5] |= 1u << (i & 31);
+    if ((int)i < s_vce_pal_lo) s_vce_pal_lo = (int)i;
+    if ((int)i > s_vce_pal_hi) s_vce_pal_hi = (int)i;
+}
+
+/* Push the staged span. ONLY call from inside blanking. CPA (R01)
+ * auto-increments on every CPW (R02) access (C6261 2.1.3 (4)), so the address
+ * goes out once per RUN and the data streams -- one register select per run
+ * instead of tetsu_set_palette's select-pair per entry.
+ *
+ * Runs, not one span: entries this port has never staged must be SKIPPED, not
+ * streamed over. The dirty span routinely straddles the gap between the 0..255
+ * game palette and RAINBOW's private entries at 256+ (upload_rainbow_palette
+ * touches two of them), and blanket-writing the gap pushed the shadow's initial
+ * 0x0000 into VCE entries nobody owns here -- Y=0,U=0,V=0 is a saturated green,
+ * which flooded RAINBOW's 128-entry window and washed the menu green. Caught in
+ * pcfx-headless; the fix is to break the run at every unknown entry.
+ *
+ * Interrupt-atomic like every other select/data pair in this port (pcfx.h). */
+static __attribute__((noinline)) void wv_palette_flush(void)
+{
+    int lo = s_vce_pal_lo;
+    int hi = s_vce_pal_hi;
+    uint32_t psw;
+    int i;
+
+    if (hi < lo)
+        return;
+    s_vce_pal_lo = WV_VCE_PAL_ENTRIES;
+    s_vce_pal_hi = -1;
+
+    psw = pcfx_irq_save();
+    i = lo;
+    while (i <= hi) {
+        if ((s_vce_pal_known[i >> 5] & (1u << (i & 31))) == 0) {
+            i++;
+            continue;
+        }
+        /* Select CPA once for this run of consecutive known entries. */
+        __asm__ volatile (
+            "movea 1,r0,r10\n\t"
+            "out.h r10,0x300[r0]\n\t"
+            "out.h %0,0x304[r0]\n\t"
+            "movea 2,r0,r10\n\t"
+            "out.h r10,0x300[r0]"
+            : : "r"((uint32_t)i) : "r10", "memory");
+        do {
+            uint32_t c = s_vce_pal[i];
+            __asm__ volatile ("out.h %0,0x304[r0]" : : "r"(c) : "memory");
+            i++;
+        } while (i <= hi && (s_vce_pal_known[i >> 5] & (1u << (i & 31))) != 0);
+    }
+    pcfx_irq_restore(psw);
+}
+
+/* Blocking flush for paths that stage a palette and then do not reach a
+ * presenter poll (WV_Init's boot blackout, the tail of a blocking fade ramp):
+ * wait one vblank window, then push. */
+static void wv_palette_flush_in_blank(void)
+{
+    uint32_t spin = 0;
+    while (pcfx_tetsu_raster_stable() < 240u && spin++ < 400000u) { }
+    wv_palette_flush();
+}
+
+/* ------------------------------------------- KING reconfiguration window ---
+ * C6272_1 (24) REG.10 (BG format): immediate-effect, and "change this register
+ * while the microprogram is stopped". (31) REG.2C (BG size) is immediate-effect
+ * too. (23) REG.0F: the BG page bit may only move in vertical blanking or with
+ * MPSW stopped. C6272_2 3.6.6: an immediate-effect register written during the
+ * display period disturbs THAT RASTER, and "the image is disturbed while MPSW
+ * is 0".
+ *
+ * WV_TitleShow/WV_TitleHide switch BG0 between 64K and 256-colour at runtime,
+ * mid-active-display and with the microprogram running. Route those (and the
+ * microprogram downloads) through this window. Counted, because
+ * king_bg0_rotate_mprog() is called both standalone and from inside a larger
+ * reconfiguration. The blanking wait is deliberately OUTSIDE the IRQ-off
+ * region -- spinning up to a field with interrupts masked would stall the tic
+ * clock and CD servicing. */
+static int s_king_reconfig_depth;
+
+static void king_reconfig_begin(void)
+{
+    if (s_king_reconfig_depth++ == 0) {
+        uint32_t spin = 0;
+        uint32_t psw;
+        while (pcfx_tetsu_raster_stable() < 240u && spin++ < 400000u) { }
+        psw = pcfx_irq_save();
+        king_disable_microprogram();
+        pcfx_irq_restore(psw);
+    }
+}
+
+static void king_reconfig_end(void)
+{
+    if (s_king_reconfig_depth > 0 && --s_king_reconfig_depth == 0) {
+        uint32_t psw = pcfx_irq_save();
+        king_enable_microprogram();
+        pcfx_irq_restore(psw);
+    }
+}
+
 /* Static-screen (non-gameplay) presentation.
  *
  * The 3D renderer marks each gameplay frame by calling WV_BeginFrame(); every
@@ -187,10 +328,12 @@ static void king_bg0_rotate_mprog(int bank)
     for (int i = 0; i < 16; i++) prog[i] = KING_CODE_NOP;
     for (int i = 0; i < 8; i++)  prog[(bank ? 8 : 0) + i] = KING_CODE_ROTATE;
 
-    /* REG.13/REG.14 may only be written with MPSW clear (3.6.7.3 steps 1-5). */
-    king_disable_microprogram();
+    /* REG.13/REG.14 may only be written with MPSW clear (3.6.7.3 steps 1-5),
+     * and 3.6.6 warns the image is disturbed while MPSW is 0 -- so take the
+     * shared reconfiguration window, which parks the download in blanking. */
+    king_reconfig_begin();
     king_write_microprogram(prog, 0, 16);
-    king_enable_microprogram();
+    king_reconfig_end();
     s_mprog_bank = bank;
 }
 
@@ -202,13 +345,17 @@ static void king_set_display_page(int page)
     uint32_t base = pcfx_fb_page_base(page);
     uint32_t cg   = base / KRAM_CG_UNIT;
     int bank = (base & KRAM_BANK_WORDS) ? 1 : 0;   /* D17: 0x20000 = bank B */
-    uint32_t psw = pcfx_irq_save();
+    uint32_t psw;
 
     /* Re-aim the rotation program at this buffer's bank before pointing the
-     * fetch at it, so no raster is ever scheduled against the wrong bank. */
+     * fetch at it, so no raster is ever scheduled against the wrong bank.
+     * OUTSIDE the IRQ-off region below: king_reconfig_begin() may spin for a
+     * blanking window, and masking interrupts across that would stall the tic
+     * clock. It does its own irq-atomic register pairs. */
     if (bank != s_mprog_bank)
         king_bg0_rotate_mprog(bank);
 
+    psw = pcfx_irq_save();
     king_set_bat_cg_addr(KING_BG0, 0, cg);
     king_set_bat_cg_addr(KING_BG0SUB, 0, cg);
     /* Reassert every flip -- see king_bg0_affine_apply()'s comment above. */
@@ -289,9 +436,9 @@ static int      s_palette_fade = WV_PALETTE_FADE_FULL;
 
 static void upload_rainbow_palette(void)
 {
-    tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_CEIL_INDEX),
+    wv_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_CEIL_INDEX),
                        fade_yuv(s_base_yuv[s_rainbow_ceil_idx], s_rainbow_fade));
-    tetsu_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_FLOOR_INDEX),
+    wv_set_palette(RB_PAL(WOLF_RAINBOW_FLOOR_FLOOR_INDEX),
                        fade_yuv(s_base_yuv[s_rainbow_floor_idx], s_rainbow_fade));
 }
 
@@ -465,7 +612,7 @@ static void rainbow_init(void)
     rainbow_hw_setup();
     rainbow_load_floor_cd();
     tetsu_set_rainbow_palette((uint16_t)RB_PALETTE_OFFSET);
-    tetsu_set_palette(RB_PAL(0), 0x0088);   /* index 0 = RAINBOW's own transparent key; neutral */
+    wv_set_palette(RB_PAL(0), 0x0088);   /* index 0 = RAINBOW's own transparent key; neutral */
     upload_rainbow_palette();   /* s_rainbow_fade starts at 0 -- programs both entries black */
     rainbow_rearm();   /* arm the first field; pcfx_present_poll() re-arms every field after */
     s_rb_armed_field = 1;
@@ -503,10 +650,19 @@ static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
 {
     unsigned r;
 
-    if (!(g_pcfx_present_pend | g_pcfx_rainbow_pend))
+    if (!(g_pcfx_present_pend | g_pcfx_rainbow_pend) && s_vce_pal_hi < s_vce_pal_lo)
         return;
 
     r = pcfx_tetsu_raster_stable();
+
+    /* Staged VCE palette entries go out first, while the window is freshest:
+     * C6261 2.1.3 (5) forbids palette RAM writes during display, and whatever
+     * staged them (a flash retint, a per-frame fade step) ran across active
+     * display. Cheap -- the full 256-entry span is about one scanline of
+     * out.h writes against this 18-line window -- and it keeps the palette
+     * landing in the same field as the flip below. */
+    if (s_vce_pal_hi >= s_vce_pal_lo && r >= 240u && r <= 258u)
+        wv_palette_flush();
 
     /* Field-rate work FIRST and independently of the flip: the RAINBOW decode
      * must be armed once per field (see rainbow_rearm), and hanging it off the
@@ -584,7 +740,7 @@ static uint16_t fade_yuv(uint16_t c, int level)
 static void upload_palette(void)
 {
     for (int i = 0; i < PAL_COUNT; i++)
-        tetsu_set_palette((uint16_t)i, fade_yuv(s_base_yuv[i], s_palette_fade));
+        wv_set_palette((uint16_t)i, fade_yuv(s_base_yuv[i], s_palette_fade));
 }
 
 void WV_SetPaletteFade(int fade)
@@ -676,6 +832,13 @@ static void wv_wait_vsync(void)
      * palette write. */
     pcfx_present_tick();
 
+    /* Blocking ramps (WV_FadeTo, title_fade_step) stage their palette right
+     * after this call returns, i.e. at the top of active display -- so push
+     * the PREVIOUS step's staged entries out here, inside blanking, where
+     * C6261 2.1.3 (5) allows them. The final step of a ramp is flushed by its
+     * caller's wv_palette_flush_in_blank(). */
+    wv_palette_flush();
+
     spin = 0;
     while (pcfx_tetsu_raster_stable() >= 240u && spin++ < 400000u) { }
 }
@@ -723,6 +886,8 @@ void WV_FadeTo(int target_fade, int steps)
             upload_rainbow_palette();
         }
     }
+    /* The last step has no following wv_wait_vsync() to flush it. */
+    wv_palette_flush_in_blank();
 }
 
 /* -------------------------------------------------------------- init ------- */
@@ -829,7 +994,10 @@ static void king_video_init(void)
 
     /* Neutral-black VCE palette until the first real palette upload, so an
      * undefined power-up palette can't flash on real hardware. */
-    for (int i = 0; i < 256; i++) tetsu_set_palette((uint16_t)i, 0x0088);
+    for (int i = 0; i < 256; i++) wv_set_palette((uint16_t)i, 0x0088);
+    /* Nothing presents between here and the first real screen, so push the
+     * blackout out now -- inside blanking, per C6261 2.1.3 (5). */
+    wv_palette_flush_in_blank();
 
     king_set_display_page(0);
     s_back_page = 1;
@@ -1017,6 +1185,11 @@ int WV_TitleShow(int steps)
 
     /* Force display to (and draw into) buffer 0's KRAM words -- unused by
      * anything else this early (before any gameplay/menu frame has run). */
+    /* REG.10 (BG format) and REG.2C (BG size) are immediate-effect registers,
+     * and REG.10 additionally requires MPSW stopped -- so this whole runtime
+     * 8bpp -> 64K switch goes inside one blanking window with the microprogram
+     * halted, rather than mid-raster with it running. */
+    king_reconfig_begin();
     king_set_display_page(0);
 
     king_set_bg_mode(KING_BGMODE_64K, 0, 0, 0);
@@ -1029,6 +1202,7 @@ int WV_TitleShow(int steps)
      * as the gameplay framebuffer, so use the same transpose-undo matrix --
      * the exact setup example 034 runs on real hardware. */
     king_bg0_affine_apply();
+    king_reconfig_end();
 
     for (int step = 1; step <= steps; step++)
     {
@@ -1072,6 +1246,8 @@ void WV_TitleHide(int steps)
      * asked to carry past word 0x20000 (pcfx.h). */
     king_kram_fill_at(0, 0, 2u * KFB_PAGE_WORDS);
 
+    /* Same immediate-effect / MPSW rules as WV_TitleShow's switch above. */
+    king_reconfig_begin();
     king_set_bg_mode(KING_BGMODE_256_PAL, 0, 0, 0);
     king_set_bg_size(KING_BG0, KING_BGSIZE_256, KING_BGSIZE_512,
                           KING_BGSIZE_256, KING_BGSIZE_512);
@@ -1080,6 +1256,7 @@ void WV_TitleHide(int steps)
     king_set_scroll(KING_BG0, 0, 0);
     king_set_scroll(KING_BG0SUB, 0, 0);
     king_bg0_affine_apply();   /* restores the packed-transpose coefficients */
+    king_reconfig_end();
 }
 
 /* -------------------------------------------------------------- VDC blank --
