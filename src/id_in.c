@@ -160,9 +160,11 @@ static void IN_UpdateVirtualKeyboard (unsigned pad)
     Keyboard[sc_E]          = (pad & WV_PAD_WEAPON_NEXT)  != 0;  /* bt_nextweapon  */
     Keyboard[sc_Q]          = (pad & WV_PAD_WEAPON_PREV)  != 0;  /* bt_prevweapon  */
 
-    /* menu/UI: FIRE also confirms, MENU (pad RUN) opens/backs out. */
-    Keyboard[sc_Return]     = (pad & WV_PAD_FIRE)  != 0;
-    Keyboard[sc_Escape]     = (pad & WV_PAD_MENU)  != 0;
+    /* menu/UI: FIRE (Button II) also confirms, MENU (pad RUN) opens/backs out.
+     * The menu layer itself overrides FIRE to back (ci.button0 in the back check
+     * of HandleMenu etc.) while USE (Button I = sc_Space) stays as confirm. */
+    Keyboard[sc_Return]     = (pad & WV_PAD_FIRE) != 0;
+    Keyboard[sc_Escape]     = (pad & WV_PAD_MENU) != 0;
 
     if (Keyboard[sc_Return])
         LastScan = sc_Return;

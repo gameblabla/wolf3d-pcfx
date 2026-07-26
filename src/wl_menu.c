@@ -1096,9 +1096,9 @@ CP_Sound (int blank)
             TicDelay (20);
         }
 
-        if (ci.button0 || ci.start || Keyboard[sc_Space] || Keyboard[sc_Enter])
+        if (ci.start || Keyboard[sc_Space])
             exit = 1;
-        else if (ci.button1 || Keyboard[sc_Escape])
+        else if (ci.button0 || ci.button1 || Keyboard[sc_Escape])
             exit = 2;
     }
     while (!exit);
@@ -1707,9 +1707,9 @@ MouseSensitivity (int blank)
                 break;
         }
 
-        if (ci.button0 || Keyboard[sc_Space] || Keyboard[sc_Enter])
+        if (Keyboard[sc_Space])
             exit = 1;
-        else if (ci.button1 || Keyboard[sc_Escape])
+        else if (ci.button0 || ci.button1 || Keyboard[sc_Escape])
             exit = 2;
 
     }
@@ -2078,7 +2078,7 @@ EnterCtrlData (int index, CustomCtrls * cust, void (*DrawRtn) (int), void (*Prin
                 //
                 // EXIT INPUT?
                 //
-                if (Keyboard[sc_Escape] || type != JOYSTICK && ci.button1)
+                if (Keyboard[sc_Escape] || type != JOYSTICK && (ci.button0 || ci.button1))
                 {
                     picked = 1;
                     SD_PlaySound (ESCPRESSEDSND);
@@ -2095,7 +2095,7 @@ EnterCtrlData (int index, CustomCtrls * cust, void (*DrawRtn) (int), void (*Prin
             continue;
         }
 
-        if (ci.button1 || Keyboard[sc_Escape])
+        if (ci.button0 || ci.button1 || Keyboard[sc_Escape])
             exit = 1;
 
         //
@@ -2586,9 +2586,9 @@ CP_ChangeView (int blank)
                 break;
         }
 
-        if (ci.button0 || Keyboard[sc_Enter])
+        if (Keyboard[sc_Space])
             exit = 1;
-        else if (ci.button1 || Keyboard[sc_Escape])
+        else if (ci.button0 || ci.button1 || Keyboard[sc_Escape])
         {
             SD_PlaySound (ESCPRESSEDSND);
             MenuFadeOut ();
@@ -3137,10 +3137,10 @@ HandleMenu (CP_iteminfo * item_i, CP_itemtype * items, void (*routine) (int w))
                 break;
         }
 
-        if (ci.button0 || Keyboard[sc_Space] || Keyboard[sc_Enter])
+        if (Keyboard[sc_Space])
             exit = 1;
 
-        if (ci.button1 && !Keyboard[sc_Alt] || Keyboard[sc_Escape])
+        if (ci.button0 || ci.button1 && !Keyboard[sc_Alt] || Keyboard[sc_Escape])
             exit = 2;
 
     }
@@ -3557,17 +3557,17 @@ Confirm (const char *string)
     while (!Keyboard[sc_S] && !Keyboard[sc_N] && !Keyboard[sc_Escape]);
 #else
     }
-    while (!Keyboard[sc_Y] && !Keyboard[sc_N] && !Keyboard[sc_Escape] && !ci.button0 && !ci.button1);
+    while (!Keyboard[sc_Y] && !Keyboard[sc_N] && !Keyboard[sc_Space] && !Keyboard[sc_Escape] && !ci.button1);
 #endif
 
 #ifdef SPANISH
-    if (Keyboard[sc_S] || ci.button0)
+    if (Keyboard[sc_S] || Keyboard[sc_Space])
     {
         xit = 1;
         ShootSnd ();
     }
 #else
-    if (Keyboard[sc_Y] || ci.button0)
+    if (Keyboard[sc_Y] || Keyboard[sc_Space])
     {
         xit = 1;
         ShootSnd ();
