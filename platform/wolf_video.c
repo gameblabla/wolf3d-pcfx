@@ -33,6 +33,8 @@
 #include "wolf_sound.h"     /* WSND_MusicPump: keep CD-DA servicing during the title's blocking fade */
 #include "pcfx_time.h"
 
+extern void WallCacheInvalidate(void);
+
 /* Placeholder LBA before the first CD-link pass (see platform/pcfx_mappack.c's
  * comment for why: `cd`'s two-pass build recompiles with -DHAVE_GENERATED_LBAS
  * once the real value exists). */
@@ -216,6 +218,40 @@ static void king_reconfig_end(void)
  * armed by WV_BeginFrame and consumed by WV_PresentFrame. */
 static int s_gameplay_frame = 0; /* set by WV_BeginFrame for the current frame  */
 static int s_static_active  = 0; /* currently pinned to one buffer (see above)  */
+static int s_game_pacer_active;
+static uint32_t s_game_pacer_deadline;
+static unsigned s_game_pacer_remainder;
+
+/* 70 timer periods/second, paced to 30 frames/second:
+ *   (20455 * 70) / 30 = 47728 + 1/3 timer ticks per frame.
+ * The remainder accumulator makes every three deadlines exact. Rendering may
+ * finish early, but presentation calls cannot advance faster than this fixed
+ * cadence; the existing vblank presenter quantizes the actual page flip to
+ * the next tear-safe field window. */
+static void gameplay_pace_30hz(void)
+{
+    uint32_t now = pcfx_get_clock_ticks();
+
+    if (!s_game_pacer_active)
+    {
+        s_game_pacer_active = 1;
+        s_game_pacer_remainder = 0;
+        s_game_pacer_deadline = now;
+    }
+
+    s_game_pacer_deadline += 47728u;
+    if (++s_game_pacer_remainder == 3u)
+    {
+        s_game_pacer_deadline++;
+        s_game_pacer_remainder = 0;
+    }
+
+    while ((int32_t)(now - s_game_pacer_deadline) < 0)
+    {
+        pcfx_present_tick();
+        now = pcfx_get_clock_ticks();
+    }
+}
 
 /* Nonzero while a flip is outstanding (pcfx_present.h contract). */
 int g_pcfx_present_pend;
@@ -1328,6 +1364,11 @@ void WV_PresentFrame(void)
 {
     const int page = s_back_page;      /* the page the renderer just drew into */
 
+    if (s_gameplay_frame)
+        gameplay_pace_30hz();
+    else
+        s_game_pacer_active = 0;
+
 #ifdef WOLF_PCFX_BENCH_MAP1
     g_bench_present_count++;
 #endif
@@ -1356,6 +1397,7 @@ void WV_PresentFrame(void)
     {
         /* Static screen: pin -- keep drawing into the very page we're about to
          * show, so idle re-presents (no redraw) never flip to a stale buffer. */
+        WallCacheInvalidate();
         s_back_page = page;
         s_static_active = 1;
     }

@@ -24,4 +24,8 @@ void pcfx_time_init(void);
  * GetTicks() reads. */
 static inline uint32_t pcfx_get_tics(void) { return g_tic_irq; }
 
+/* Monotonic timer ticks at CPUclk/15 (~1.431818 MHz), combining the 70 Hz
+ * overflow count with the timer's current down-counter. */
+uint32_t pcfx_get_clock_ticks(void);
+
 #endif

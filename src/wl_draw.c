@@ -406,6 +406,134 @@ extern void ScalePost_Blast(const uint16_t *src, int nwords);
  * required by ScalePost_Blast's ld.w-based 4-deep unroll. */
 static uint16_t s_postbuf[WV_SCREEN_HEIGHT / 2] __attribute__((aligned(4)));
 
+/* Whole-column reuse for the three physical KRAM framebuffer pages. Unlike
+ * the discarded per-word shadow experiment (which paid a RAM compare and
+ * fragmented KRAM reseek for every block), this is one exact semantic key per
+ * screen column: immutable texture-column pointer + projected wall height.
+ * A matching key means ScalePost would reproduce the same complete 208-pixel
+ * wall/floor/ceiling column already present on that physical page.
+ *
+ * Sprites are composited afterward and therefore mark every column they touch;
+ * those columns are forced through the wall drawer when the page rotates back
+ * in, erasing the old sprite before current sprites are drawn. */
+static const byte *s_wallcache_source[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
+static int16_t s_wallcache_height[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
+static byte s_wallcache_valid[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
+static byte s_wallcache_sprite_dirty[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
+
+static unsigned WallCachePage(void)
+{
+    if (g_pcfx_fb_base & 0x80000000u)
+        return 2;
+    return (unsigned)(g_pcfx_fb_base / KFB_PAGE_WORDS);
+}
+
+void WallCacheInvalidate(void)
+{
+    memset(s_wallcache_valid, 0, sizeof(s_wallcache_valid));
+    memset(s_wallcache_sprite_dirty, 0, sizeof(s_wallcache_sprite_dirty));
+}
+
+void WallCacheMarkSpriteColumn(int x)
+{
+    if ((unsigned)x < WV_SCREEN_WIDTH)
+        s_wallcache_sprite_dirty[WallCachePage()][x] = 1;
+}
+
+#ifdef WALLCACHE_VERIFY
+volatile uint32_t g_wallcache_verify_fail;
+
+static void WallCacheVerifyColumn(int x, int botrow, int toprow,
+                                  int ywcount, int yd, const byte *texptr,
+                                  int remaining)
+{
+    uint16_t expected[WV_SCREEN_HEIGHT / 2];
+    int y;
+
+    memset(expected, 0, sizeof(expected));
+    for (y = botrow; y >= toprow && remaining > 0; y--)
+    {
+        unsigned col = *texptr;
+
+        if (y & 1)
+            expected[(unsigned)y >> 1] |= (uint16_t)col;
+        else
+            expected[(unsigned)y >> 1] |= (uint16_t)(col << 8);
+
+        ywcount -= TEXTURESIZE / 2;
+        if (ywcount <= 0)
+        {
+            do
+            {
+                ywcount += yd;
+                texptr--;
+                remaining--;
+            }
+            while (ywcount <= 0);
+        }
+    }
+
+    for (y = 0; y < viewheight / 2; y++)
+    {
+        uint16_t actual = FB_read_pair_at(g_pcfx_fb_base + FB_XOFFSET(x)
+                                           + (unsigned)y);
+        if (actual != expected[y])
+            g_wallcache_verify_fail++;
+    }
+}
+#endif
+
+static __attribute__((noinline)) void ScalePost_DrawCached(
+    int px, int pw, const byte *src, int16_t height,
+    int botrow, int toprow, int ywcount, int yd, int yw, int row)
+{
+    const int nwords = (row + 1) >> 1;
+    const unsigned page = WallCachePage();
+    int built = 0;
+    int i;
+
+    for (i = 0; i < pw; i++)
+    {
+        const int x = px + i;
+        int changed = s_wallcache_sprite_dirty[page][x]
+            || !s_wallcache_valid[page][x]
+            || s_wallcache_source[page][x] != src
+            || s_wallcache_height[page][x] != height;
+        uint32_t addr;
+
+#ifdef WALLCACHE_DISABLE
+        changed = 1;       /* correctness A/B: same 30 Hz pacing, redraw all */
+#endif
+
+        s_wallcache_sprite_dirty[page][x] = 0;
+        if (!changed)
+        {
+#ifdef WALLCACHE_VERIFY
+            WallCacheVerifyColumn(x, botrow, toprow, ywcount, yd,
+                                  src + yw, yw + 1);
+#endif
+            continue;
+        }
+
+        s_wallcache_source[page][x] = src;
+        s_wallcache_height[page][x] = height;
+        s_wallcache_valid[page][x] = 1;
+
+        addr = g_pcfx_fb_base + FB_XOFFSET(x) + ((unsigned)row >> 1);
+        FB_at(addr, -1);
+        if (!built)
+        {
+            ScalePost_Build(botrow, toprow, ywcount, yd, src + yw,
+                            yw + 1, row, s_postbuf);
+            built = 1;
+        }
+        else
+        {
+            ScalePost_Blast(s_postbuf, nwords);
+        }
+    }
+}
+
 /*
 ===================
 =
@@ -602,29 +730,12 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
      * on texture-exhausted break" quirk the trailing zero-fill depends on
      * (see wolf_scalepost.S's header for the one dropped invisible padding
      * write). */
-    addr = g_pcfx_fb_base + FB_XOFFSET(px) + ((unsigned)row >> 1);
-    FB_at(addr, -1);
-    ScalePost_Build(botrow, toprow, ywcount, yd, src + yw, yw + 1, row,
-                     s_postbuf);
-
-    /* Build wrote the post's FIRST column straight to KRAM as it went, and a
-     * copy of it into s_postbuf; replay that copy into the remaining columns.
-     * A width-1 post (the common case only for distant walls) therefore never
-     * enters this loop and pays just the extra st.h per word. */
-    {
-        const int nwords = (row + 1) >> 1;      /* = viewheight/2 */
-        const int pw = post->width;
-        int i;
-        /* Consecutive columns are exactly KFB_ROW_WORDS apart under the
-         * column-major layout, so step the cursor address instead of redoing
-         * FB_XOFFSET's multiply per column. */
-        for (i = 1; i < pw; i++)
-        {
-            addr += KFB_ROW_WORDS;
-            FB_at(addr, -1);
-            ScalePost_Blast(s_postbuf, nwords);
-        }
-    }
+    /* Reuse exact wall columns already resident on this physical page.
+     * Build the packed column at the first changed x, then Blast only the
+     * other changed columns; matching clean columns need no KRAM cursor or
+     * data traffic at all. */
+    ScalePost_DrawCached(px, post->width, src, wallheight[px],
+                         botrow, toprow, ywcount, yd, yw, row);
 #endif
 }
 
@@ -635,15 +746,16 @@ void WOLF_DRAWHOT ScalePost (const postrec_t *post)
 =
 = Draw phase of WallRefresh's cast-then-draw split (see postrec_t above).
 = Walks the frame's record list and hands each record to ScalePost() directly.
-= Pinned into .wolf_draw_hot together with ScalePost and the two asm halves;
 = noinline is LOAD-BEARING, not style -- as a static single-caller function
 = gcc otherwise inlines this straight back into WallRefresh, putting the draw
 = loop back inside the cast function and defeating the split (measured: that
-= alone cost 7 static presents).
+= alone cost 7 static presents). It deliberately stays outside .wolf_draw_hot:
+= the paired Build stepper needs the constrained hot-section space more than
+= this small once-per-frame list walk.
 =
 ===================
 */
-static __attribute__((noinline)) void WOLF_DRAWHOT DrawPosts (void)
+static __attribute__((noinline)) void DrawPosts (void)
 {
     const postrec_t *p   = s_postlist;
     const postrec_t *end = s_postend;
@@ -1059,6 +1171,8 @@ void CeilFloorPrepareFrame (void)
 void KingClear (void)
 {
     unsigned n = KFB_PAGE_WORDS / 8u;
+
+    WallCacheInvalidate();
 
     FB_at(g_pcfx_fb_base, 1);
     while (n--)
@@ -1838,7 +1952,6 @@ void WOLF_CASTHOT WallRefresh (void)
     lastside = -1;                      /* no post pending -- see coalescing
                                            comment near postrec_t            */
     s_postend = s_postlist;             /* start this frame's post list      */
-
     for (pixx = 0; pixx < viewwidth; pixx++)
     {
         /* No KING KRAM cursor run or VDC VRAM stream is open here -- every

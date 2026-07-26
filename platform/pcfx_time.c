@@ -67,3 +67,20 @@ void pcfx_time_init(void)
     irq_set_level(8);                            /* accept maskable levels >= 8   */
     irq_enable();
 }
+
+uint32_t pcfx_get_clock_ticks(void)
+{
+    uint32_t before, after;
+    unsigned counter;
+
+    do
+    {
+        before = g_tic_irq;
+        counter = (unsigned)timer_read_counter();
+        after = g_tic_irq;
+    }
+    while (before != after);
+
+    return before * PCFX_TIMER_PERIOD
+         + (PCFX_TIMER_PERIOD - counter);
+}

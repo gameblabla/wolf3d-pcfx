@@ -195,103 +195,123 @@ _ScalePost_Build:
 	 * (toprow) is never modified, and .Lskip_tex biases itself the same
 	 * way so both paths reach the shared exits with the same convention. */
 .Ltex_entry:
-	mov	r6, r10			/* row = botrow                          */
-	mov	r0, r18			/* pending = 0 (meaningful iff botrow is
-					   even: the bottom fill's odd byte)     */
-	cmp	0, r12			/* remaining <= 0: no texture at all     */
-	ble	.Lskip_tex
-	ld.b	0[r11], r13
-	andi	0xff, r13, r14		/* r14 = col                             */
-	cmp	r7, r10			/* botrow < toprow: loop never runs      */
-	blt	.Lskip_tex
-	sub	r7, r10			/* r10 = row - toprow (>= 0 from here)   */
-	andi	1, r6, r15
-	cmp	0, r15
-	bne	.Lt_odd			/* botrow odd -> open a fresh word       */
-	br	.Lt_even		/* botrow even -> complete pending(=0)   */
-
-	/* No texel run: rows botrow..0 are all zero. Dispatch on parity. */
-.Lskip_tex:
-	andi	1, r10, r15
-	sub	r7, r10			/* same biased convention as the loop    */
-	cmp	0, r15
-	bne	.Lex_fresh		/* odd row next: plain zero words        */
-	br	.Lex_pending		/* even row next: close pending first    */
-
-	/* ---- wall-texel stepper, unrolled 2x by row parity ---- */
-.Lt_odd:				/* emit ODD row: stash the low byte      */
-	mov	r14, r18		/* pending = col                          */
-	addi	-32, r8, r8		/* ywcount -= TEXTURESIZE/2; sets flags   */
-	mov	r16, r16		/* filler (dodges ADD->Bcc flag stall)    */
-	bgt	.Lt_odd_nrf		/* ywcount > 0: same texel next row       */
-.Lt_odd_rf:
-	add	-1, r11			/* texptr--                               */
-	add	-1, r12			/* remaining--                            */
-	add	r9, r8			/* ywcount += yd; sets flags              */
-	mov	r16, r16		/* filler                                 */
-	ble	.Lt_odd_rf		/* ywcount <= 0: keep stepping (do-while) */
+	sub	r7, r6
+	add	1, r6			/* r6 = visible wall rows remaining       */
 	cmp	0, r12
-	mov	r16, r16		/* filler                                 */
-	ble	.Lex_odd_exh		/* texture exhausted after the stash      */
+	ble	.Lzero_fresh
 	ld.b	0[r11], r13
-	andi	0xff, r13, r14		/* col = *texptr                          */
-.Lt_odd_nrf:
-	add	-1, r10			/* row-- (now even); sets flags           */
-	mov	r16, r16		/* filler (dodges ADD->Bcc flag stall)    */
-	blt	.Lex_pending		/* row < toprow, pending byte open        */
+	andi	0xff, r13, r14		/* r14 = current texture colour          */
 
-.Lt_even:				/* emit EVEN row: pack and write the word */
+	/* A wall ending on an EVEN bottom row shares its first pair word with
+	 * the transparent odd row immediately below it. Emit that one pixel
+	 * first; the main loop can then consume two complete wall rows per
+	 * iteration with only one top-bound test per pair. */
+	add	r7, r6
+	add	-1, r6			/* recover botrow for the parity test     */
+	andi	1, r6, r15
+	add	1, r6
+	sub	r7, r6			/* back to wall-row count                 */
+	cmp	0, r15
+	bne	.Lpair_check
 	mov	r14, r15
 	shl	8, r15
-	or	r18, r15		/* word = (col<<8) | pending              */
 	st.h	r15, 0[r16]
 	out.h	r15, 0x604[r0]
 	add	2, r16
-	addi	-32, r8, r8		/* ywcount -= TEXTURESIZE/2; sets flags   */
-	mov	r16, r16		/* filler                                 */
-	bgt	.Lt_even_nrf
-.Lt_even_rf:
+	addi	-32, r8, r8
+	mov	r16, r16
+	bgt	.Lfirst_advanced
+.Lfirst_rf:
 	add	-1, r11
 	add	-1, r12
 	add	r9, r8
-	mov	r16, r16		/* filler                                 */
-	ble	.Lt_even_rf
+	mov	r16, r16
+	ble	.Lfirst_rf
 	cmp	0, r12
-	mov	r16, r16		/* filler                                 */
-	ble	.Lex_even_exh		/* exhausted with the word complete       */
+	mov	r16, r16
+	ble	.Lfirst_exhausted
 	ld.b	0[r11], r13
 	andi	0xff, r13, r14
-.Lt_even_nrf:
-	add	-1, r10			/* row-- (now odd); sets flags            */
-	mov	r16, r16		/* filler                                 */
-	bge	.Lt_odd
-	br	.Lex_fresh		/* row < toprow, word complete            */
+.Lfirst_advanced:
+	add	-1, r6
+	mov	r16, r16
+	ble	.Lwall_complete
 
-	/* Texture-exhausted exits: mirror the old "row not decremented on
-	 * break" semantics -- the visible zero fill still covers exactly rows
-	 * (row-1)..0 (see the header comment on the dropped padding write). */
-.Lex_odd_exh:
-	add	-1, r10			/* next-to-emit = the even row below      */
-	br	.Lex_pending
-.Lex_even_exh:
-	add	-1, r10			/* next-to-emit = the odd row below       */
-	br	.Lex_fresh
-
-	/* ---- top-fill entries ---- */
-.Lex_pending:				/* r10 = next row - toprow, EVEN row      */
-	st.h	r18, 0[r16]		/* close the word: (0<<8) | pending       */
-	out.h	r18, 0x604[r0]
+.Lpair_check:
+	cmp	2, r6
+	blt	.Lodd_tail
+.Lpair_loop:
+	mov	r14, r18		/* low byte: current odd display row      */
+	addi	-32, r8, r8
+	mov	r16, r16
+	bgt	.Llow_advanced
+.Llow_rf:
+	add	-1, r11
+	add	-1, r12
+	add	r9, r8
+	mov	r16, r16
+	ble	.Llow_rf
+	cmp	0, r12
+	mov	r16, r16
+	ble	.Llow_exhausted
+	ld.b	0[r11], r13
+	andi	0xff, r13, r14
+.Llow_advanced:
+	mov	r14, r15
+	shl	8, r15
+	or	r18, r15
+	st.h	r15, 0[r16]
+	out.h	r15, 0x604[r0]
 	add	2, r16
-	add	r7, r10			/* un-bias: back to the real row number   */
-	mov	r10, r17
-	shr	1, r17			/* r10/2 full zero words remain           */
-	mov	1, r19			/* final fill -> return after             */
+	addi	-32, r8, r8
+	mov	r16, r16
+	bgt	.Lhigh_advanced
+.Lhigh_rf:
+	add	-1, r11
+	add	-1, r12
+	add	r9, r8
+	mov	r16, r16
+	ble	.Lhigh_rf
+	cmp	0, r12
+	mov	r16, r16
+	ble	.Lhigh_exhausted
+	ld.b	0[r11], r13
+	andi	0xff, r13, r14
+.Lhigh_advanced:
+	add	-2, r6
+	cmp	2, r6
+	mov	r16, r16
+	bge	.Lpair_loop
+	br	.Lodd_tail
+
+.Lodd_tail:
+	cmp	0, r6
+	ble	.Lwall_complete
+	st.h	r14, 0[r16]		/* odd top row; transparent even partner */
+	out.h	r14, 0x604[r0]
+	add	2, r16
+
+.Lwall_complete:
+	mov	r7, r17
+	shr	1, r17
+	mov	1, r19
 	br	.Lfill
 
-.Lex_fresh:				/* r10 = next row - toprow, ODD (or -1)   */
-	add	r7, r10			/* un-bias: back to the real row number   */
-	addi	1, r10, r17
-	shr	1, r17			/* (r10+1)/2 zero words (0 when r10=-1)   */
+.Lfirst_exhausted:
+	add	-1, r6
+	br	.Lzero_fresh
+.Lhigh_exhausted:
+	add	-2, r6
+	br	.Lzero_fresh
+.Llow_exhausted:
+	st.h	r18, 0[r16]		/* low wall pixel + transparent high byte */
+	out.h	r18, 0x604[r0]
+	add	2, r16
+	add	-1, r6
+.Lzero_fresh:
+	mov	r6, r17
+	add	r7, r17
+	shr	1, r17
 	mov	1, r19
 	br	.Lfill
 

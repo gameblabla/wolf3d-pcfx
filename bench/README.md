@@ -2583,3 +2583,71 @@ Correctness gates:
   collisions** for CPU writes versus ADPCM/RAINBOW reads.
 - A clean normal (non-BENCH) CD build succeeds and the full-colour title is
   intact.
+
+## 2026-07-26 pass: prestepped-column investigation + exact page cache (20.12 -> sustained 30 fps)
+
+The fresh starting point was `8ebc5ec`: static(3000)=594 and movement
+1024/3050 fields = **20.12 fps**. A movement profile still put
+`ScalePost_Build` at 32.49%, `ScalePost_Blast` at 17.38%, and `WallRefresh` at
+12.35%, so the next work stayed on wall-column generation and KRAM traffic.
+KING BG0 remains **512x256** throughout this pass and the engine continues to
+render the full **256x240** internal image (256x208 3D view plus the 32-row
+HUD); none of the results below comes from reducing resolution.
+
+The requested prestepping direction was tested first. Packing a projected
+column as precomputed colour runs was pixel-correct, but expanding those runs
+back into the packed framebuffer made Build grow to 50.21% of the profile and
+reduced movement to **16.90 fps**, so it was reverted. A full rendered-column
+CPU cache also failed: 64 entries exceeded the runtime heap, while viable
+8- and 32-entry versions managed only 17.94 and 18.47 fps. The key lesson is
+that copying/decoding a cached representation is not free enough on the V810;
+reuse must avoid the KRAM write as well as the texture stepper.
+
+One stepper change was retained. `ScalePost_Build` now handles two wall rows
+per top-bound test, including explicit first/last-row and texture-exhaustion
+paths. It preserves the exact packed output, keeps Blast at hot-section offset
+0x180, and moves cold `DrawPosts` out of the constrained hot section. Against
+the same unpaced workload it improved movement from 20.12 to **20.62 fps**;
+the static 3D view had zero differing pixels.
+
+The large win is an exact semantic cache for each physical KRAM page and
+screen column:
+
+- key: immutable texture-column pointer plus projected wall height;
+- hit: the complete 208-pixel wall/floor/ceiling column already on that page
+  is left untouched, with no Build, Blast, or KING cursor setup;
+- miss: Build runs once for the first changed column in a coalesced post and
+  Blast supplies only its other changed columns;
+- sprites conservatively dirty every column they composite, forcing the next
+  wall pass on that page to erase stale sprite pixels;
+- clears and static-screen transitions invalidate all keys.
+
+The unpaced result was static=707 and movement=1910/3050 =
+**37.54 fps**, enough headroom to cap gameplay at 30 fps. `WALLCACHE_VERIFY`
+independently reconstructed every skipped packed column and read it back from
+KRAM; both the complete 2850-field forward/back run and a 4350-field movement
+run reported **zero word mismatches**. The final static screenshot differs
+from the pre-cache reference in zero pixels across rows 0..207 (158 pixels in
+the whole image are only the independently timed HUD face animation).
+
+Several plausible refinements were measured and rejected:
+
+| experiment | movement result |
+|---|---:|
+| scan other x positions and read an exact old column KRAM->RAM | 22.34 fps |
+| blocking two-page reuse (shorter cache history, but waits for every flip) | 25.84 fps |
+| RAM-only Build followed by direct-window Blast for the first column | 25.29 fps |
+
+The last experiment also established that the direct-write mirror needs a
+normal KRAM data-port write to prime it; without that write the first gameplay
+render stalls. Even after priming, replaying RAM costs more than Build's
+existing interleaved `st.h`/`out.h` stream.
+
+Gameplay presentation is finally limited by the free-running hardware timer,
+not by the 60 Hz field counter. The exact 70 Hz timer-period ratio is
+47728 + 1/3 timer ticks per 30 Hz frame; a remainder accumulator preserves the
+fraction and the existing vblank presenter performs tear-safe flips. The
+standard movement window now records 1534/3050 = **30.15 fps**, and the stricter
+steady-state fields 2000..4000 record 999 presentations in 2000 NTSC fields =
+**29.94 fps**. This is the expected measured representation of a constant
+30 Hz cadence at the 59.94 Hz field rate.

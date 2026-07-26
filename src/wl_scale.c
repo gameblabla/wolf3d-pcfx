@@ -213,6 +213,7 @@ void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags)
             {
                 linecmds = &linesrc[shape->dataofs[i - shape->leftpix]];
 
+                WallCacheMarkSpriteColumn(x1);
                 ScaleLine (x1,toppix,fracstep,linesrc,linecmds,curshades);
             }
 
@@ -377,6 +378,7 @@ void Scale3DShape (visobj_t *sprite, int x1, int x2, fixed ny1, fixed ny2, fixed
 
                 linecmds = &linesrc[shape->dataofs[i]];
 
+                WallCacheMarkSpriteColumn(slinex);
                 ScaleLine (slinex,toppix,fracstep,linesrc,linecmds,curshades);
             }
         }
