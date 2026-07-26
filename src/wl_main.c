@@ -1699,20 +1699,12 @@ static void DemoLoop()
              * through to the credits page below). Falls back to the ordinary
              * TITLEPIC/VW_FadeIn path if the CD asset failed to load.
              *
-             * 10 steps, not the 30 a palette fade uses (VW_FadeIn's default):
-             * this fade re-touches all 65536 title pixels in KRAM per step,
-             * not 256 palette entries, so it costs meaningfully more per
-             * step -- 30 of them made the whole sequence noticeably sluggish
-             * to become interactive. WV_TitleShow also bails to full
-             * brightness the instant a button is pressed rather than always
-             * running the ramp, so this mostly bounds the ambient (no input)
-             * case; 10 keeps the fade still visibly a fade, not a cut. */
-            boolean titleIsYUV = WV_TitleShow(10);
+             * Fade-in removed: title appears immediately at full brightness. */
+            boolean titleIsYUV = WV_TitleShow(1);
             if (!titleIsYUV)
             {
                 VWB_DrawPic (0,0,TITLEPIC);
                 VW_UpdateScreen ();
-                VW_FadeIn();
             }
 
             if (IN_UserInput(TickBase*15))
