@@ -600,6 +600,15 @@ void WV_RainbowSetCeiling(int ceil_idx, int floor_idx)
     upload_rainbow_palette();
 }
 
+/* See wolf_video.h. Force-reupload the RAINBOW palette and re-arm the
+ * hardware decoder.  Used after resuming from a blocking wait (e.g. the
+ * in-game pause handler's IN_Ack()) that skipped per-field re-arm polls. */
+void WV_RainbowRefresh(void)
+{
+    upload_rainbow_palette();
+    rainbow_rearm();
+}
+
 /* See wolf_video.h. Blacks out RAINBOW *and* the main 0..255 KING palette
  * together, so a "hidden scene" reads as flat black on both layers, not just
  * RAINBOW -- otherwise BG0 content that's already on screen (or drawn before

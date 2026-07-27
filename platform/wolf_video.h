@@ -118,6 +118,13 @@ void WV_VdcBlank(int blank);
  * See platform/wolf_video.c's RAINBOW floor/ceiling block. */
 void WV_RainbowSetCeiling(int ceil_idx, int floor_idx);
 
+/* Force-reupload the RAINBOW floor/ceiling palette entries and re-arm the
+ * hardware decoder.  Use after resuming from a game-level pause (the pause
+ * handler's blocking IN_Ack() skips per-field re-arm polls, which can leave
+ * the layer stale on resume).  A no-op at the VCE-palette level if nothing
+ * has changed, but the re-arm is unconditional. */
+void WV_RainbowRefresh(void);
+
 /* Instantly force RAINBOW *and* the main 0..255 KING palette to neutral
  * black together (no ramp). Call when leaving gameplay for a static screen
  * (loading, death, intermission, ...) so BG0's index-0 "black" fills (e.g.

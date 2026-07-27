@@ -3,6 +3,7 @@
 #include "wl_def.h"
 #include "wl_cloudsky.h"
 #include "wl_shade.h"
+#include "wolf_video.h"
 
 /*
 =============================================================================
@@ -657,6 +658,7 @@ void CheckKeys (void)
         VWB_DrawPic (16 * 8, 80 - 2 * 8, PAUSEDPIC);
         VW_UpdateScreen();
         IN_Ack ();
+        WV_RainbowRefresh ();
         Paused = false;
         ContinueMusic(lastoffs);
         IN_CenterMouse ();
