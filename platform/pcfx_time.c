@@ -35,6 +35,7 @@
  */
 #include <stdint.h>
 
+#include "pcfx.h"          /* pcfx_in_vblank (C6261 EVB/SVB window) */
 #include "pcfx_time.h"
 
 #include <pcfx/v810.h>
@@ -83,4 +84,28 @@ uint32_t pcfx_get_clock_ticks(void)
 
     return before * PCFX_TIMER_PERIOD
          + (PCFX_TIMER_PERIOD - counter);
+}
+
+/* ---- frame sync ------------------------------------------------------------
+ * See pcfx_time.h. Bounded spins: a wedged VCE stalls one frame, never the
+ * game. Interrupts stay enabled -- these can wait up to a whole field and the
+ * 70 Hz tic clock above must keep running across that. */
+#define PCFX_VSYNC_SPIN_LIMIT 2000000u
+
+void video_wait_vsync(void)
+{
+    uint32_t spin = 0;
+    /* Wait out any blank already in progress, so this always returns on a
+     * LEADING edge and back-to-back calls pace one real field each. */
+    while (pcfx_in_vblank() && spin++ < PCFX_VSYNC_SPIN_LIMIT) { }
+    spin = 0;
+    while (!pcfx_in_vblank() && spin++ < PCFX_VSYNC_SPIN_LIMIT) { }
+}
+
+void video_wait_present_vsync(void)
+{
+    uint32_t spin = 0;
+    if (pcfx_in_vblank())
+        return;
+    while (!pcfx_in_vblank() && spin++ < PCFX_VSYNC_SPIN_LIMIT) { }
 }

@@ -28,4 +28,25 @@ static inline uint32_t pcfx_get_tics(void) { return g_tic_irq; }
  * overflow count with the timer's current down-counter. */
 uint32_t pcfx_get_clock_ticks(void);
 
+/* ---- frame sync (ported from doom-pcfx platform/pcfx_support.c) ------------
+ * wolf_video.c grew its own ad-hoc raster spins with a standing TODO asking for
+ * doom-pcfx's video_wait_vsync()/video_wait_present_vsync() to be vendored.
+ * Here they are, with one correction: doom-pcfx's pair test "raster >= 240",
+ * which is the BOTTOM OF ACTIVE DISPLAY, not blanking (see the C6261 EVB/SVB
+ * derivation over pcfx_raster_in_vblank() in pcfx.h). These use the real
+ * window, so anything a caller does on return -- a VCE palette burst, a KING
+ * page flip -- starts at the LEADING EDGE of blanking with the whole 22-line
+ * interval ahead of it, instead of somewhere in the middle of the picture.
+ *
+ * Both spin bounded, so a wedged VCE can never hang the frame loop. */
+
+/* Block until the start of the NEXT vertical blank: waits out any blank already
+ * in progress first, so back-to-back calls pace one real field each. */
+void video_wait_vsync(void);
+
+/* Block only until the raster is INSIDE vertical blanking. A blank already in
+ * progress is good enough for work that just needs to be blanking-safe, so this
+ * does not burn a whole field the way video_wait_vsync() deliberately does. */
+void video_wait_present_vsync(void);
+
 #endif

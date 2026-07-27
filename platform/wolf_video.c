@@ -158,12 +158,17 @@ static __attribute__((noinline)) void wv_palette_flush(void)
 }
 
 /* Blocking flush for paths that stage a palette and then do not reach a
- * presenter poll (WV_Init's boot blackout, the tail of a blocking fade ramp):
- * wait one vblank window, then push. */
+ * presenter poll (WV_Init's boot blackout, the tail of a blocking fade ramp).
+ *
+ * video_wait_vsync(), not "spin until the raster passes some number": the old
+ * form returned the instant the raster was already past its threshold, so a
+ * call made near the end of the interval pushed a 256-entry burst straight
+ * across the following rasters -- the very thing C6261 2.1.3 (5) says puts
+ * noise on screen. Waiting for the LEADING edge gives the burst the whole
+ * blanking interval (see pcfx_time.h). */
 static void wv_palette_flush_in_blank(void)
 {
-    uint32_t spin = 0;
-    while (pcfx_tetsu_raster_stable() < 240u && spin++ < 400000u) { }
+    video_wait_vsync();
     wv_palette_flush();
 }
 
@@ -187,9 +192,11 @@ static int s_king_reconfig_depth;
 static void king_reconfig_begin(void)
 {
     if (s_king_reconfig_depth++ == 0) {
-        uint32_t spin = 0;
         uint32_t psw;
-        while (pcfx_tetsu_raster_stable() < 240u && spin++ < 400000u) { }
+        /* Leading edge, not "already past a threshold": 3.6.6's "the image is
+         * disturbed while MPSW is 0" is only harmless if the whole stopped
+         * interval fits inside blanking. */
+        video_wait_vsync();
         psw = pcfx_irq_save();
         king_disable_microprogram();
         pcfx_irq_restore(psw);
@@ -537,25 +544,41 @@ int g_pcfx_rainbow_pend;
 
 /* The window in which an arm is both safe and effective: from the raster at
  * which this field's transfer has finished, to the end of the field. Both
- * bounds are doom-pcfx's, settled on the same silicon. */
+ * bounds are doom-pcfx's, settled on the same silicon.
+ *
+ * These are NOT widenable, which is worth recording because it looks like they
+ * should be. The floor's transfer start raster is 6, so an arm anywhere in the
+ * back of the field reads as legal from C6272_1 (27)-(29) alone -- but the
+ * HuC6271 does not decode the stream in one burst at raster 6, it decodes it
+ * progressively down the field to feed the layer line by line. rainbow_rearm()
+ * opens with REG.40 = 0, so arming while that decode is still running aborts
+ * it, and the rest of the field loses its floor and ceiling. Measured: moving
+ * RAINBOW_RESTART_RASTER to 60 blacked out the ceiling band and the far floor
+ * in a static field-2000 capture. 248 is where the decode is reliably done. */
 #define RAINBOW_RESTART_RASTER    248u
 #define RAINBOW_REARM_LAST_RASTER 261u
 
 /* Exactly one arm per field: none leaves the layer undecoded for that field,
- * two costs KRAM bandwidth in vblank for nothing. The flag is set when an arm
- * goes out and cleared the next time the raster is seen inside the visible
- * area, which is what marks the start of a new field. Never spins -- it is
- * called from the render-phase poll sites, where blocking would cost frame
- * time; a field whose window is missed simply goes un-armed. */
+ * two costs KRAM bandwidth for nothing. "A new field has begun" is detected
+ * from the raster counter WRAPPING (a lower value than the last one seen)
+ * rather than from observing it below RAINBOW_RESTART_RASTER. This is polled,
+ * not interrupt-driven, and when a frame spans several fields only a couple of
+ * polls land in any one field, so requiring a poll inside a particular
+ * sub-range to clear the flag is a race the wrap test does not have: any two
+ * polls that straddle a field boundary see it. Never spins -- it is called from
+ * the render-phase poll sites, where blocking would cost frame time; a field
+ * whose window is missed simply goes un-armed. */
 static int s_rb_armed_field = 0;
+static unsigned s_rb_last_raster = 0;
 
 static void rainbow_poll_rearm(unsigned raster)
 {
-    if (raster < RAINBOW_RESTART_RASTER) {
-        s_rb_armed_field = 0;         /* visible area: a new field has begun */
-        return;
-    }
-    if (s_rb_armed_field || raster > RAINBOW_REARM_LAST_RASTER)
+    if (raster < s_rb_last_raster)
+        s_rb_armed_field = 0;         /* counter wrapped: a new field began */
+    s_rb_last_raster = raster;
+
+    if (s_rb_armed_field ||
+        raster < RAINBOW_RESTART_RASTER || raster > RAINBOW_REARM_LAST_RASTER)
         return;
     rainbow_rearm();
     s_rb_armed_field = 1;
@@ -658,18 +681,28 @@ static void rainbow_init(void)
 /* ------------------------------------------------- deferred presentation --
  * (call contract in platform/pcfx_present.h; ported from doom-pcfx's
  * i_system_pcfx.c minus the RAINBOW re-arm branch -- there is no sky here.
- * Originally this acted on the wide [208..258] window and then spun in place
- * to raster 240 (past the VDCs' common SATB-latch boundary) before publishing
- * the weapon/HUD uploads, so the flip and the SATB-safe publish could be
- * several hundred raster lines apart. With pcfx_present_tick() now called
- * from real per-column poll sites during rendering (wl_draw.c/wl_scale.c),
- * the window is caught far more often *before* raster 240, so that spin was
- * mostly just paid inline instead of at the old sole call site
- * (pcfx_present_flush() in WV_PresentFrame) -- no net win. Instead, narrow the
- * action window to [240..258]: pure vblank, already past the SATB latch, so
- * the flip and the uploads happen together with no spin at all. Frames where
- * no poll site catches the raster before 240 still fall through to
- * pcfx_present_flush()'s bounded busy-wait, same as before. */
+ * The action window used to be [240..258], described here and in doom-pcfx as
+ * "pure vblank". It is not: per C6261's own EVB=22/SVB=262 vertical timing,
+ * rasters 240..258 are ACTIVE DISPLAY -- screen rows 218..236, the HUD strip
+ * and the bottom of the weapon sprite. Everything below (the KING page/CG/
+ * affine reassert, the VCE palette burst, the VDC pattern/SAT publish) was
+ * therefore being issued mid-picture, against three separate manual
+ * prohibitions; see pcfx_raster_in_vblank() in pcfx.h for the full derivation
+ * and for why pcfxemu shows none of the resulting glitch bands. The window is
+ * now the real one: raster 262 and 0..21.
+ *
+ * Two consequences for the code below. First, blanking is 22 lines rather than
+ * the 19 the old window happened to have, but it is now genuinely all usable,
+ * so the work is ORDERED shortest-deadline-first and the raster is RE-READ
+ * between steps. Second, the RAINBOW arm deliberately does NOT move: REG.40-44
+ * are transfer-control registers, not display registers, nothing in C6272_1
+ * (26)-(29) restricts them to blanking, and the floor's transfer start raster
+ * is 6 -- arming inside blanking would race the very transfer being armed. It
+ * keeps its own [248..261] window, which is late enough that the field's
+ * transfer is long finished and early enough to beat raster 6 of the next.
+ *
+ * Frames where no poll site catches the raster in the window still fall
+ * through to pcfx_present_flush()'s bounded busy-wait, same as before. */
 /* Body of pcfx_present_poll(), forced inline. pcfx_present_flush()'s spin
  * loop below is the hottest call site of this logic in the program -- a
  * BENCH=1 headless profile (see the tetsu_get_raster inlining commit on this
@@ -691,36 +724,53 @@ static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
 
     r = pcfx_tetsu_raster_stable();
 
-    /* Staged VCE palette entries go out first, while the window is freshest:
-     * C6261 2.1.3 (5) forbids palette RAM writes during display, and whatever
-     * staged them (a flash retint, a per-frame fade step) ran across active
-     * display. Cheap -- the full 256-entry span is about one scanline of
-     * out.h writes against this 18-line window -- and it keeps the palette
-     * landing in the same field as the flip below. */
-    if (s_vce_pal_hi >= s_vce_pal_lo && r >= 240u && r <= 258u)
-        wv_palette_flush();
-
-    /* Field-rate work FIRST and independently of the flip: the RAINBOW decode
+    /* Field-rate work first and independently of the flip: the RAINBOW decode
      * must be armed once per field (see rainbow_rearm), and hanging it off the
      * flip armed it only once per PRESENTED FRAME. Wolf runs well below 60 fps,
-     * so most fields went un-armed. */
+     * so most fields went un-armed. Its window is the tail of active display,
+     * which is legal for these registers -- see the block comment above. */
     if (g_pcfx_rainbow_pend)
         rainbow_poll_rearm(r);
 
-    if (!g_pcfx_present_pend)
+    if (!pcfx_raster_in_vblank(r))
         return;
 
-    /* Act only inside [240..258]: pure vblank, already past the VDCs'
-     * common SATB-latch boundary, so the flip and the weapon/text
-     * uploads below are tear-safe with no in-body spin needed. Frames
-     * that never see the raster in this window before pend is checked
-     * again fall through to pcfx_present_flush()'s bounded busy-wait. */
-    if (r < 240u || r > 258u)
-        return;
+    /* The page flip goes first. It is short (a dozen KING select/data pairs)
+     * and it is the one step with a hard deadline inside the interval: REG.0F
+     * is vblank-only (C6272_1 (23)) and the CG base / affine reassert are
+     * immediate-effect registers that visibly disturb whatever raster they land
+     * on (C6272_2 3.6.6). Doing it before the variable-length palette and VDC
+     * work means a long burst can never push it back out into the picture,
+     * which is what the old ordering did. */
+    if (g_pcfx_present_pend) {
+        king_set_display_page(s_pend_buf);
+        s_pend_buf = -1;
+        g_pcfx_present_pend = 0;
+    }
 
-    king_set_display_page(s_pend_buf);
-    s_pend_buf = -1;
-    g_pcfx_present_pend = 0;
+    /* Then the staged VCE palette. C6261 2.1.3 (5): palette RAM writes during
+     * display put noise on screen, so this has to be inside the interval too --
+     * and it is the burst that actually threatens to outlast it (a pickup or
+     * damage flash restages all 256 entries at once, RAINBOW's two on top).
+     *
+     * RE-READ the raster instead of reusing `r`. `r` was sampled before the
+     * flip, and on hardware every KING access costs real time; carrying a stale
+     * raster across a variable-length step is how the old body could believe it
+     * was still in its window when the beam had already left it. */
+    if (s_vce_pal_hi >= s_vce_pal_lo) {
+        if (!pcfx_raster_in_vblank(pcfx_tetsu_raster_stable()))
+            return;
+        wv_palette_flush();
+    }
+
+    /* Finally the VDC pattern/SAT publish. Last because it is by far the
+     * longest (a changed weapon frame streams thousands of halfwords) and the
+     * only step designed to survive overrunning: pcfx_weapon_present() uploads
+     * into the INACTIVE pattern bank and publishes the SAT naming it only once
+     * both planes are complete, so a missed SATB latch just repeats the
+     * previous coherent pair for one field. */
+    if (!pcfx_raster_in_vblank(pcfx_tetsu_raster_stable()))
+        return;
 
     pcfx_weapon_present();
     pcfx_text_flush();
@@ -836,15 +886,17 @@ void WV_RestorePalette(void)
 }
 
 /* Blocking step fade, one vsync per step (mirrors doom-pcfx's I_FadePalette_e32).
- * TODO: no video_wait_vsync()-equivalent exists in this port yet (doom-pcfx's
- * comes from pcfx_time.h/pcfx_support.c, not vendored here); spin on the raster
- * directly via pcfx_tetsu_raster_stable() until that's ported. */
+ * video_wait_vsync() is now vendored from doom-pcfx (platform/pcfx_time.c), so
+ * the old hand-rolled "spin until raster >= 240" pair is gone -- along with its
+ * two defects: 240 is not blanking (pcfx.h), and a threshold test returns
+ * immediately when the raster is already past it, which put a fade step's
+ * 256-entry palette burst at an arbitrary point in the picture rather than at
+ * the start of an interval with room for it. */
 static void wv_wait_vsync(void)
 {
-    /* Wait for the raster to leave, then re-enter, the vblank region so this
-     * counts as "one field" even if called back-to-back. */
-    uint32_t spin = 0;
-    while (pcfx_tetsu_raster_stable() < 240u && spin++ < 400000u) { }
+    /* Leading edge of the next blank, so this counts as one real field even
+     * when called back-to-back, and so everything below has the full interval. */
+    video_wait_vsync();
 
     /* PC-FX: service any page flip still PENDING from before this fade started.
      * WV_PresentFrame only records a finished frame as pending and returns --
@@ -875,8 +927,9 @@ static void wv_wait_vsync(void)
      * caller's wv_palette_flush_in_blank(). */
     wv_palette_flush();
 
-    spin = 0;
-    while (pcfx_tetsu_raster_stable() >= 240u && spin++ < 400000u) { }
+    /* No trailing "wait for the interval to end" any more: video_wait_vsync()
+     * waits out an in-progress blank itself, so the one-field-per-step cadence
+     * a ramp needs is already guaranteed by the next call. */
 }
 
 void WV_FadeTo(int target_fade, int steps)

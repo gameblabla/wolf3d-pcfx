@@ -2839,3 +2839,76 @@ four-quadrant assignments increases active forward/back throughput to
 freerun), a 2.6% real improvement. The 3D view (rows 0..207) at static field
 2000 remains pixel-identical; the 158 whole-image differences are confined to
 the independently timed HUD face at rows 217..239.
+
+## 2026-07-27: the "vblank window" was never in vblank
+
+Reported from real hardware: on pickup/damage flashes and on fade-ins, glitch
+bands appear near the bottom of the picture, "around the same scanlines as
+sprites". None of it reproduces in pcfxemu.
+
+The cause is the presenter's action window, `[240..258]`, described both here
+and in doom-pcfx (where it was vendored from) as "pure vblank". It is not.
+HuC6261 manual C6261 gives the vertical timing directly -- `EVB=22, SVB=262`,
+"the active image begins around internal raster 22-24 and ends around 259-261",
+"the active region is 240 rasters x 256 dots" -- so in the 262-line mode this
+port programs:
+
+    VERTICAL BLANKING = raster 262 and 0..21   (22 lines)
+    ACTIVE DISPLAY    = raster 22..261         (240 lines)
+
+Rasters 240..258 are screen rows 218..236: the HUD strip and the bottom of the
+weapon sprite, which is exactly where the reported bands are. Everything the
+presenter does in that window was therefore being issued mid-picture, against
+three separate manual prohibitions -- C6261 2.1.3 (5) (palette RAM writes during
+display put noise on screen; a flash restages all 256 entries at once),
+C6272_1 (23) (REG.0F KRAM page assignment is vblank-only), and C6272_2 3.6.6
+(an immediate-effect register written during display disturbs that raster --
+BG0's CG base, priority REG.12 and affine REG.38..3D are all reasserted per
+flip). pcfxemu has no palette-noise model and applies KING register writes
+instantly, so it shows none of it. The same reasoning applies to
+`wv_wait_vsync()`, `wv_palette_flush_in_blank()` and `king_reconfig_begin()`,
+which additionally used a *threshold* test (`raster >= 240`) that returns
+immediately when the raster is already past it -- so a burst could start
+anywhere, not at the leading edge of an interval with room for it.
+
+Fixed by putting the real window in one place (`pcfx_raster_in_vblank()`,
+platform/pcfx.h), vendoring doom-pcfx's `video_wait_vsync()` /
+`video_wait_present_vsync()` into platform/pcfx_time.c against that window (the
+standing TODO in `wv_wait_vsync()`), and reordering `pcfx_present_poll_body()`
+shortest-deadline-first -- flip, then palette, then the VDC publish -- with the
+raster RE-READ between steps instead of one stale sample carried across all of
+them.
+
+Also in that poll: the RAINBOW per-field arm now detects a new field from the
+raster counter wrapping rather than from observing it below
+`RAINBOW_RESTART_RASTER`, which with sparse polling is not guaranteed to happen.
+Its `[248..261]` window is *not* widenable, which looks wrong from C6272_1
+(27)-(29) alone: the HuC6271 decodes the stream progressively down the field
+rather than in one burst at its start raster (6), and `rainbow_rearm()` opens
+with `REG.40 = 0`, so an earlier arm aborts the decode in progress. Measured --
+moving the bound to 60 blacked out the ceiling band and the far floor at static
+field 2000.
+
+No throughput change, which is the expected result: `fwdback.cmds` 1350..2850
+measures **751/1500 = 30.01 fps** capped (30.05 before) and **1024/1500 =
+40.92 fps** uncapped (40.84 before), both inside noise. Screenshots are
+byte-identical -- 0 differing pixels, whole image -- at static field 2000 and
+fwdback field 2000 in the BENCH build, and at fields 1500/1800/2200/3000 of the
+normal build (title, fade, attract-mode high scores), i.e. across the fade and
+`king_reconfig_begin()` paths this touches. This is a hardware-correctness
+change; the emulator was never going to score it.
+
+### On the reported real-hardware frame rate
+
+Not reproduced here, and not addressed by the above. The shipped build sustains
+the 30 Hz presenter cap through continuous forward/back translation in
+pcfx-headless (751/1500 fields), with the renderer itself measuring 40.9 fps
+uncapped, so the emulator sees no movement-vs-static collapse at all. The KING
+profile says the same: `fwdback` charges 2186 CPU-written KRAM words/field
+against 2540 for the static run -- moving writes *fewer* KRAM words than
+standing, and BG-read (28173/field) dwarfs both, so CPU/KING KRAM bandwidth is
+not the limit under this model. Whatever costs the missing ~6x on silicon is
+something pcfxemu does not charge for; candidates not yet separated are the
+1 KB icache refill cost (9044 misses/field, modelled here at a flat +2 cyc with
+"DRAM refill extra" unmodelled) and the real per-access cost of the CPU->KING
+and CPU->VCE I/O ports. Measuring that needs the hardware, not this harness.
