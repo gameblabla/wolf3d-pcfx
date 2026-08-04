@@ -38,7 +38,13 @@ uint32_t pcfx_get_clock_ticks(void);
  * page flip -- starts at the LEADING EDGE of blanking with the whole 22-line
  * interval ahead of it, instead of somewhere in the middle of the picture.
  *
- * Both spin bounded, so a wedged VCE can never hang the frame loop. */
+ * video_wait_vsync() is now the hardware-notes Tetsu raster-boundary wait in
+ * asm (platform/pcfx_tetsu_wait.S): wait until the raster is the LAST line of
+ * the frame, then wait until it wraps past it. Same leading-edge contract,
+ * but it is the notes' exact double-read loop (the Tetsu raster read is buggy
+ * and must be read twice until two reads agree), and it is unbounded by
+ * design. video_wait_present_vsync() remains a bounded vblank-window spin, so
+ * a wedged VCE can stall one present but never hang the frame loop. */
 
 /* Block until the start of the NEXT vertical blank: waits out any blank already
  * in progress first, so back-to-back calls pace one real field each. */

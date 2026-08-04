@@ -41,6 +41,9 @@
 #include <pcfx/v810.h>
 #include <pcfx/timer.h>
 
+/* platform/pcfx_tetsu_wait.S -- raster-boundary frame wait (see above). */
+extern void pcfx_tetsu_wait_frame(void);
+
 /* The interval timer counts at CPUclk/15 = 21477270/15 = 1431818 Hz, and its
  * period register is 16-bit (1..65535, see libpcfx pcfx/timer.h). One Wolf
  * tic is 1/70 s: 1431818/70 = 20454.5 -> 20455 (70.0 Hz to within 0.003%). */
@@ -87,19 +90,24 @@ uint32_t pcfx_get_clock_ticks(void)
 }
 
 /* ---- frame sync ------------------------------------------------------------
- * See pcfx_time.h. Bounded spins: a wedged VCE stalls one frame, never the
- * game. Interrupts stay enabled -- these can wait up to a whole field and the
- * 70 Hz tic clock above must keep running across that. */
+ * video_wait_vsync() is the hardware-notes raster-boundary wait
+ * (platform/pcfx_tetsu_wait.S: pcfxTetsuWaitFrame, adapted from the 7up notes
+ * "Reading the Tetsu raster position and waiting for the next frame"). It
+ * waits for the counter to be on the LAST raster of the frame and then for it
+ * to leave that raster -- i.e. the wrap into the next frame -- so back-to-back
+ * calls pace one real field each and return on the LEADING edge of blanking.
+ * Note it is deliberately NOT bounded: it is the notes' exact loop, and the
+ * raster always advances while the VCE runs. video_wait_present_vsync() below
+ * keeps a bound (it only needs "somewhere in blanking", and a wedged VCE
+ * should stall it one frame, not wedge the game).
+ *
+ * Interrupts stay enabled -- these can wait up to a whole field and the 70 Hz
+ * tic clock above must keep running across that. */
 #define PCFX_VSYNC_SPIN_LIMIT 2000000u
 
 void video_wait_vsync(void)
 {
-    uint32_t spin = 0;
-    /* Wait out any blank already in progress, so this always returns on a
-     * LEADING edge and back-to-back calls pace one real field each. */
-    while (pcfx_in_vblank() && spin++ < PCFX_VSYNC_SPIN_LIMIT) { }
-    spin = 0;
-    while (!pcfx_in_vblank() && spin++ < PCFX_VSYNC_SPIN_LIMIT) { }
+    pcfx_tetsu_wait_frame();
 }
 
 void video_wait_present_vsync(void)
