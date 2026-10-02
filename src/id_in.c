@@ -411,7 +411,7 @@ boolean IN_CheckAck (void)
 	if (LastScan)
 		return true;
 
-    pad = WV_PollPad();
+    pad = WV_PollPad() & WV_PAD_BUTTONS;   /* switches are not presses */
 
     return pad != 0;
 }

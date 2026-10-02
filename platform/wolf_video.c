@@ -1359,7 +1359,7 @@ int WV_TitleShow(int steps)
 
     for (int step = 1; step <= steps; step++)
     {
-        if (WV_PollPad())
+        if (WV_PollPad() & WV_PAD_BUTTONS)
         {
             title_fade_step(WV_PALETTE_FADE_FULL);   /* snap straight to full */
             return 1;

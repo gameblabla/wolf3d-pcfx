@@ -184,6 +184,13 @@ void WV_SceneFrameTick(void);
 #define WV_PAD_MENU         0x0800u   /* JOY_RUN -- open/close menu (Esc)*/
 #define WV_PAD_MODE1        0x1000u   /* JOY_MODE1 switch -- autofire (id_in.c) */
 #define WV_PAD_MODE2        0x2000u   /* JOY_MODE2 switch -- diagnostics (WOLF_PCFX_DIAG builds only) */
+/* The two MODE bits are SWITCH POSITIONS on a real FX-PAD, not presses: with
+ * MODE 1 at B (autofire) they are set on every poll. Any "press anything to
+ * continue" test must look at the buttons only, or the title, the level
+ * stats and every IN_Ack() screen fall through at once on the console
+ * (seen on hardware with c5; Mednafen toggles the bits on a keypress, which
+ * hid it). */
+#define WV_PAD_BUTTONS      (WV_PAD_MODE1 - 1u)   /* every bit below the switches */
 /* NOTE (2026-10): the bit names above describe the ORIGINAL gameplay mapping
  * (I use, II fire, III next, IV/V strafe, VI prev). Gameplay functions are now
  * assigned per physical button in id_in.c's IN_UpdateVirtualKeyboard; the
