@@ -68,8 +68,8 @@
  *                         const unsigned char *texptr, int remaining,
  *                         int row_start, unsigned short *dst);
  *   void ScalePost_Blast(const unsigned short *src, int nwords);
- * ScalePost_Blast requires nwords to be a nonzero multiple of 8 (it is
- * viewheight/2 = 120).
+ * ScalePost_Blast accepts any nwords >= 1 (2026-10: span clearing passes
+ * the post's own pair count; it used to require a multiple of 8).
  * row_start MUST be odd (it is viewheight-1; viewheight is even).
  * v810-gcc ABI: first 4 int args in r6-r9, remaining args on the stack
  * (0[sp], 4[sp], 8[sp]). Return value (scratch, unused by the caller) in
@@ -124,11 +124,41 @@ _ScalePost_Build:
 	mov	r10, r17
 	sub	r6, r17			/* n1 = row_start - botrow  (bytes)      */
 	shr	1, r17			/* full zero WORDS in the bottom fill    */
+	add	1, r10
+	add	r16, r10		/* r10 = dst + 2*((row_start+1)/2): one past
+					   the column's last word. Every exit fills
+					   up to it (span clearing, 2026-10). */
 	mov	r0, r19			/* phase 0: texture section after fill   */
 	br	.Lfill			/* bottom fill; if botrow is EVEN, n1 is
 					   odd and the dropped half-word is the
 					   pending zero low byte at row botrow+1
 					   (r18 is loaded with 0 at .Ltex_entry) */
+
+/* int ScalePost_BuildSpan(int botrow, int toprow, int ywcount, int yd,
+ *                         const unsigned char *texptr, int remaining,
+ *                         unsigned short *dst)
+ * Span-clearing variant (src/wl_draw.c, ScalePost_DrawCached): emits ONLY the
+ * pair words the post itself covers, (botrow>>1) - (toprow>>1) + 1 of them,
+ * into KRAM (cursor pre-seeked to pair word botrow>>1, increment -1) and the
+ * RAM buffer. No bottom or top zero fill: the caller zeroes just the pairs
+ * the previous contents of the column covered outside this post. The texel
+ * stepper and its edge handling are the shared code below, byte for byte;
+ * the texture-exhausted exits zero-fill the rest of the SPAN (up to r10)
+ * instead of the rest of the column. Requires botrow >= toprow. */
+	.global	_ScalePost_BuildSpan
+_ScalePost_BuildSpan:
+	ld.w	0[sp], r11		/* r11 = texptr                          */
+	ld.w	4[sp], r12		/* r12 = remaining                       */
+	ld.w	8[sp], r16		/* r16 = dst (RAM word buffer)           */
+	mov	r6, r10
+	shr	1, r10			/* botrow>>1                             */
+	mov	r7, r17
+	shr	1, r17			/* toprow>>1                             */
+	sub	r17, r10
+	add	1, r10			/* words in the span                     */
+	add	r10, r10
+	add	r16, r10		/* r10 = dst + 2*words (end pointer)     */
+	br	.Ltex_entry
 
 	/* ---- shared zero-WORD fill: ONE copy, entered three times by branch
 	 * (not call). r17 = word count, unrolled 8x. ---- */
@@ -292,8 +322,10 @@ _ScalePost_Build:
 	add	2, r16
 
 .Lwall_complete:
-	mov	r7, r17
-	shr	1, r17
+	mov	r10, r17
+	sub	r16, r17		/* bytes left to the end pointer         */
+	shr	1, r17			/* = words of top fill (toprow>>1 in the
+					   full column, 0 in a span)             */
 	mov	1, r19
 	br	.Lfill
 
@@ -309,9 +341,9 @@ _ScalePost_Build:
 	add	2, r16
 	add	-1, r6
 .Lzero_fresh:
-	mov	r6, r17
-	add	r7, r17
-	shr	1, r17
+	mov	r10, r17
+	sub	r16, r17		/* texture exhausted: zero whatever is   */
+	shr	1, r17			/* left up to the end pointer            */
 	mov	1, r19
 	br	.Lfill
 
@@ -357,6 +389,8 @@ _ScalePost_Blast:
 	 * from 8 port transactions to 4 stores.
 	 */
 	movhi	0xBC00, r0, r10		/* r10 = KRAM direct-write window       */
+	cmp	8, r7
+	blt	.Lblast_tail
 .Lblast:
 	ld.w	0[r6], r8
 	st.w	r8, 0[r10]
@@ -369,5 +403,18 @@ _ScalePost_Blast:
 	addi	16, r6, r6		/* NOT `add 16,r6` -- 5-bit signed imm,
 					 * see the fill loop's note above       */
 	add	-8, r7
-	bgt	.Lblast
+	cmp	8, r7
+	bge	.Lblast
+	/* 2026-10 span clearing: nwords is now any count >= 1 (a post's own
+	 * pair words, not the whole column). The 0..7 remaining words go one
+	 * at a time through the port. */
+.Lblast_tail:
+	cmp	0, r7
+	ble	.Lblast_done
+	ld.h	0[r6], r8
+	out.h	r8, 0x604[r0]
+	add	2, r6
+	add	-1, r7
+	br	.Lblast_tail
+.Lblast_done:
 	jmp	[r31]

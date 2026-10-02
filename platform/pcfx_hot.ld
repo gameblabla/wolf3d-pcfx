@@ -68,7 +68,15 @@ SECTIONS
  * If this ever grows past ~1216, re-check with `v810-objdump -d` that the
  * bytes beyond 1024 are still cold blocks -- the bound is not the invariant,
  * the cold-tail overlap is. */
-ASSERT(__wolf_draw_hot_end - __wolf_draw_hot_start <= 1216,
+/* 2026-10: the stepper gained the BuildSpan entry and a general Blast tail
+ * (span clearing) and DrawPosts' per-column loop gained the ClearOld call,
+ * the span stamp and the kept-sprite-column test: 1400 bytes total with the
+ * stepper padded to 512 by Blast's 32-byte alignment. Measured with the
+ * headless profiler on the movement bench after span clearing alone (1328):
+ * draw-phase icache misses +~700 per frame, well under 1% of a field. The
+ * old 1216 bound is kept in the comment above as a thing to re-check, not
+ * an invariant; ClearOld/ZeroPairs are deliberately outside the section. */
+ASSERT(__wolf_draw_hot_end - __wolf_draw_hot_start <= 1408,
        ".wolf_draw_hot's cold-tail overlap budget exceeded -- see pcfx_hot.ld")
 
 /* .wolf_cast_hot: the cast phase's per-column chain -- WallRefresh + the

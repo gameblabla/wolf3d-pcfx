@@ -17,6 +17,7 @@
 
 #include "wl_def.h"
 #include "wolf_video.h"
+#include "pcfx_present.h"
 
 /*
 =============================================================================
@@ -151,14 +152,37 @@ static void IN_UpdateVirtualKeyboard (unsigned pad)
     Keyboard[sc_LeftArrow]  = (pad & WV_PAD_LEFT)  != 0;
     Keyboard[sc_RightArrow] = (pad & WV_PAD_RIGHT) != 0;
 
-    /* gameplay action buttons (buttonscan[] scancodes). */
-    Keyboard[sc_Control]    = (pad & WV_PAD_FIRE)         != 0;  /* bt_attack      */
-    Keyboard[sc_Space]      = (pad & WV_PAD_USE)          != 0;  /* bt_use         */
-    Keyboard[sc_LShift]     = (pad & WV_PAD_RUN)          != 0;  /* bt_run         */
-    Keyboard[sc_Z]          = (pad & WV_PAD_STRAFE_LEFT)  != 0;  /* bt_strafeleft  */
-    Keyboard[sc_X]          = (pad & WV_PAD_STRAFE_RIGHT) != 0;  /* bt_straferight */
-    Keyboard[sc_E]          = (pad & WV_PAD_WEAPON_NEXT)  != 0;  /* bt_nextweapon  */
-    Keyboard[sc_Q]          = (pad & WV_PAD_WEAPON_PREV)  != 0;  /* bt_prevweapon  */
+    /* gameplay action buttons (buttonscan[] scancodes).
+     * 2026-10 layout, by physical FX-PAD button (the WV_PAD_* names are the
+     * old functions, see wolf_video.h). The pad is
+     *      top row     IV   V   VI
+     *      bottom row  III  II  I
+     *      I   fire                 IV  previous weapon
+     *      II  use / open door      V   strafe left
+     *      III next weapon          VI  strafe right
+     *      SELECT run (hold), RUN menu, MODE 1 switch = autofire.
+     * The menus are unchanged: I confirms (sc_Space), II backs out
+     * (ci.button0 from IN_ReadControl). */
+    {
+        int fire = (pad & WV_PAD_USE) != 0;                       /* I  */
+        if (fire && (pad & WV_PAD_MODE1))
+        {
+            /* Autofire: with MODE 1 on, a held fire button is presented to
+             * the game as pressed for two tics and released for two, so
+             * single-shot weapons retrigger as fast as their animation
+             * allows. Keyed to the tic clock, not to this call, because
+             * IN_ProcessEvents can run more than once per frame. */
+            fire = ((pcfx_get_tics() >> 1) & 1) != 0;
+        }
+        Keyboard[sc_Control] = fire;                              /* bt_attack      */
+    }
+    Keyboard[sc_F]          = (pad & WV_PAD_FIRE)         != 0;  /* II  bt_use (buttonscan set in IN_Startup) */
+    Keyboard[sc_Space]      = (pad & WV_PAD_USE)          != 0;  /* I   menu confirm, as before */
+    Keyboard[sc_LShift]     = (pad & WV_PAD_RUN)          != 0;  /* SELECT bt_run  */
+    Keyboard[sc_E]          = (pad & WV_PAD_WEAPON_NEXT)  != 0;  /* III bt_nextweapon  */
+    Keyboard[sc_Q]          = (pad & WV_PAD_STRAFE_LEFT)  != 0;  /* IV  bt_prevweapon  */
+    Keyboard[sc_Z]          = (pad & WV_PAD_STRAFE_RIGHT) != 0;  /* V   bt_strafeleft  */
+    Keyboard[sc_X]          = (pad & WV_PAD_WEAPON_PREV)  != 0;  /* VI  bt_straferight */
 
     /* menu/UI: FIRE (Button II) also confirms, MENU (pad RUN) opens/backs out.
      * The menu layer itself overrides FIRE to back (ci.button0 in the back check
@@ -182,7 +206,19 @@ void IN_ProcessEvents (void)
 void IN_WaitEvent (void)
 {
     /* PC-FX presentation is vsync-locked; there's nothing to block on
-     * beyond the next poll, so this is just an alias for ProcessEvents. */
+     * beyond the next poll, so this is mostly an alias for ProcessEvents.
+     *
+     * The one thing that DOES need servicing here: pcfx_present_tick()'s
+     * per-field RAINBOW re-arm (see pcfx_present.h). IN_Ack() (the pause
+     * menu, message boxes, ...) blocks in a tight IN_WaitAndProcessEvents
+     * loop with no redraw, so without a poll here the HuC6271 floor/ceiling
+     * decoder goes un-armed for every field the wait lasts -- from a single
+     * held button press to however long the player leaves the game paused.
+     * Static screens (title/menu/loading) don't have this problem because
+     * their own idle loops call VW_UpdateScreen every iteration, which polls
+     * as a side effect; IN_Ack's loop never redraws, so it needs the poll
+     * explicit here instead. Cheap: one flag load when nothing is pending. */
+    pcfx_present_tick ();
     IN_ProcessEvents ();
 }
 
@@ -217,6 +253,9 @@ void IN_Startup(void)
     buttonscan[bt_prevweapon] = sc_Q;
     buttonscan[bt_strafeleft]  = sc_Z;
     buttonscan[bt_straferight] = sc_X;
+    /* 2026-10: gameplay "use" moved off sc_Space so that button II can open
+     * doors while sc_Space (button I) stays the menus' confirm key. */
+    buttonscan[bt_use]         = sc_F;
 
     IN_Started = true;
 }

@@ -146,6 +146,56 @@ void ScaleLine (int16_t x, int16_t toppix, fixed fracstep, byte *linesrc, byte *
 ===================
 */
 
+/* The screen columns ScaleShape would draw for this sprite, with the shape
+ * column used on each: records SPRSIG(shape, column, height) into sig[x], or
+ * SPRSIG_MULTI when another sprite already claimed the column. Same loop and
+ * same occlusion test as ScaleShape below, nothing drawn. (wl_draw.c's
+ * SpriteSigPass, before DrawPosts.) */
+void ScaleShapeColumns (int xcenter, int shapenum, int height, uint32_t *sig)
+{
+    int         i;
+    compshape_t *shape;
+    int16_t     scale;
+    int16_t     x1,x2,actx;
+    fixed       frac,fracstep;
+
+    scale = height >> 3;
+    if (!scale)
+        return;
+
+    shape = (compshape_t *)PM_GetSpritePage(shapenum);
+
+    fracstep = FixedDiv(scale,TEXTURESIZE/2);
+    frac = shape->leftpix * fracstep;
+    actx = xcenter - scale;
+    x2 = (frac >> FRACBITS) + actx;
+
+    for (i = shape->leftpix; i <= shape->rightpix; i++)
+    {
+        x1 = x2;
+        if (x1 >= viewwidth)
+            break;
+        frac += fracstep;
+        x2 = (frac >> FRACBITS) + actx;
+        if (x2 < 0)
+            continue;
+        if (x1 < 0)
+            x1 = 0;
+        if (x2 > viewwidth)
+            x2 = viewwidth;
+        while (x1 < x2)
+        {
+            if (wallheight[x1] < height)
+            {
+                uint32_t v = ((unsigned)shapenum < 1024u && (unsigned)height < 8192u)
+                           ? SPRSIG(shapenum, i, height) : SPRSIG_MULTI;
+                sig[x1] = (sig[x1] == SPRSIG_NONE) ? v : SPRSIG_MULTI;
+            }
+            x1++;
+        }
+    }
+}
+
 void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags)
 {
     int         i;
@@ -209,11 +259,13 @@ void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags)
              * stream is open. */
             pcfx_present_tick_column((unsigned)x1);
 
-            if (wallheight[x1] < height)
+            if (wallheight[x1] < height && !SpriteColumnKept(x1))
             {
                 linecmds = &linesrc[shape->dataofs[i - shape->leftpix]];
 
-                WallCacheMarkSpriteColumn(x1);
+                /* Sprite rows are [toppix, toppix + 2*scale - 1]: 64 texels
+                 * at fracstep = scale/32 rows each (ScaleLine clips). */
+                WallCacheMarkSpriteColumn(x1, toppix, toppix + 2 * scale - 1);
                 ScaleLine (x1,toppix,fracstep,linesrc,linecmds,curshades);
             }
 
@@ -378,7 +430,7 @@ void Scale3DShape (visobj_t *sprite, int x1, int x2, fixed ny1, fixed ny2, fixed
 
                 linecmds = &linesrc[shape->dataofs[i]];
 
-                WallCacheMarkSpriteColumn(slinex);
+                WallCacheMarkSpriteColumn(slinex, toppix, toppix + 2 * scale1 - 1);
                 ScaleLine (slinex,toppix,fracstep,linesrc,linecmds,curshades);
             }
         }

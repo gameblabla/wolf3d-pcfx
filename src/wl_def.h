@@ -1269,7 +1269,12 @@ typedef struct
 void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags);
 void SimpleScaleShape (int xcenter, int shapenum, int height);
 void WallCacheInvalidate (void);
-void WallCacheMarkSpriteColumn (int x);
+void WallCacheMarkSpriteColumn (int x, int toprow, int botrow);
+int  SpriteColumnKept (int x);           /* wl_draw.c: column's sprite pixels are already right */
+void ScaleShapeColumns (int xcenter, int shapenum, int height, uint32_t *sig);  /* wl_scale.c */
+#define SPRSIG_NONE   0u
+#define SPRSIG_MULTI  0xFFFFFFFFu
+#define SPRSIG(shape, col, h) ((1u << 30) | ((uint32_t)(shape) << 19) | ((uint32_t)(col) << 13) | ((uint32_t)(h) & 0x1FFFu))
 #ifdef USE_DIR3DSPR
 void Transform3DShape (visobj_t *sprite);
 #endif

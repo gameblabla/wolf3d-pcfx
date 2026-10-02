@@ -600,13 +600,20 @@ void WV_RainbowSetCeiling(int ceil_idx, int floor_idx)
     upload_rainbow_palette();
 }
 
-/* See wolf_video.h. Force-reupload the RAINBOW palette and re-arm the
- * hardware decoder.  Used after resuming from a blocking wait (e.g. the
- * in-game pause handler's IN_Ack()) that skipped per-field re-arm polls. */
+/* See wolf_video.h. Force-reupload the RAINBOW palette and clear the
+ * per-field re-arm gate so the next safe poll (inside [248,261], from
+ * pcfx_present_poll_body) re-arms the hardware decoder.  Used after
+ * resuming from a blocking wait (e.g. the in-game pause handler's
+ * IN_Ack()) that skipped per-field re-arm polls.
+ *
+ * NOT calling rainbow_rearm() directly here: the decoder may be mid-
+ * decode at an arbitrary raster position, and stopping it outside the
+ * [248,261] window corrupts its internal block/busy state, leaving the
+ * layer blank or garbage for several fields (confirmed on pcfxemu). */
 void WV_RainbowRefresh(void)
 {
     upload_rainbow_palette();
-    rainbow_rearm();
+    s_rb_armed_field = 0;
 }
 
 /* See wolf_video.h. Blacks out RAINBOW *and* the main 0..255 KING palette
@@ -1400,6 +1407,7 @@ void WV_BeginFrame(void)
         s_static_active = 0;
         s_back_page = (s_display_buf + 1) % 3;
         g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
+        KingClear();
     }
     s_gameplay_frame = 1;
 
@@ -1526,5 +1534,6 @@ unsigned WV_PollPad(void)
     if (raw & JOY_VI)     m |= WV_PAD_WEAPON_PREV;  /* Z */
     if (raw & JOY_SELECT) m |= WV_PAD_RUN;
     if (raw & JOY_RUN)    m |= WV_PAD_MENU;
+    if (raw & JOY_MODE1)  m |= WV_PAD_MODE1;
     return m;
 }

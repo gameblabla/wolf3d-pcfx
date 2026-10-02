@@ -5,6 +5,9 @@
 #include "wl_shade.h"
 #include "wolf_video.h"
 
+extern void CeilFloorPrepareFrame (void);
+extern void KingClear (void);
+
 /*
 =============================================================================
 
@@ -658,6 +661,8 @@ void CheckKeys (void)
         VWB_DrawPic (16 * 8, 80 - 2 * 8, PAUSEDPIC);
         VW_UpdateScreen();
         IN_Ack ();
+        KingClear ();
+        CeilFloorPrepareFrame ();
         WV_RainbowRefresh ();
         Paused = false;
         ContinueMusic(lastoffs);
@@ -699,6 +704,23 @@ void CheckKeys (void)
         VW_FadeOut();
         if(viewsize != 21)
             DrawPlayScreen ();
+
+        /* Resuming gameplay after the in-game menu: the VW_FadeOut() above
+         * pulled RAINBOW down to black right along with the KING palette
+         * (WV_FadeTo's darkening branch takes both), but WV_FadeTo's
+         * BRIGHTENING branch deliberately never brings RAINBOW back up --
+         * only WV_SceneFadeIn does (see WV_FadeTo's comment in wolf_video.c).
+         * Leaving screenfaded set here would let PlayLoop's own `if
+         * (screenfaded) VW_FadeIn()` re-light the KING palette next loop
+         * and strand the floor/ceiling at black forever, since nothing else
+         * on this path ever calls WV_SceneFadeIn. Mirror GameLoop's
+         * level-start transition instead: arm the same gradual ramp (it
+         * brings both layers up together, per drawn frame) and clear
+         * screenfaded so PlayLoop's blocking fade-in is skipped in favor of
+         * this one -- same pattern as wl_game.c's WV_SceneFadeIn (30) call. */
+        WV_SceneFadeIn (30);
+        screenfaded = false;
+
         if (!startgame && !loadedgame)
             ContinueMusic (lastoffs);
         if (loadedgame)

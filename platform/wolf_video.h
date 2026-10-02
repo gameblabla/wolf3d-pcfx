@@ -174,6 +174,11 @@ void WV_SceneFrameTick(void);
 #define WV_PAD_STRAFE_RIGHT 0x0200u   /* JOY_V   -- strafe right        */
 #define WV_PAD_WEAPON_PREV  0x0400u   /* JOY_VI  -- prev weapon         */
 #define WV_PAD_MENU         0x0800u   /* JOY_RUN -- open/close menu (Esc)*/
+#define WV_PAD_MODE1        0x1000u   /* JOY_MODE1 switch -- autofire (id_in.c) */
+/* NOTE (2026-10): the bit names above describe the ORIGINAL gameplay mapping
+ * (I use, II fire, III next, IV/V strafe, VI prev). Gameplay functions are now
+ * assigned per physical button in id_in.c's IN_UpdateVirtualKeyboard; the
+ * menus still read WV_PAD_USE (I) as confirm and WV_PAD_FIRE (II) as back. */
 
 /* Returns the WV_PAD_* bitmask of currently held buttons. */
 unsigned WV_PollPad(void);

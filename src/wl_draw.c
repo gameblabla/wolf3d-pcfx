@@ -39,7 +39,11 @@ visobj_t vislist[MAXVISABLE];
 
 int32_t    lasttimecount;
 int32_t    frameon;
+#ifdef WOLF_PCFX_FPS_ONSCREEN
+boolean fpscounter = true;     /* hardware test builds: counter on from boot */
+#else
 boolean fpscounter;
+#endif
 
 int fps_frames=0, fps_time=0, fps=0;
 
@@ -540,6 +544,12 @@ static inline fixed WallFixedMul(fixed a, fixed b)
 extern int  ScalePost_Build(int botrow, int toprow, int ywcount, int yd,
                              const byte *texptr, int remaining, int row_start,
                              uint16_t *dst);
+/* Span-clearing variant (2026-10): emits only the post's own pair words,
+ * (botrow>>1)-(toprow>>1)+1 of them, cursor pre-seeked to pair botrow>>1.
+ * No bottom/top zero fill -- see ScalePost_DrawCached. */
+extern int  ScalePost_BuildSpan(int botrow, int toprow, int ywcount, int yd,
+                                 const byte *texptr, int remaining,
+                                 uint16_t *dst);
 extern void ScalePost_Blast(const uint16_t *src, int nwords);
 
 /* One rendered column, in emission order. viewheight/2 words (120 at
@@ -575,13 +585,51 @@ static uint16_t s_postbuf[WV_SCREEN_HEIGHT / 2] __attribute__((aligned(4)));
 /* (v810-gcc defaults structs to byte alignment and then open-codes every
  * member access as four ld.b/st.b plus shifts -- confirmed by objdump. The
  * explicit aligned(4) is what makes these single ld.w/st.w.) */
+/* SPAN CLEARING (2026-10). A redrawn column used to be rewritten in full:
+ * viewheight/2 pair words, of which the wall post is typically a third and
+ * the rest is zero fill over pairs that were already zero. The KING KRAM
+ * port is the console's bottleneck (an out.h costs ~8 cycles against ~3 for
+ * a RAM store, and the emulator charges almost nothing for either, which is
+ * why this shows on hardware and not under pcfxemu/Mednafen). So the stamp
+ * now also remembers WHICH pair words of the column are non-zero on that
+ * physical page, and a redraw zeroes only the pairs the previous contents
+ * covered that the new post does not, then writes the post's own pairs
+ * (ScalePost_BuildSpan / Blast with the span's count).
+ *
+ *   stamp bit 0       valid
+ *         bit 1       sprite dirty (a sprite was overlaid; forces a redraw)
+ *         bits 2..8   first non-zero pair word of the column (top)
+ *         bits 9..15  last non-zero pair word (bottom)
+ *         bits 16..31 projected wall height, as before
+ * Pair word k holds rows 2k (high byte) and 2k+1 (low byte); k = 0 is the
+ * top of the view; 7 bits cover viewheight/2 = 104 pairs. A fresh post
+ * stores its own [toprow>>1, botrow>>1]; WallCacheMarkSpriteColumn widens
+ * the range to include the sprite's clipped rows as the sprite drawer
+ * touches the column. An invalid entry (bit 0 clear: never drawn, or the
+ * cache was invalidated) means the whole column. WALLCACHE_EXT_EMPTY
+ * (first > last) marks a column holding no pixels at all.
+ *
+ * The equality test is unchanged in spirit: for an identical post the
+ * first/last pair words are the same function of height and centery, so
+ * the whole-word compare against WALLCACHE_STAMP(h, first, last) still
+ * matches exactly when it used to, and a dirty column never matches.
+ *
+ * A range that is too small would leave stale pixels -- the frame-hash
+ * comparison against the full-rewrite renderer (notes with this change) is
+ * what guards that; a range that is too large only costs writes. The record
+ * stays 8 bytes: RAM is full (safe_malloc failed with a 16-byte record). */
 typedef struct {
     const byte *source;
     uint32_t    stamp;
 } __attribute__((aligned(4))) wallcache_ent_t;
 
-#define WALLCACHE_STAMP(h) (((uint32_t)(uint16_t)(h) << 16) | 1u)
-#define WALLCACHE_DIRTY_BIT 2u
+#define WALLCACHE_STAMP(h, first, last) \
+    (((uint32_t)(uint16_t)(h) << 16) | ((uint32_t)(last) << 9) | ((uint32_t)(first) << 2) | 1u)
+#define WALLCACHE_DIRTY_BIT  2u
+#define WALLCACHE_EXT_FIRST(st) (((st) >> 2) & 0x7fu)
+#define WALLCACHE_EXT_LAST(st)  (((st) >> 9) & 0x7fu)
+#define WALLCACHE_EXT_EMPTY_FIRST 0x7fu       /* first > last: holds nothing */
+#define WALLCACHE_EXT_EMPTY_LAST  0u
 
 static wallcache_ent_t s_wallcache[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
 
@@ -592,15 +640,132 @@ static unsigned WallCachePage(void)
     return (unsigned)(g_pcfx_fb_base / KFB_PAGE_WORDS);
 }
 
+/* ---------------------------------------------------------------------------
+ * STATIC-FRAME WORK (2026-10). On the console a frame with the camera still
+ * and nothing in view measured ~25 ms (the cast of 256 rays plus logic), and
+ * the same still frame with one dead guard in view ~45 ms (its sprite and the
+ * wall columns under it are rebuilt every frame). Both are removable without
+ * changing a pixel:
+ *
+ *  1. CAST REUSE. The ray cast depends only on the view position/angle, the
+ *     door positions and the pushwall state. When none of those changed since
+ *     the previous frame, the previous frame's post list, wallheight[] and
+ *     spotvis[] are exactly what the cast would produce again, so the trace
+ *     loop and OpenPosts are skipped and DrawPosts runs on the kept list.
+ *
+ *  2. SPRITE COLUMN REUSE. A sprite column's pixels depend only on the shape,
+ *     the shape column and the projected height. Each physical page remembers
+ *     what sprite composition each screen column held when it was last shown
+ *     (s_sprite.prev). Before DrawPosts, the frame's visible sprites are run
+ *     through the same column loop as ScaleShape to produce this frame's
+ *     composition per column (s_sprite.cur); a column whose composition is
+ *     identical, whose wall post is identical, and that nothing else redraws
+ *     this frame, is left alone by both DrawPosts and the sprite drawer. A
+ *     column with two or more sprites on it is marked "multi" and always
+ *     redrawn, so composition order never matters. The key is the exact
+ *     (shape, column, height) triple, not a hash: no false matches.
+ *
+ * RAM: 3.7 KB separate the heap from the stack in this build, so these
+ * tables (4.5 KB) are carved from the tail of id_vl.c's debug/automap scratch
+ * plane (screenBuffer, 60 KB, used only by wl_debug.c's automap/shape viewer,
+ * which presents through the static-screen path and therefore passes through
+ * WallCacheInvalidate(), which resets everything here). Move them to their own
+ * storage if that buffer ever goes away. */
+typedef struct {
+    uint32_t prev[KFB_NUM_BUFS][WV_SCREEN_WIDTH]; /* composition when the page was last shown */
+    uint32_t cur[WV_SCREEN_WIDTH];                 /* composition this frame             */
+    byte     keep[WV_SCREEN_WIDTH];                /* 1: column may be left as it is     */
+    byte     order[MAXVISABLE];                    /* vislist indices, far to near       */
+    byte     taken[MAXVISABLE];                    /* selection scratch                  */
+} spritecache_t;
+
+#define SPRITECACHE_BYTES  ((sizeof(spritecache_t) + 15u) & ~15u)
+
+static spritecache_t *s_sprite;        /* set up by SpriteCacheInit()         */
+static int            s_cast_reuse;    /* this frame reuses the previous cast  */
+static int            s_sprite_n;      /* visible sprites this frame          */
+
+int SpriteColumnKept(int x)
+{
+    return s_sprite->keep[x];
+}
+
+static void SpriteCacheInit(void)
+{
+    if (!s_sprite)
+    {
+        /* The scratch plane is a plain byte array with no alignment guarantee
+         * (it links at an odd address in this build); the tables are words. */
+        uintptr_t tail = (uintptr_t)(screenBuffer + KFB_ROW_WORDS * WV_SCREEN_HEIGHT) - SPRITECACHE_BYTES - 16u;
+        s_sprite = (spritecache_t *)((tail + 15u) & ~(uintptr_t)15u);
+    }
+}
+
+/* Cast key of the previous frame; a changed key means the cast must run. */
+static struct {
+    fixed    viewx, viewy;
+    int      viewangle;
+    uint32_t doors;
+    uint32_t pwall;
+    int      valid;
+} s_castkey;
+
 void WallCacheInvalidate(void)
 {
     memset(s_wallcache, 0, sizeof(s_wallcache));
+    s_castkey.valid = 0;
+    SpriteCacheInit();
+    memset(s_sprite->prev, 0, sizeof(s_sprite->prev));
 }
 
-void WallCacheMarkSpriteColumn(int x)
+/* Returns nonzero when the view geometry is identical to the previous frame's,
+ * so the cast can be skipped. Updates the key either way. */
+static int CastUnchanged(void)
 {
-    if ((unsigned)x < WV_SCREEN_WIDTH)
-        s_wallcache[WallCachePage()][x].stamp |= WALLCACHE_DIRTY_BIT;
+    uint32_t doors = 0, pwall;
+    int      i, same;
+
+    for (i = 0; i < doornum; i++)
+        doors += (uint32_t)doorobjlist[i].position * (uint32_t)(i + 1);
+    pwall = ((uint32_t)pwallstate << 16) ^ ((uint32_t)pwallpos << 8) ^ ((uint32_t)pwallx << 24)
+          ^ ((uint32_t)pwally << 2) ^ pwalldir;
+
+    same = s_castkey.valid && s_castkey.viewx == viewx && s_castkey.viewy == viewy
+        && s_castkey.viewangle == viewangle && s_castkey.doors == doors && s_castkey.pwall == pwall;
+
+    s_castkey.viewx = viewx;  s_castkey.viewy = viewy;  s_castkey.viewangle = viewangle;
+    s_castkey.doors = doors;  s_castkey.pwall = pwall;  s_castkey.valid = 1;
+    return same;
+}
+
+/* Called once per screen column a sprite draws into, with the sprite's
+ * UNCLIPPED row range [toprow, botrow] (ScaleLine clips to the view; the
+ * range is clipped the same way here). Sets the sprite-dirty bit exactly as
+ * before and widens the entry's non-zero pair range to cover the sprite. */
+void WallCacheMarkSpriteColumn(int x, int toprow, int botrow)
+{
+    wallcache_ent_t *ent;
+    uint32_t st;
+    unsigned first, last;
+
+    if ((unsigned)x >= WV_SCREEN_WIDTH)
+        return;
+    if (toprow < 0) toprow = 0;
+    if (botrow > viewheight - 1) botrow = viewheight - 1;
+    if (botrow < toprow)
+        return;                       /* entirely off the view: nothing drawn */
+
+    ent = &s_wallcache[WallCachePage()][x];
+    st  = ent->stamp;
+    if (st & 1u)                      /* known contents: widen the range */
+    {
+        first = (unsigned)toprow >> 1;
+        last  = (unsigned)botrow >> 1;
+        if (WALLCACHE_EXT_FIRST(st) < first) first = WALLCACHE_EXT_FIRST(st);
+        if (WALLCACHE_EXT_LAST(st)  > last)  last  = WALLCACHE_EXT_LAST(st);
+        st = (st & ~0xfffcu) | (last << 9) | (first << 2);
+    }                                 /* unknown stays unknown (whole column) */
+    ent->stamp = st | WALLCACHE_DIRTY_BIT;
 }
 
 #ifdef WALLCACHE_VERIFY
@@ -667,19 +832,81 @@ static __attribute__((noinline)) uint32_t ScalePostClipTall(int ywcount, int yd,
 
 /* Inlined into DrawPosts (via ScalePost) -- see DrawPosts' header comment for
  * why the whole draw phase is one function in one <= 1 KB hot section. */
+/* Zero pair words [first, last] of the column whose pair 0 is at `col0`.
+ * One cursor seek plus the words; pairs go through the 32-bit window (two
+ * KRAM words per store), a last odd word through the port. */
+static inline __attribute__((always_inline)) void ScalePost_ZeroPairs(
+    uint32_t col0, unsigned first, unsigned last)
+{
+    volatile uint32_t *const win = (volatile uint32_t *)0xBC000000u;
+    int n = (int)(last - first) + 1;
+
+    FB_at(col0 + last, -1);
+    for (; n >= 2; n -= 2)
+        *win = 0;
+    if (n > 0)
+        FB_put(0);
+}
+
+/* Span clearing, the per-redrawn-column part that is NOT the post itself:
+ * zero the pair words this physical column held before (from its old stamp)
+ * that the new post will not cover. Out of line and OUT of .wolf_draw_hot
+ * on purpose: it is one call per redrawn column, and keeping it in the hot
+ * cluster blew the draw phase's 1 KB icache budget (platform/pcfx_hot.ld).
+ * Only columns that actually changed get here. */
+static __attribute__((noinline)) void ScalePost_ClearOld(uint32_t oldstamp,
+                                                          uint32_t col0,
+                                                          uint32_t newstamp,
+                                                          unsigned lastpair)
+{
+    const unsigned nfirst = WALLCACHE_EXT_FIRST(newstamp);
+    const unsigned nlast  = WALLCACHE_EXT_LAST(newstamp);
+    unsigned ofirst, olast;
+
+    if (!(oldstamp & 1u))
+    {
+        ofirst = 0;                      /* never drawn / invalidated:  */
+        olast  = lastpair;               /* assume the whole column     */
+    }
+    else
+    {
+        ofirst = WALLCACHE_EXT_FIRST(oldstamp);
+        olast  = WALLCACHE_EXT_LAST(oldstamp);
+        if (ofirst > olast)
+            return;                      /* held nothing */
+    }
+    if (nfirst > nlast)                           /* new post is empty */
+    {
+        ScalePost_ZeroPairs(col0, ofirst, olast);
+        return;
+    }
+    if (olast > nlast)                            /* below the post */
+        ScalePost_ZeroPairs(col0, (ofirst > nlast + 1u) ? ofirst : nlast + 1u, olast);
+    if (ofirst < nfirst)                          /* above the post */
+        ScalePost_ZeroPairs(col0, ofirst, (olast < nfirst - 1u) ? olast : nfirst - 1u);
+}
+
 static inline __attribute__((always_inline)) void ScalePost_DrawCached(
     wallcache_ent_t *pagecache, uint32_t fbbase,
     int px, int pw, const byte *src, int16_t height,
     int botrow, int toprow, int ywcount, int yd, int yw, int row)
 {
-    const int nwords = (row + 1) >> 1;
-    const uint32_t stamp = WALLCACHE_STAMP(height);
+    const unsigned lastpair = (unsigned)row >> 1;      /* row = viewheight-1 */
     wallcache_ent_t *ent = pagecache + px;
-    uint32_t addr = fbbase + FB_XOFFSET(px) + ((unsigned)row >> 1);
+    uint32_t col0 = fbbase + FB_XOFFSET(px);           /* pair word 0 of px  */
+    /* The post's own pair range. A degenerate post (botrow < toprow, from a
+     * height under 8) draws nothing: everything the column held is zeroed
+     * and the entry remembers it as empty. */
+    const int      empty  = (botrow < toprow);
+    const unsigned nfirst = empty ? WALLCACHE_EXT_EMPTY_FIRST : ((unsigned)toprow >> 1);
+    const unsigned nlast  = empty ? WALLCACHE_EXT_EMPTY_LAST  : ((unsigned)botrow >> 1);
+    const uint32_t stamp  = WALLCACHE_STAMP(height, nfirst, nlast);
+    const int      nwords = (int)(nlast - nfirst) + 1;
+    byte *const    keep   = s_sprite->keep;
     int built = 0;
     int i;
 
-    for (i = 0; i < pw; i++, ent++, addr += KFB_ROW_WORDS)
+    for (i = 0; i < pw; i++, ent++, col0 += KFB_ROW_WORDS)
     {
         int changed = (ent->source != src) | (ent->stamp != stamp);
 
@@ -696,14 +923,30 @@ static inline __attribute__((always_inline)) void ScalePost_DrawCached(
             continue;
         }
 
-        ent->source = src;
-        ent->stamp = stamp;   /* also clears the sprite-dirty bit */
+        /* A sprite column whose sprite composition is unchanged this frame
+         * (keep[] from SpriteSigPass) over an unchanged wall post (same
+         * texture, same height; the stamp's range and dirty bits differ by
+         * design) already holds the right pixels: leave it, and leave its
+         * stamp, so the sprite drawer skips it too. */
+        if ((ent->stamp & WALLCACHE_DIRTY_BIT) && keep[px + i]
+            && ent->source == src && !((ent->stamp ^ stamp) & 0xFFFF0001u))
+            continue;
+        keep[px + i] = 0;             /* redrawn: the sprite must be drawn again */
 
-        FB_at(addr, -1);
+        /* Zero what the previous contents covered outside the new post,
+         * then stamp the entry (also clears the sprite bit). */
+        ScalePost_ClearOld(ent->stamp, col0, stamp, lastpair);
+        ent->source = src;
+        ent->stamp  = stamp;
+        if (empty)
+            continue;
+
+        /* The post itself: pairs nlast down to nfirst, nothing else. */
+        FB_at(col0 + nlast, -1);
         if (!built)
         {
-            ScalePost_Build(botrow, toprow, ywcount, yd, src + yw,
-                            yw + 1, row, s_postbuf);
+            ScalePost_BuildSpan(botrow, toprow, ywcount, yd, src + yw,
+                                yw + 1, s_postbuf);
             built = 1;
         }
         else
@@ -1590,18 +1833,24 @@ void DrawScaleds (void)
     }
 
 //
-// draw from back to front
+// order from back to front (the same farthest-first selection the draw loop
+// used to do in place; the order is kept so SpriteSigPass and DrawSprites
+// walk the same sequence)
 //
     numvisable = (int) (visptr-&vislist[0]);
+    s_sprite_n = 0;
 
     if (!numvisable)
         return;                                                                 // no visable objects
 
+    memset(s_sprite->taken, 0, (size_t)numvisable);
     for (i = 0; i<numvisable; i++)
     {
         least = 32000;
         for (visstep=&vislist[0] ; visstep<visptr ; visstep++)
         {
+            if (s_sprite->taken[visstep - &vislist[0]])
+                continue;
             height = visstep->viewheight;
             if (height < least)
             {
@@ -1623,18 +1872,53 @@ void DrawScaleds (void)
         if (least == 32000)
             break;
 
-        //
-        // draw farthest
-        //
+        s_sprite->order[s_sprite_n++] = (byte)(farthest - &vislist[0]);
+        s_sprite->taken[farthest - &vislist[0]] = 1;
+    }
+}
+
+/* Pass 1 of the sprite work: this frame's sprite composition per column, and
+ * which columns can be kept. Runs after the cast (needs wallheight[] for the
+ * occlusion test and the vislist) and BEFORE DrawPosts, which consults keep[]. */
+static void SpriteSigPass (void)
+{
+    const uint32_t *prev = s_sprite->prev[WallCachePage()];
+    int i;
+
+    memset(s_sprite->cur, 0, sizeof(s_sprite->cur));
+    for (i = 0; i < s_sprite_n; i++)
+    {
+        visobj_t *v = &vislist[s_sprite->order[i]];
+        ScaleShapeColumns (v->viewx, v->shapenum, v->viewheight, s_sprite->cur);
+    }
+    for (i = 0; i < WV_SCREEN_WIDTH; i++)
+    {
+        uint32_t c = s_sprite->cur[i];
+        s_sprite->keep[i] = (c != SPRSIG_NONE && c != SPRSIG_MULTI && c == prev[i]);
+#ifdef WOLF_NO_SPRITEKEEP
+        s_sprite->keep[i] = 0;          /* A/B testing only */
+#endif
+    }
+}
+
+/* Pass 2: draw, far to near, skipping kept columns (ScaleShape reads keep[]),
+ * then remember the composition for this page. */
+static void DrawSprites (void)
+{
+    uint32_t *prev = s_sprite->prev[WallCachePage()];
+    int i;
+
+    for (i = 0; i < s_sprite_n; i++)
+    {
+        visobj_t *v = &vislist[s_sprite->order[i]];
 #ifdef USE_DIR3DSPR
-        if (farthest->flags & FL_DIR_MASK)
-            Transform3DShape (farthest);
+        if (v->flags & FL_DIR_MASK)
+            Transform3DShape (v);
         else
 #endif
-            ScaleShape (farthest->viewx,farthest->shapenum,farthest->viewheight,farthest->flags);
-
-        farthest->viewheight = 32000;
+            ScaleShape (v->viewx, v->shapenum, v->viewheight, v->flags);
     }
+    memcpy(prev, s_sprite->cur, sizeof(s_sprite->cur));
 }
 
 //==========================================================================
@@ -1708,6 +1992,15 @@ void DrawPlayerWeapon (void)
  */
 void CalcTics (void)
 {
+#ifdef WOLF_TEST_FIXEDTICS
+    /* TEST BUILDS ONLY (EXTRA=-DWOLF_TEST_FIXEDTICS): a fixed 2 tics per
+     * rendered frame, so two builds fed the same input at the same frame
+     * numbers reach identical game states regardless of render speed and
+     * their frame buffers can be compared hash for hash. Never ship. */
+    tics = 2;
+    lasttimecount = GetTicks();
+    return;
+#endif
 //
 // calculate tics since last refresh for adaptive timing
 //
@@ -2260,6 +2553,9 @@ void WOLF_TRACEHOT WallRefresh (void)
 
     lastside = -1;                      /* no post pending -- see coalescing
                                            comment near postrec_t            */
+    if (s_cast_reuse)
+        return;                         /* previous frame's list, wallheight and
+                                           spotvis stand (see CastUnchanged) */
     s_postend = s_postlist;             /* start this frame's post list      */
     for (pixx = 0; pixx < vieww; pixx++)
     {
@@ -2492,15 +2788,9 @@ passhoriz:
      * post the frame opened (heights, texture pages, wallheight spans) with
      * only this pass's own ~600 bytes competing for the icache. */
     OpenPosts ();
-
-    /* Casting is done; nothing has been drawn yet. Run the whole batch now --
-     * the draw phase's 832 bytes of code stay icache-resident across every
-     * post instead of being evicted by the trace loop between them (see the
-     * deferred-post-list comment near postrec_t). Still entirely before
-     * DrawScaleds(), so sprites composite over finished wall columns exactly
-     * as they did when posts were drawn inline. */
-    lastside = -1;
-    DrawPosts ();
+    /* DrawPosts now runs from ThreeDRefresh, after the sprite signature pass
+     * (it needs to know which sprite columns can be kept). Still one batch,
+     * still before any sprite is drawn. */
 }
 
 
@@ -2551,8 +2841,20 @@ extern void mem_zero_words_fast(void *dst, int nwords);
 
 void ThreeDRefresh (void)
 {
+    WV_BeginFrame ();
+
+    Setup3DView ();
+
+    SpriteCacheInit ();
+    s_cast_reuse = CastUnchanged ();
+#ifdef WOLF_NO_CASTREUSE
+    s_cast_reuse = 0;                   /* A/B testing only */
+#endif
+    if (!s_cast_reuse)
+    {
 //
-// clear out the traced array
+// clear out the traced array (kept from the previous frame when the cast is
+// reused: identical geometry gives identical visibility)
 //
     mem_zero_words_fast(spotvis, MAPAREA / sizeof(int32_t));
 #ifdef PLAYDEMOLIKEORIGINAL      // ADDEDFIX 30 - Chris
@@ -2561,13 +2863,10 @@ void ThreeDRefresh (void)
     if (!tilemap[player->tilex][player->tiley] ||
          tilemap[player->tilex][player->tiley] & BIT_DOOR)
     spotvis[player->tilex][player->tiley] = true;       // Detect all sprites over player fix
+    }
 #ifdef REVEALMAP
     mapseen[player->tilex][player->tiley] = true;
 #endif
-
-    WV_BeginFrame ();
-
-    Setup3DView ();
 
 //
 // follow the walls from there to the right, drawing as we go
@@ -2601,9 +2900,14 @@ void ThreeDRefresh (void)
 #endif
 
 //
-// draw all the scaled images
+// sprites: visibility + order, then the per-column signatures, then the wall
+// posts (which may now keep unchanged sprite columns), then the sprites
 //
-    DrawScaleds();                  // draw scaled stuff
+    DrawScaleds();                  // place + order (no drawing)
+    SpriteSigPass();
+    lastside = -1;
+    DrawPosts();
+    DrawSprites();
 
 #if defined(USE_FEATUREFLAGS) && defined(USE_RAIN)
     if(GetFeatureFlags() & FF_RAIN)
@@ -2639,8 +2943,14 @@ void ThreeDRefresh (void)
         {
             fontnumber = 0;
             SETFONTCOLOR(7,127);
+#ifdef WOLF_PCFX_FPS_ONSCREEN
+            /* Hardware test builds: inside CRT overscan (4,1 is not). */
+            PrintX=32; PrintY=24;
+            VWB_Bar(28,22,56,12,bordercol);
+#else
             PrintX=4; PrintY=1;
             VWB_Bar(0,0,50,10,bordercol);
+#endif
             US_PrintSigned(fps);
             US_Print(" fps");
         }
@@ -2649,6 +2959,21 @@ void ThreeDRefresh (void)
     }
 
 #ifndef REMDEBUG
+#ifdef WOLF_PCFX_FPS_ONSCREEN
+    /* Hardware test builds: frame time from the free-running interval timer
+     * (1431818 Hz), averaged over the last 8 presented frames, so the reading
+     * follows the renderer within ~0.15-0.4 s and is not quantised to 2 fps.
+     * The original counter below averages over 35-tic (half second) windows
+     * and rounds to even numbers, which reads as lagging when turning. */
+    {
+        static uint32_t fps_last_clk, fps_hist[8]; static unsigned fps_idx;
+        uint32_t now = pcfx_get_clock_ticks(), sum = 0; unsigned k;
+        fps_hist[fps_idx++ & 7u] = now - fps_last_clk;
+        fps_last_clk = now;
+        for (k = 0; k < 8; k++) sum += fps_hist[k];
+        if (sum) fps = (int)((1431818u * 8u + sum / 2u) / sum);
+    }
+#else
     if (fpscounter)
     {
         fps_frames++;
@@ -2661,5 +2986,6 @@ void ThreeDRefresh (void)
             fps_frames=0;
         }
     }
+#endif
 #endif
 }
