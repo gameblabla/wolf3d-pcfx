@@ -264,8 +264,8 @@ static inline void king_reg32(uint16_t reg, uint32_t val)
 
 /* ---- KRAM page assignment (KING register 0x0F) ----------------------------
  * KRAM is two hardware pages of 0x40000 words; this register says, per KING
- * consumer, which page it addresses. Framebuffers 0/1 are on page 0 and
- * framebuffer 2, RAINBOW, and ADPCM occupy disjoint regions of page 1
+ * consumer, which page it addresses. Both framebuffers are on page 0 (one
+ * per bank); RAINBOW and ADPCM occupy disjoint regions of page 1
  * (platform/pcfx_kram.h).
  *
  * Written as a raw 32-bit register store. This is the HuC6272-manual NIBBLE

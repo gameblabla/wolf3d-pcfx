@@ -1,7 +1,7 @@
 /* wolf_video.h -- Wolf3D platform video/input API for the NEC PC-FX.
  *
  * Replaces doom-pcfx/platform/i_system_pcfx.c's role, stripped down to the
- * pieces this port needs: KING/VCE bring-up, the triple-buffer KRAM presenter,
+ * pieces this port needs: KING/VCE bring-up, the two-bank KRAM presenter,
  * palette upload + fade, and FX-Pad polling. NOT ported: the RAINBOW/HuC6271
  * sky layer and all ADPCM/CD-DA sound (this port is silent for now; audio is a
  * separate task). See platform/pcfx_kram.h for the KRAM cursor/draw primitives
@@ -24,11 +24,19 @@
  * WV_BeginFrame. */
 void WV_Init(void);
 
-/* Call at the top of each rendered frame, before the renderer starts writing
- * into KRAM via the pcfx_kram.h cursor API. Currently just a cheap deferred-present poll
- * hook (see platform/pcfx_present.h); the renderer should draw into
- * g_pcfx_fb_base as soon as this returns. */
+/* Call at the top of each rendered frame. Selects the back buffer
+ * (g_pcfx_fb_base) and polls the deferred presenter (platform/pcfx_present.h).
+ * CPU-only work (the ray cast) may follow immediately; see WV_AwaitBackBuffer
+ * for when KRAM may be written. */
 void WV_BeginFrame(void);
+
+/* Call before the frame's FIRST write into KRAM (g_pcfx_fb_base). The two
+ * gameplay buffers sit in opposite KRAM banks (pcfx_kram.h), so the back
+ * buffer of this frame is the buffer the previous frame replaced on screen,
+ * and it is still being displayed until that frame's flip has executed in
+ * vblank. Spins (bounded) until it has; a no-op when it already has. Placing
+ * the ray cast between WV_BeginFrame and this call hides most of the wait. */
+void WV_AwaitBackBuffer(void);
 
 /* Call once the frame is fully drawn into KRAM (g_pcfx_fb_base). Marks the
  * frame pending and hands the presenter the flip; returns without blocking on
@@ -175,6 +183,7 @@ void WV_SceneFrameTick(void);
 #define WV_PAD_WEAPON_PREV  0x0400u   /* JOY_VI  -- prev weapon         */
 #define WV_PAD_MENU         0x0800u   /* JOY_RUN -- open/close menu (Esc)*/
 #define WV_PAD_MODE1        0x1000u   /* JOY_MODE1 switch -- autofire (id_in.c) */
+#define WV_PAD_MODE2        0x2000u   /* JOY_MODE2 switch -- diagnostics (WOLF_PCFX_DIAG builds only) */
 /* NOTE (2026-10): the bit names above describe the ORIGINAL gameplay mapping
  * (I use, II fire, III next, IV/V strafe, VI prev). Gameplay functions are now
  * assigned per physical button in id_in.c's IN_UpdateVirtualKeyboard; the

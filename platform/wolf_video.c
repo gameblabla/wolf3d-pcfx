@@ -1,7 +1,8 @@
 /* wolf_video.c -- Wolf3D platform video/input backend for the NEC PC-FX.
  *
  * Adapted from doom-pcfx/platform/i_system_pcfx.c: same KING BG0 8bpp direct-
- * KRAM-write architecture and triple-buffer deferred presenter. doom's sky
+ * KRAM-write architecture and deferred presenter (two buffers in opposite
+ * KRAM banks since 2026-10, see pcfx_kram.h). doom's sky
  * layer became a flat two-colour floor/ceiling here (the rainbow_* section
  * below), and sound lives in its own file -- platform/wolf_sound.c owns the
  * ADPCM voices; this file only owns the KRAM page assignment they share.
@@ -58,11 +59,12 @@ extern void WallCacheInvalidate(void);
 #define KRAM_CG_UNIT     1024u               /* CG base granularity, in words   */
 
 uint32_t g_pcfx_fb_base;         /* KRAM word address of the current back-buffer's (0,0), see pcfx_kram.h */
-uint32_t g_pcfx_bg_page_bit;     /* KPS_BG1 while framebuffer 2 is displayed */
+uint32_t g_pcfx_bg_page_bit;     /* KPS_BG1 while a page-1 buffer is displayed (none since 2026-10) */
 
-static int s_back_page    = 1;   /* buffer being drawn this frame (0..2)        */
-static int s_display_buf  = 0;   /* buffer currently latched for display (0..2) */
-static int s_pend_buf     = -1;  /* buffer awaiting its flip (deferred present) */
+static int s_back_page    = 1;   /* buffer being drawn this frame (0..KFB_NUM_BUFS-1) */
+static int s_display_buf  = 0;   /* buffer currently latched for display            */
+static int s_pend_buf     = -1;  /* buffer awaiting its flip (deferred present)      */
+static int s_mprog_bank   = -1;  /* KRAM bank the resident BG0 microprogram reads   */
 
 /* ------------------------------------------------- VCE palette staging -----
  * C6261 2.1.3 (5), the colour-palette DATA WRITE register (CPW, R02):
@@ -366,33 +368,64 @@ static void king_bg0_affine_apply(void)
  * its CG base selects and otherwise uses the opcodes for a bus-contention
  * model, so a 16-slot fill renders identically there.
  *
- * The third full-size framebuffer lives at word 0x10000 on hardware page 1,
- * so all three display buffers are in bank A. The legal bank-A schedule can
- * remain resident instead of stopping KING and downloading 16 slots on two
- * out of every three flips. */
-static void king_bg0_rotate_mprog(void)
+ * 2026-10: the two gameplay buffers now live in OPPOSITE banks (pcfx_kram.h,
+ * "bank-alternating double buffer"), precisely so that the eight rotate
+ * fetches saturate the bank being DISPLAYED and leave every slot of the bank
+ * being DRAWN free for the CPU. So the schedule follows the displayed buffer:
+ * eight ROTATE in slots 0-7 (bank A) or in slots 8-F (bank B), NOP in the
+ * other eight. king_set_display_page() reloads it whenever the bank changes.
+ *
+ * Download rules (3.6.7.3 steps 1-5, 3.6.6): REG.13/REG.14 may only be
+ * written with MPSW clear, and the picture is disturbed while MPSW is 0. The
+ * flip that calls this runs inside vblank (pcfx_present_poll_body), where a
+ * stopped microprogram disturbs nothing; the 16 data writes plus the two
+ * control writes are far shorter than the [240..258] window. When called from
+ * inside an open king_reconfig_begin() window MPSW is already clear and is
+ * re-enabled by king_reconfig_end(), so only the data is written then. */
+static void king_bg0_rotate_mprog_bank(int bank)
 {
     uint16_t prog[16];
-    for (int i = 0; i < 16; i++) prog[i] = KING_CODE_NOP;
-    for (int i = 0; i < 8; i++)  prog[i] = KING_CODE_ROTATE;
 
-    /* REG.13/REG.14 may only be written with MPSW clear (3.6.7.3 steps 1-5),
-     * and 3.6.6 warns the image is disturbed while MPSW is 0 -- so take the
-     * shared reconfiguration window, which parks the download in blanking. */
-    king_reconfig_begin();
+    if (bank == s_mprog_bank)
+        return;
+
+    for (int i = 0; i < 16; i++) prog[i] = KING_CODE_NOP;
+    for (int i = 0; i < 8; i++)  prog[(bank ? 8 : 0) + i] = KING_CODE_ROTATE;
+
+    if (s_king_reconfig_depth == 0)
+        king_disable_microprogram();
     king_write_microprogram(prog, 0, 16);
+    if (s_king_reconfig_depth == 0)
+        king_enable_microprogram();
+
+    s_mprog_bank = bank;
+}
+
+/* Boot-time load of the rotation schedule for buffer 0 (bank A), through the
+ * shared reconfiguration window so the download lands in blanking. */
+static void king_bg0_rotate_mprog(void)
+{
+    king_reconfig_begin();
+    s_mprog_bank = -1;             /* force the download */
+    king_bg0_rotate_mprog_bank(0);
     king_reconfig_end();
 }
 
-/* Point BG0 (and its sub layer) at the pixel data for framebuffer `page` (0..2).
- * CG base is in 1024-word units (REG.20-REG.2B hold A10 and up; A0..A9 are
- * implicitly zero -- C6272_1 3.3): 0/64/64. Page 2 shares page 1's word
- * address but selects KRAM hardware page 1 through REG.0F. */
+/* Point BG0 (and its sub layer) at the pixel data for framebuffer `page`
+ * (0..KFB_NUM_BUFS-1) and give it the matching bank's microprogram. CG base is
+ * in 1024-word units (REG.20-REG.2B hold A10 and up; A0..A9 are implicitly
+ * zero -- C6272_1 3.3): 0 for buffer 0, 0xC0 for buffer 1 (word 0x30000).
+ * A buffer with bit 31 set would select KRAM hardware page 1 through REG.0F;
+ * no gameplay buffer does any more, the routing is kept for generality.
+ *
+ * Callers run this in vblank (the flip) or inside a king_reconfig window
+ * (title mode switches); see king_bg0_rotate_mprog_bank() for why. */
 static void king_set_display_page(int page)
 {
     uint32_t base = pcfx_fb_page_base(page);
     uint32_t cg   = (base & KING_KRAM_ADDR_MASK) / KRAM_CG_UNIT;
     int hwpage = (base >> 31) & 1;
+    int bank   = (int)pcfx_fb_page_index(base);
     uint32_t psw;
 
     psw = pcfx_irq_save();
@@ -400,6 +433,7 @@ static void king_set_display_page(int page)
     king_reg32(0x0Fu, KING_PAGES_CURRENT);
     king_set_bat_cg_addr(KING_BG0, 0, cg);
     king_set_bat_cg_addr(KING_BG0SUB, 0, cg);
+    king_bg0_rotate_mprog_bank(bank);
     /* Reassert every flip -- see king_bg0_affine_apply()'s comment above. */
     king_bg0_affine_apply();
     pcfx_irq_restore(psw);
@@ -1012,8 +1046,8 @@ static void king_video_init(void)
      * be zero, so page routing silently does nothing.
      *
      * This port's KRAM map does not survive that. Framebuffer 1 sits at word
-     * 0x10000 -- entirely inside the dead half. The CD->RAM DMA bounce window
-     * at 0x30000 (pcfx_mappack.c) is in bank B's dead half. And the RAINBOW
+     * 0x30000 -- entirely inside bank B's dead half (and the title original
+     * at 0x10000 in bank A's). And the RAINBOW
      * floor stream and the ADPCM sound bank both live on page 1, which in
      * 1-Mbit mode is not a place: their writes land back in page 0, i.e. on
      * top of the framebuffers. None of it reports an error.
@@ -1176,12 +1210,12 @@ void WV_Init(void)
  * No RAM copy of the source pixels: at 122880 bytes it doesn't fit the
  * link's RAM budget (confirmed -- "PC-FX RAM overflow" with a static
  * buffer that size). Instead the untouched original is DMA'd once into
- * buffer 1's KRAM words (0x10000..0x1FFFF, unused this early -- nothing
- * has rendered a real gameplay/menu frame into any of the three buffers
- * yet), and every fade step re-reads it from there: KING's read cursor
+ * KRAM words 0x10000..0x1FFFF (page 0 bank A's upper half; since 2026-10
+ * no framebuffer lives there -- see pcfx_kram.h -- so it is simply free),
+ * and every fade step re-reads it from there: KING's read cursor
  * (KRAMRA) and write cursor (KRAMWA) are independent hardware registers
  * (see pcfx_kram.h / king_kram_set_read's comment), so one pass can seek
- * the read cursor to buffer 1 and the write cursor to buffer 0 and stream
+ * the read cursor to the original and the write cursor to buffer 0 and stream
  * read-transform-write, no reselect between them.
  *
  * This is still far more KRAM traffic per step than a palette fade (65536
@@ -1194,7 +1228,7 @@ void WV_Init(void)
  * promptly. Fused to two passes now (read; transform+write together), and
  * WV_TitleShow bails to full brightness the instant a button is pressed
  * instead of always running the whole ramp. */
-#define TITLE_ORIGINAL_WORD (1u * KFB_PAGE_WORDS)   /* buffer 1's base */
+#define TITLE_ORIGINAL_WORD (1u * KFB_PAGE_WORDS)   /* page 0 bank A, upper half (free) */
 
 /* Chunk size for title_kram_step's read-then-write batches. King's read
  * cursor (KRAMRA) and write cursor (KRAMWA) are independent registers, but
@@ -1275,7 +1309,8 @@ int WV_TitleShow(int steps)
     {
         /* Whole CD sectors: the CD->KRAM read does not bound the transfer
          * (see platform/wolf_sound.c's SFX bank load for the same note).
-         * Destination is framebuffer 1's words on PAGE 0, so page1 = 0 --
+         * Destination is page 0 bank A's upper half (TITLE_ORIGINAL_WORD),
+         * so page1 = 0 --
          * 0x10000 words in, 0x10000 words long, i.e. it fills bank A's upper
          * half exactly and never crosses the 0x20000 bank edge. */
         unsigned bytes = (WOLF_TITLE_BYTES + 2047u) & ~2047u;
@@ -1287,6 +1322,12 @@ int WV_TitleShow(int steps)
 
     /* Force display to (and draw into) buffer 0's KRAM words -- unused by
      * anything else this early (before any gameplay/menu frame has run). */
+    /* A flip queued by the last static present (to buffer 1) may still be
+     * outstanding; the fade's wv_wait_vsync() would execute it mid-title and
+     * switch the display to the other bank's buffer (black). Settle it first.
+     * Harmless when both buffers held the title, as they did when buffer 1
+     * also sat in bank A, so this only became visible with the two-bank map. */
+    pcfx_present_flush();
     /* REG.10 (BG format) and REG.2C (BG size) are immediate-effect registers,
      * and REG.10 additionally requires MPSW stopped -- so this whole runtime
      * 8bpp -> 64K switch goes inside one blanking window with the microprogram
@@ -1305,6 +1346,16 @@ int WV_TitleShow(int steps)
      * the exact setup example 034 runs on real hardware. */
     king_bg0_affine_apply();
     king_reconfig_end();
+
+    /* Pin the static presenter to buffer 0 as well. The caller's wait loop
+     * (IN_UserInput) re-presents the static back buffer every iteration to
+     * advance the tic clock; with the back buffer still pointing at buffer 1
+     * those repeat flips would move the display to the other bank's buffer
+     * and the title would vanish. (Unnoticed before the two-bank map, where
+     * buffer 1 was the title original at 0x10000 and the flip showed that.) */
+    s_back_page = 0;
+    g_pcfx_fb_base = pcfx_fb_page_base(0);
+    s_static_active = 1;
 
     for (int step = 1; step <= steps; step++)
     {
@@ -1404,8 +1455,11 @@ void WV_BeginFrame(void)
      * first gameplay frame isn't drawn straight onto the visible buffer. */
     if (s_static_active)
     {
+        /* With two buffers "the other one" is only free once any pending
+         * flip has landed, so settle that first (menu rate: cheap). */
+        pcfx_present_flush();
         s_static_active = 0;
-        s_back_page = (s_display_buf + 1) % 3;
+        s_back_page = (s_display_buf + 1) % KFB_NUM_BUFS;
         g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
         KingClear();
     }
@@ -1495,14 +1549,12 @@ void WV_PresentFrame(void)
 
     if (s_gameplay_frame)
     {
-        /* Normally `page` is still pending and there is exactly one remaining
-         * page.  The immediate poll above can instead have displayed it
-         * already; then either of the other two is free, so choose the next
-         * one.  Using the old 3-display-page expression after such a flip can
-         * produce -1 or 3 and corrupt the triple-buffer rotation. */
-        s_back_page = g_pcfx_present_pend
-                    ? 3 - s_display_buf - page   /* neither shown nor pending */
-                    : (page + 1) % 3;
+        /* Two buffers in opposite KRAM banks (pcfx_kram.h): the next frame
+         * goes into the other one. Until the flip queued above has executed
+         * that buffer is still the one on screen, which is why the renderer
+         * must call WV_AwaitBackBuffer() before its first KRAM write of the
+         * next frame (it does, after the ray cast). */
+        s_back_page = (page + 1) % KFB_NUM_BUFS;
         s_static_active = 0;
     }
     else
@@ -1515,6 +1567,33 @@ void WV_PresentFrame(void)
     }
     g_pcfx_fb_base = pcfx_fb_page_base(s_back_page);
     s_gameplay_frame = 0;
+}
+
+/* Wait until the back buffer may be written: with two buffers the back buffer
+ * of frame N+1 is the buffer frame N replaced on screen, and it stays on
+ * screen until the flip queued by WV_PresentFrame executes in vblank. The
+ * renderer calls this once per frame, after the ray cast and sprite
+ * bookkeeping (CPU-only work that overlaps most of the wait) and before the
+ * first post is drawn. Bounded spin; a no-op when the flip has already run. */
+#ifdef WOLF_AWAIT_STATS
+/* Measurement builds (EXTRA=-DWOLF_AWAIT_STATS): how long the renderer
+ * actually waits here, in timer ticks (15 V810 cycles each), read back from
+ * RAM after a headless run. g_await_calls counts calls, g_await_hits the ones
+ * that found a flip still pending. */
+volatile uint32_t g_await_ticks, g_await_calls, g_await_hits;
+#endif
+
+void WV_AwaitBackBuffer(void)
+{
+#ifdef WOLF_AWAIT_STATS
+    uint32_t t0 = pcfx_get_clock_ticks();
+    g_await_calls++;
+    if (g_pcfx_present_pend) g_await_hits++;
+    pcfx_present_flush();
+    g_await_ticks += pcfx_get_clock_ticks() - t0;
+#else
+    pcfx_present_flush();
+#endif
 }
 
 /* -------------------------------------------------------------- input ------ */
@@ -1535,5 +1614,6 @@ unsigned WV_PollPad(void)
     if (raw & JOY_SELECT) m |= WV_PAD_RUN;
     if (raw & JOY_RUN)    m |= WV_PAD_MENU;
     if (raw & JOY_MODE1)  m |= WV_PAD_MODE1;
+    if (raw & JOY_MODE2)  m |= WV_PAD_MODE2;
     return m;
 }

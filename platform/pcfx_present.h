@@ -2,7 +2,7 @@
  *
  * Vendored from doom-pcfx/platform/pcfx_present.h verbatim (engine-agnostic
  * contract; implementation lives in wolf_video.c here instead of
- * i_system_pcfx.c). With the triple-buffered presenter, WV_PresentFrame does
+ * i_system_pcfx.c). With the deferred presenter, WV_PresentFrame does
  * not spin for the raster: it records the finished frame as PENDING and
  * returns, and the flip + VDC weapon/text uploads are executed by
  * pcfx_present_poll() from cheap call sites (main loop, tic wait) whenever the
@@ -48,6 +48,18 @@ static inline void pcfx_present_tick(void)
 {
     if (g_pcfx_present_pend | g_pcfx_rainbow_pend)
         pcfx_present_poll();
+}
+
+/* Back-buffer gate (2026-10, two buffers in opposite KRAM banks -- see
+ * pcfx_kram.h). After a present, the new back buffer is the one still on
+ * screen until that flip executes, so nothing may write it before then. One
+ * load + branch when no flip is pending; otherwise waits for the flip. Must
+ * only be called where no KRAM cursor run / VDC VRAM stream is open (same rule
+ * as every other poll site). */
+static inline void pcfx_present_await_backbuffer(void)
+{
+    if (g_pcfx_present_pend)
+        pcfx_present_flush();
 }
 
 /* Renderer-column poll, sampled every eight columns.

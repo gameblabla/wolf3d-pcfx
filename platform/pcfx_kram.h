@@ -56,6 +56,7 @@
 
 #include <stdint.h>
 #include "pcfx.h"
+#include "pcfx_present.h"   /* pcfx_present_await_backbuffer, for the cold plotters */
 
 #define KFB_ROW_WORDS   256u          /* KRAM stride: one display COLUMN per row */
 #define KFB_PAGE_WORDS  (KFB_ROW_WORDS * 256u) /* 512x256 8bpp page = 0x10000 words   */
@@ -70,22 +71,68 @@
 #define WV_SCREEN_HEIGHT (WV_VIEW_HEIGHT + WV_HUD_HEIGHT)  /* = 240, whole plane */
 
 /* ---- KRAM memory map -------------------------------------------------------
- * KING KRAM is 1 MB: two hardware pages of 0x40000 words (512 KB) each.
+ * KING KRAM is 1 MB: two hardware pages of 0x40000 words (512 KB) each, and
+ * within a page the two 16-bit DRAM banks are word address bit 17:
+ * bank A = words 0x00000-0x1FFFF, bank B = words 0x20000-0x3FFFF.
  *
- * Page 0 holds two 0x10000-word (128 KB) affine buffers at words 0 and
- * 0x10000. Page 1 holds the third at word 0x10000. All three therefore use
- * KRAM bank A while retaining the 512x256 BG0 geometry. Page 0 bank B is the
- * CD->RAM DMA bounce area (platform/pcfx_mappack.c).
+ * 2026-10 "bank-alternating double buffer". Until now the gameplay buffers
+ * were three, ALL in bank A (page 0 words 0 and 0x10000, page 1 word 0x10000).
+ * That puts the buffer the CPU is drawing into on the same KRAM bank the
+ * display is reading from, and for a ROTATED 256-colour plane that bank has
+ * no spare cycles at all during active display:
  *
- * Page 1 also holds the RAINBOW stream near word 0 in bank A and the ADPCM
- * sound bank in bank B (word 0x21000 onward). wolf_sound.c asserts the sound
- * bank stays within that half. */
+ *  - C6272_2 3.6.7.4)(D): a rotated plane needs EIGHT CG accesses per 8-dot
+ *    basic cycle (every slot of its bank), against FOUR for the same plane
+ *    unrotated (3.6.7.4)(A), 256-colour mode).
+ *  - C6272_3 appendix b) "KRAM BG image access basic formats" (the per-bank
+ *    "KRAM access pattern (1 screen)" tables, where the square boxes are
+ *    "free cycles on the K-BUS"): 256-colour normal = C.C.C.C. (four free),
+ *    rotated = CCCCCCCC (none free).
+ *  - C6272_2 3.6.7.1)/3): the two banks are accessed INDEPENDENTLY and
+ *    simultaneously each dot cycle; a bank-A microprogram (slots 0-7) only
+ *    ever touches bank A, a bank-B microprogram (slots 8-F) only bank B.
+ *  - C6272_1 (CPU KRAM data register): the CPU "waits for an accessible
+ *    K-BUS interval" -- there is no write FIFO worth the name; the port
+ *    stalls the V810.
+ *
+ * libpcfx's own real-hardware benchmark (examples/024_king_mprog_bench,
+ * numbers reproduced in pcfxemu king.c) measured exactly that cliff: a tight
+ * KRAM write loop into bank A costs 12.2 V810 cycles/word with the
+ * microprogram idle, 14.8 with four busy slots in the bank, and 37.1 with all
+ * eight busy -- the CPU is shut out of the bank for the whole active-display
+ * part of every raster (~68% of the field) and only gets through in blanking.
+ * Eight busy slots in one bank is precisely this renderer's configuration, so
+ * every pair word the game writes costs ~3x what pcfxemu's model (calibrated
+ * on at most four busy slots per bank) charges.
+ *
+ * Fix: keep the two gameplay buffers in OPPOSITE banks and flip between them.
+ * While BG0 reads buffer 0 (bank A) the renderer writes buffer 1 (bank B),
+ * whose eight slots are all free, and vice versa. The rotation microprogram
+ * moves with the displayed buffer (slots 0-7 for bank A, 8-F for bank B --
+ * king_set_display_page() reloads it inside the vblank flip).
+ *
+ *   page 0 bank A  word 0x00000  buffer 0 (gameplay, also the title fade target)
+ *   page 0 bank A  word 0x10000  title original (WV_TitleShow), else unused
+ *   page 0 bank B  word 0x20000  CD->RAM DMA bounce window (pcfx_mappack.c)
+ *   page 0 bank B  word 0x30000  buffer 1 (gameplay)
+ *   page 1 bank A  word 0x00000  RAINBOW floor/ceiling stream
+ *   page 1 bank B  word 0x21000  ADPCM sound bank (wolf_sound.c asserts it
+ *                                stays in that half)
+ *
+ * Nothing of page 1 is a framebuffer any more, so the BG page bit (REG.0F
+ * KPS_BG1) stays 0; the code that routes it is kept generic.
+ *
+ * The price of two buffers instead of three: the renderer cannot start
+ * writing the next frame until the previous flip has actually executed (the
+ * other buffer is on screen until then). ThreeDRefresh does its ray cast and
+ * sprite bookkeeping first -- no KRAM writes -- and calls WV_AwaitBackBuffer()
+ * right before the first post is drawn, so most of that wait is overlapped. */
 
-/* Number of gameplay framebuffers. Buffer 2 exists so the presenter can defer
- * the vsync page flip: frame N+1 renders into the third buffer while frame N
- * waits (pending) for the raster to reach the tear-safe window, instead of the
- * CPU spinning up to a whole field for it. See platform/pcfx_present.h. */
-#define KFB_NUM_BUFS    3
+/* Number of gameplay framebuffers: two, one per KRAM bank (see above). */
+#define KFB_NUM_BUFS    2
+
+/* Word address of buffer 1: page 0, bank B, clear of the DMA bounce window. */
+#define KFB_BANKB_BUF_WORD  0x30000u
 
 /* KRAM word address of logical pixel (0,0) in the current render (back) page. */
 extern uint32_t g_pcfx_fb_base;
@@ -93,15 +140,19 @@ extern uint32_t g_pcfx_fb_base;
 /* KRAM word address of pixel (0,0) for a given page (0..KFB_NUM_BUFS-1). */
 static inline uint32_t pcfx_fb_page_base(int page)
 {
-    uint32_t page_base = (page == 2)
-        ? (0x80000000u | KFB_PAGE_WORDS)
-        : (uint32_t)page * KFB_PAGE_WORDS;
+    uint32_t page_base = page ? KFB_BANKB_BUF_WORD : 0u;
     return page_base + KFB_Y_ROWS * KFB_ROW_WORDS + KFB_X_WORDS;
 }
 
-/* KRAM base of the currently DISPLAYED buffer (the one on screen). With three
- * gameplay buffers this can't be inferred from g_pcfx_fb_base; the presenter
- * (wolf_video.c) tracks it explicitly. */
+/* Page index (0..KFB_NUM_BUFS-1) of the buffer `base` lies in. The two buffers
+ * are told apart by the bank bit, which is what the layout above guarantees. */
+static inline unsigned pcfx_fb_page_index(uint32_t base)
+{
+    return (base >> 17) & 1u;
+}
+
+/* KRAM base of the currently DISPLAYED buffer (the one on screen). The
+ * presenter (wolf_video.c) tracks it explicitly. */
 uint32_t pcfx_fb_display_base(void);
 
 /* KRAM word offset of logical column x's row 0 (column x IS physical KRAM
@@ -157,6 +208,7 @@ static inline void FB_plot(unsigned x, unsigned y, unsigned idx)
 {
     uint32_t wa = FB_PAIR_ADDR(x, y);
     uint16_t old;
+    pcfx_present_await_backbuffer();   /* the back buffer may still be on screen */
     king_kram_set_read(wa, 1);
     old = read_kram();
     king_kram_set_cursor(wa, 1);

@@ -635,9 +635,7 @@ static wallcache_ent_t s_wallcache[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
 
 static unsigned WallCachePage(void)
 {
-    if (g_pcfx_fb_base & 0x80000000u)
-        return 2;
-    return (unsigned)(g_pcfx_fb_base / KFB_PAGE_WORDS);
+    return pcfx_fb_page_index(g_pcfx_fb_base);
 }
 
 /* ---------------------------------------------------------------------------
@@ -683,6 +681,9 @@ typedef struct {
 
 static spritecache_t *s_sprite;        /* set up by SpriteCacheInit()         */
 static int            s_cast_reuse;    /* this frame reuses the previous cast  */
+#ifdef WOLF_PCFX_DIAG
+static int            s_diag_nowalls;  /* MODE 2: skip DrawPosts (measurement) */
+#endif
 static int            s_sprite_n;      /* visible sprites this frame          */
 
 int SpriteColumnKept(int x)
@@ -1623,6 +1624,7 @@ void KingClear (void)
 
     WallCacheInvalidate();
 
+    WV_AwaitBackBuffer();           /* the back buffer may still be on screen */
     FB_at(g_pcfx_fb_base, 1);
     while (n--)
     {
@@ -2850,6 +2852,22 @@ void ThreeDRefresh (void)
 #ifdef WOLF_NO_CASTREUSE
     s_cast_reuse = 0;                   /* A/B testing only */
 #endif
+#ifdef WOLF_PCFX_DIAG
+    /* MEASUREMENT BUILDS ONLY (EXTRA=-DWOLF_PCFX_DIAG): the FX-PAD MODE 2
+     * switch turns the renderer into a cost probe for the on-screen counter.
+     *   MODE 2 on            : cast runs, wall posts are NOT drawn (no KRAM
+     *                          wall writes, no Build/Blast). Picture is wrong.
+     *   MODE 2 on + SELECT   : cast skipped as well (geometry frozen).
+     * normal - (MODE 2)            = wall drawing cost (writes + scaler)
+     * (MODE 2) - (MODE 2 + SELECT) = cast cost
+     * (MODE 2 + SELECT)            = everything else (logic, sprites, HUD, present) */
+    {
+        unsigned pad = WV_PollPad ();
+        s_diag_nowalls = (pad & WV_PAD_MODE2) != 0;
+        if (s_diag_nowalls && (pad & WV_PAD_RUN) && s_castkey.valid)
+            s_cast_reuse = 1;
+    }
+#endif
     if (!s_cast_reuse)
     {
 //
@@ -2906,6 +2924,18 @@ void ThreeDRefresh (void)
     DrawScaleds();                  // place + order (no drawing)
     SpriteSigPass();
     lastside = -1;
+
+//
+// everything above was CPU-only. The back buffer is the one the previous
+// frame took off screen, and it is still being displayed until that frame's
+// flip has run in vblank (two buffers in opposite KRAM banks -- see
+// platform/pcfx_kram.h). Wait for it here, right before the first KRAM write,
+// so the cast and the sprite bookkeeping have already covered most of the wait.
+//
+    WV_AwaitBackBuffer();
+#ifdef WOLF_PCFX_DIAG
+    if (!s_diag_nowalls)
+#endif
     DrawPosts();
     DrawSprites();
 

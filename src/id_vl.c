@@ -410,6 +410,8 @@ static void VL_FillCol (int x, int y, int h, int color)
     if (h <= 0)
         return;
 
+    pcfx_present_await_backbuffer();   /* see pcfx_present.h: two-bank buffers */
+
     if (y & 1)                     /* odd top edge: single-pixel merge */
     {
         FB_plot(x, y, color);
@@ -440,6 +442,8 @@ static void VL_ColFromMem (int x, int y, int h, const byte *src, int srcstep)
 
     if (h <= 0)
         return;
+
+    pcfx_present_await_backbuffer();   /* see pcfx_present.h: two-bank buffers */
 
     if (y & 1)
     {
