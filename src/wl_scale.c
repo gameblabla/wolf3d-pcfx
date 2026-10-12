@@ -136,6 +136,241 @@ void ScaleLine (int16_t x, int16_t toppix, fixed fracstep, byte *linesrc, byte *
 }
 
 
+/* 2026-10 (c7): row-table sprite drawer, used by ScaleShape.
+ *
+ * ScaleLine above walks a segment TEXEL by texel: for every one of the up to
+ * 64 texels it steps the fixed-point position, clips, fetches the colour and
+ * runs the row loop -- even for texels that land on zero rows. A sprite
+ * further away than mid-distance is shorter than 64 rows, so most of that
+ * work drew nothing; a near sprite pays it once per texel on top of the rows.
+ *
+ * But every column of one sprite uses the SAME toppix and fracstep, so the
+ * texel -> row mapping is the same for all of them. ScaleShape now works it
+ * out once per sprite (BuildSpriteRows) and each column then walks ROWS:
+ *
+ *   edge[i]   = first row of texel i, clamped to [0, viewheight]
+ *               (= ScaleLine's endpix for texel i-1, same clip);
+ *   rowtex[r] = the texel that covers row r.
+ *
+ * A segment [start, end) covers rows [edge[start], edge[end]), and
+ * each row gets the texel covering it -- exactly the rows and colours
+ * ScaleLine produces (it never draws a row twice or leaves a gap: sub-runs
+ * are contiguous and clipped to the same bounds). The KRAM side is
+ * unchanged too: one cursor seek per segment, one pair word per two rows,
+ * the same two edge merges, the same words in the same order. Only the CPU
+ * work between the writes goes away. (One difference: a segment that lands
+ * on no rows at all is skipped, where ScaleLine still opened it and, on an
+ * odd row, wrote one word back with its own value.)
+ *
+ * Checked on the host against ScaleLine (both extracted verbatim from this
+ * file, mock KRAM with the KING cursor semantics): every column of all 436
+ * sprites at every scale 1..1024 and every 37th up to 8192, 18.7 million
+ * column draws over random backgrounds, identical KRAM in every one.
+ *
+ * Valid while the per-texel edges are increasing and fit in int16, i.e.
+ * 0 < scale <= SPR_FAST_MAXSCALE (64 * fracstep then stays below 2^31), and
+ * while viewheight fits the row table; ScaleShape falls back to ScaleLine
+ * otherwise (it never does in play: the 3D view is 240 rows). Every segment
+ * of all 436 VSWAP sprites has 0 <= start < end <= 64 (checked over the
+ * packed game data), so edge[] needs TEXTURESIZE + 1 entries. */
+#define SPR_ROWTAB_MAX     256
+#define SPR_FAST_MAXSCALE  8192
+
+typedef struct {
+    int16_t     edge[TEXTURESIZE + 1];   /* texel i -> its first row       */
+    signed char rowtex[SPR_ROWTAB_MAX];  /* row -> the texel covering it   */
+} __attribute__((aligned(4))) sprrows_t; /* else v810-gcc byte-accesses edge[] */
+
+/* RAM: the heap and the stack are only ~3.7 KB apart in this build (see
+ * wl_draw.c's sprite-column cache), so these 386 bytes are not BSS: they are
+ * carved from the HEAD of id_vl.c's debug/automap scratch plane (screenBuffer,
+ * 60 KB, used only by wl_debug.c; the sprite-column cache lives in its tail).
+ * They are scratch, rebuilt for every sprite before use, so anything else
+ * writing that plane between sprites is harmless. */
+static sprrows_t *s_sprRows;
+
+static inline __attribute__((always_inline)) sprrows_t *SpriteRows (void)
+{
+    if (!s_sprRows)    /* the plane links at an odd address: align */
+        s_sprRows = (sprrows_t *)(((uintptr_t)screenBuffer + 15u) & ~(uintptr_t)15u);
+    return s_sprRows;
+}
+
+/* c11: one pass. Each texel's rows are filled as its far edge is worked
+ * out: rows [edge[i], edge[i+1]) get texel i. c7-c10 first worked out all
+ * 65 edges, then walked the rows looking up each row's texel (for row r,
+ * the i with edge[i] <= r < edge[i+1]). The edges never decrease (fracstep
+ * > 0 and the clamp keeps the order), so that i is unique, texels with no
+ * rows are skipped either way, and the two fill exactly the same rows of
+ * rowtex[] with the same values; the edges are the same arithmetic. */
+static void BuildSpriteRows (sprrows_t *const t, int16_t toppix, fixed fracstep)
+{
+    const int vh = viewheight;
+    /* ScaleLine's (frac >> FRACBITS) + toppix, with toppix folded into the
+     * fixed-point position: adding a whole number before an arithmetic
+     * shift adds it after. In range here (see SPR_FAST_MAXSCALE), so no
+     * int16 wrap either. */
+    fixed        pos = (fixed)toppix * (1 << FRACBITS);
+    int16_t     *ep = t->edge;
+    signed char *rt;
+    int          e, r, i;
+
+    e = pos >> FRACBITS;
+    r = (e < 0) ? 0 : (e > vh) ? vh : e;       /* edge[0] */
+    *ep = (int16_t)r;
+    rt = &t->rowtex[r];
+    for (i = 0; i < TEXTURESIZE; i++)
+    {
+        pos += fracstep;
+        e = pos >> FRACBITS;
+        e = (e < 0) ? 0 : (e > vh) ? vh : e;   /* edge[i + 1] */
+        *++ep = (int16_t)e;
+        for (; r < e; r++)
+            *rt++ = (signed char)i;
+    }
+}
+
+/* ReadShort as one halfword load. ScaleShape only takes this path for a
+ * column whose command list is halfword-aligned (checked per column; every
+ * one in the shipped data is: all chunk lengths and dataofs are even and the
+ * sprite arena is word-aligned), and the V810 is little-endian, so this is
+ * the same value ReadShort assembles from two byte loads. */
+typedef uint16_t __attribute__((may_alias)) spr_u16_t;
+
+static inline __attribute__((always_inline)) uint16_t SprRead16 (const byte *p)
+{
+    return *(const spr_u16_t *)p;
+}
+
+/* FB_put for a value whose bits above 15 may be junk: out.h only drives the
+ * low halfword, so the pair loop below can skip masking the high texel. */
+static inline __attribute__((always_inline)) void SprPut (uint32_t w)
+{
+    __asm__ volatile ("out.h %0, 0x604[r0]" : : "r"(w));
+}
+
+/* Pair word for rows (r, r+1) from row-table entries p[0], p[1]: the even
+ * row's texel in the high byte. stex is the same texels read sign-extended,
+ * which only affects bits 16-31 (dropped by out.h). */
+#define SPR_PAIR(p) ((((uint32_t)(int32_t)stex[(p)[0]]) << 8) | tex[(p)[1]])
+
+static void ScaleLineRows (const sprrows_t *const t, int16_t x, byte *linesrc, byte *linecmds)
+{
+    const uint32_t colbase = g_pcfx_fb_base + FB_XOFFSET(x);
+    int16_t end;
+
+    for (end = SprRead16(linecmds) >> 1; end; end = SprRead16(linecmds) >> 1)
+    {
+        const int16_t top   = SprRead16(linecmds + 2);
+        const int16_t start = SprRead16(linecmds + 4) >> 1;
+        const int     y0    = t->edge[start];
+        const int     y1    = t->edge[end];
+
+        if (y0 < y1)
+        {
+            const byte        *const tex   = &linesrc[top];   /* texel i = tex[i] */
+            const signed char *const stex  = (const signed char *)tex;
+            const signed char *rt          = &t->rowtex[y0];
+            const signed char *const rtend = &t->rowtex[y1 & ~1];
+            const uint32_t     wa          = colbase + ((unsigned)y0 >> 1);
+
+            if (y0 & 1)
+            {
+                /* Odd first row: its pair's even byte is the wall above. */
+                const unsigned hi = FB_read_pair_at(wa) & 0xFF00u;
+                FB_at(wa, 1);
+                FB_put((unsigned short)(hi | tex[*rt++]));
+            }
+            else
+                FB_at(wa, 1);
+
+            /* Whole pairs, two per pass. rt is even here and rtend - rt is
+             * even, so an odd PAIR count leaves exactly one pair over. */
+            if ((rtend - rt) & 2)
+            {
+                SprPut(SPR_PAIR(rt));
+                rt += 2;
+            }
+            while (rt != rtend)
+            {
+                SprPut(SPR_PAIR(rt));
+                SprPut(SPR_PAIR(rt + 2));
+                rt += 4;
+            }
+
+            if (y1 & 1)
+            {
+                /* Even last row: its pair's odd byte is the wall below (the
+                 * cursor already points at that word). */
+                const uint16_t old = FB_read_pair_at(colbase + ((unsigned)y1 >> 1));
+                FB_put((unsigned short)(((unsigned)tex[*rt] << 8) | (old & 0x00FFu)));
+            }
+        }
+
+        linecmds += 6;                          // next segment list
+    }
+}
+
+
+/* c11: ScaleShape's column loop -- the occlusion test, the wall-cache mark
+ * and ScaleLineRows -- is platform/wolf_sprite.S (ScaleShape_Loop). It gets
+ * the sprite's constants in this frame block, and calls back here for the
+ * row tables (on the first column drawn) and for ScaleLine (every column
+ * when the row tables do not apply -- never in play -- or a column whose
+ * command list is not halfword-aligned -- none in the shipped data). The C
+ * loop in ScaleShape is the reference: build with -DWOLF_SCALESHAPE_C to
+ * use it instead. */
+typedef struct {
+    const byte      *linesrc;   /*  0 the sprite's page                     */
+    int              left;      /*  4 shape->leftpix                        */
+    int              right;     /*  8 shape->rightpix                       */
+    fixed            frac;      /* 12 at leftpix                            */
+    fixed            fracstep;  /* 16                                       */
+    int              actx;      /* 20                                       */
+    int              x2;        /* 24 left edge of shape column leftpix     */
+    int              height;    /* 28                                       */
+    const byte      *keep;      /* 32 this frame's keep[]                   */
+    wallcache_ent_t *wc;        /* 36 this frame's wall-cache page          */
+    int              mark;      /* 40 mbot >= mtop                          */
+    unsigned         mfirst;    /* 44                                       */
+    unsigned         mlast;     /* 48                                       */
+    int              toppix;    /* 52                                       */
+    uint32_t         fbbase;    /* 56 g_pcfx_fb_base                        */
+    byte            *lc;        /* 60 (the loop's: this shape column's list) */
+    int              rows;      /* 64 row-table path possible               */
+    byte            *curshades; /* 68 for ScaleLine (USE_SHADING builds)    */
+    int              vw;        /* 72 (the loop's: viewwidth)               */
+    const word      *pend;      /* 76 (the loop's: end of dataofs[])        */
+} __attribute__((aligned(4))) ss_frame_t;   /* else v810-gcc byte-accesses it */
+
+typedef char ss_frame_off_check[(__builtin_offsetof(ss_frame_t, linesrc) == 0 && __builtin_offsetof(ss_frame_t, left) == 4
+    && __builtin_offsetof(ss_frame_t, right) == 8 && __builtin_offsetof(ss_frame_t, frac) == 12
+    && __builtin_offsetof(ss_frame_t, fracstep) == 16 && __builtin_offsetof(ss_frame_t, actx) == 20
+    && __builtin_offsetof(ss_frame_t, x2) == 24 && __builtin_offsetof(ss_frame_t, height) == 28
+    && __builtin_offsetof(ss_frame_t, keep) == 32 && __builtin_offsetof(ss_frame_t, wc) == 36
+    && __builtin_offsetof(ss_frame_t, mark) == 40 && __builtin_offsetof(ss_frame_t, mfirst) == 44
+    && __builtin_offsetof(ss_frame_t, mlast) == 48 && __builtin_offsetof(ss_frame_t, toppix) == 52
+    && __builtin_offsetof(ss_frame_t, fbbase) == 56 && __builtin_offsetof(ss_frame_t, lc) == 60
+    && __builtin_offsetof(ss_frame_t, rows) == 64 && __builtin_offsetof(ss_frame_t, curshades) == 68
+    && __builtin_offsetof(ss_frame_t, vw) == 72 && __builtin_offsetof(ss_frame_t, pend) == 76
+    && __builtin_offsetof(sprrows_t, rowtex) == 130 && sizeof(wallcache_ent_t) == 8) ? 1 : -1];
+
+void ScaleShape_Loop (ss_frame_t *f);                       /* wolf_sprite.S */
+
+/* From ScaleShape_Loop: the row tables, on the sprite's first drawn column. */
+sprrows_t *ScaleShape_BuildRows (const ss_frame_t *f)
+{
+    BuildSpriteRows(SpriteRows(), (int16_t)f->toppix, f->fracstep);
+    return s_sprRows;
+}
+
+/* From ScaleShape_Loop: a column drawn by ScaleLine. */
+void ScaleShape_LineCol (const ss_frame_t *f, int x, byte *linecmds)
+{
+    ScaleLine((int16_t)x, (int16_t)f->toppix, f->fracstep, (byte *)f->linesrc, linecmds, f->curshades);
+}
+
+
 /*
 ===================
 =
@@ -205,6 +440,11 @@ void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags)
     int16_t     scale,toppix;
     int16_t     x1,x2,actx;
     fixed       frac,fracstep;
+    int         rows;           /* row-table path: 0 = no, 1 = yes, tables not built yet, 2 = built */
+    const byte      *keep;      /* this frame's keep[] (SpriteColumnKept)  */
+    wallcache_ent_t *wc;        /* this frame's wall-cache page            */
+    int         mtop, mbot;     /* sprite rows as the wall cache records them */
+    unsigned    mfirst, mlast;
 
     scale = height >> 3;        // low three bits are fractional
 
@@ -227,7 +467,56 @@ void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags)
     actx = xcenter - scale;
     toppix = centery - scale;
 
+    /* Row tables (see BuildSpriteRows) are built on the first column that
+     * is actually drawn, so a sprite hidden behind walls costs nothing. */
+    rows = (scale > 0 && scale <= SPR_FAST_MAXSCALE && viewheight <= SPR_ROWTAB_MAX
+            && curshades == NULL) ? 1 : 0;
+
+    /* 2026-10 (c8): the per-column calls SpriteColumnKept(x) and
+     * WallCacheMarkSpriteColumn(x, toppix, toppix + 2*scale - 1) are done
+     * inline. Everything WallCacheMarkSpriteColumn computes from the row
+     * range -- the clip to the view and the pair range -- is the same for
+     * every column of the sprite, so it is worked out once here; per column
+     * only the record update is left (its x check cannot fail: x1 <
+     * viewwidth <= WV_SCREEN_WIDTH). */
+    keep = SpriteKeepRow();
+    wc   = WallCacheLivePage();
+    mtop = toppix;
+    mbot = toppix + 2 * scale - 1;
+    if (mtop < 0) mtop = 0;
+    if (mbot > viewheight - 1) mbot = viewheight - 1;
+    mfirst = (unsigned)mtop >> 1;
+    mlast  = (unsigned)mbot >> 1;
+
     x2 = (frac >> FRACBITS) + actx;
+
+#ifndef WOLF_SCALESHAPE_C
+    {
+        ss_frame_t f;
+
+        f.linesrc  = linesrc;
+        f.left     = shape->leftpix;
+        f.right    = shape->rightpix;
+        f.frac     = frac;
+        f.fracstep = fracstep;
+        f.actx     = actx;
+        f.x2       = x2;
+        f.height   = height;
+        f.keep     = keep;
+        f.wc       = wc;
+        f.mark     = (mbot >= mtop);
+        f.mfirst   = mfirst;
+        f.mlast    = mlast;
+        f.toppix   = toppix;
+        f.fbbase   = g_pcfx_fb_base;
+        f.rows     = rows;
+#ifdef WOLF_TEST_SCALELINE
+        f.rows     = 0;     /* TEST BUILDS ONLY: every column through ScaleLine */
+#endif
+        f.curshades = curshades;
+        ScaleShape_Loop(&f);
+    }
+#else
 
     for (i = shape->leftpix; i <= shape->rightpix; i++)
     {
@@ -259,19 +548,45 @@ void ScaleShape (int xcenter, int shapenum, int height, uint32_t flags)
              * stream is open. */
             pcfx_present_tick_column((unsigned)x1);
 
-            if (wallheight[x1] < height && !SpriteColumnKept(x1))
+            if (wallheight[x1] < height && !keep[x1])
             {
                 linecmds = &linesrc[shape->dataofs[i - shape->leftpix]];
 
                 /* Sprite rows are [toppix, toppix + 2*scale - 1]: 64 texels
-                 * at fracstep = scale/32 rows each (ScaleLine clips). */
-                WallCacheMarkSpriteColumn(x1, toppix, toppix + 2 * scale - 1);
-                ScaleLine (x1,toppix,fracstep,linesrc,linecmds,curshades);
+                 * at fracstep = scale/32 rows each (ScaleLine clips). Mark
+                 * them in the wall cache (WallCacheMarkSpriteColumn, inline:
+                 * widen a known column's non-zero pair range, set dirty). */
+                if (mbot >= mtop)
+                {
+                    wallcache_ent_t *const ent = &wc[x1];
+                    uint32_t st = ent->stamp;
+
+                    if (st & 1u)
+                    {
+                        unsigned first = mfirst, last = mlast;
+                        if (WALLCACHE_EXT_FIRST(st) < first) first = WALLCACHE_EXT_FIRST(st);
+                        if (WALLCACHE_EXT_LAST(st)  > last)  last  = WALLCACHE_EXT_LAST(st);
+                        st = (st & ~0xfffcu) | (last << 9) | (first << 2);
+                    }
+                    ent->stamp = st | WALLCACHE_DIRTY_BIT;
+                }
+                if (rows && !((uintptr_t)linecmds & 1u))
+                {
+                    if (rows == 1)
+                    {
+                        BuildSpriteRows(SpriteRows(), toppix, fracstep);
+                        rows = 2;
+                    }
+                    ScaleLineRows (s_sprRows,x1,linesrc,linecmds);
+                }
+                else
+                    ScaleLine (x1,toppix,fracstep,linesrc,linecmds,curshades);
             }
 
             x1++;
         }
     }
+#endif
 }
 
 

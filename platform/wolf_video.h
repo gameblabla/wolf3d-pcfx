@@ -183,7 +183,7 @@ void WV_SceneFrameTick(void);
 #define WV_PAD_WEAPON_PREV  0x0400u   /* JOY_VI  -- prev weapon         */
 #define WV_PAD_MENU         0x0800u   /* JOY_RUN -- open/close menu (Esc)*/
 #define WV_PAD_MODE1        0x1000u   /* JOY_MODE1 switch -- autofire (id_in.c) */
-#define WV_PAD_MODE2        0x2000u   /* JOY_MODE2 switch -- diagnostics (WOLF_PCFX_DIAG builds only) */
+#define WV_PAD_MODE2        0x2000u   /* JOY_MODE2 switch -- locked 30/20 fps (wolf_video.c); DIAG builds: probes */
 /* The two MODE bits are SWITCH POSITIONS on a real FX-PAD, not presses: with
  * MODE 1 at B (autofire) they are set on every poll. Any "press anything to
  * continue" test must look at the buttons only, or the title, the level

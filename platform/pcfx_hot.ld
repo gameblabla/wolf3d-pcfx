@@ -30,91 +30,117 @@ SECTIONS
   }
 } INSERT AFTER .text;
 
-/* .wolf_draw_hot: the renderer's draw phase -- DrawPosts + ScalePost
- * (src/wl_draw.c) + ScalePost_Build/Blast (platform/wolf_scalepost.S).
- * ALIGN(1024) starts the cluster on a V810 icache-index-0 boundary; the
- * ASSERT keeps it <= 1 KB total. A contiguous <= 1 KB stretch starting on a
- * 1 KB boundary maps to distinct lines of the 1 KB direct-mapped icache, so
- * the draw phase can never evict itself -- see src/wl_draw.c's
- * deferred-post-list comment. */
-SECTIONS
-{
-  .wolf_draw_hot ALIGN(1024) :
-  {
-    __wolf_draw_hot_start = .;
-    *wolf_scalepost.o(.wolf_draw_hot)
-    __wolf_draw_hot_stepper_end = .;
-    *(.wolf_draw_hot)
-    __wolf_draw_hot_end = .;
-  }
-} INSERT AFTER .text;
-
-/* ORDER IS DELIBERATE, and so is the >1 KB bound.
+/* HOT CODE LAYOUT (2026-10, c9). Replaces the three clusters this file used
+ * to define (.wolf_cast_hot, .wolf_open_hot, .wolf_draw_hot -- see git
+ * history for their reasoning, which this generalises).
  *
- * The phase is DrawPosts (list walk + ScalePost's per-post setup + the
- * wall-cache per-column loop, all inlined into one function) plus the asm
- * stepper pair ScalePost_Build/ScalePost_Blast. Together they no longer fit
- * 1 KB, so SOMETHING in here must alias something else. What aliases what is
- * chosen rather than left to link order: the stepper goes first, so the bytes
- * past 1 KB are DrawPosts' TAIL, and gcc puts exactly the rare paths there --
- * the present-poll call (one post in eight), the tall-post clip call, the
- * yd<=0 / toprow<0 fixups, and the once-per-frame epilogue. Those evict the
- * stepper's head only on the frames/posts that actually run them, instead of
- * the hot per-post code trading places with it on every single post (which is
- * what the pre-merge layout did: DrawPosts and the cache loop sat in plain
- * .text at addresses that aliased the pinned cluster's low sets, 6663 icache
- * misses a frame between them).
+ * The V810's instruction cache is 1 KB, direct-mapped: 128 lines of 8 bytes
+ * (two 4-byte subblocks), line = (address >> 3) & 127, tag = address >> 10.
+ * Two pieces of code whose addresses are equal modulo 1 KB evict each other.
+ * The renderer's per-column and per-post code is about 4.9 KB (the ray cast:
+ * WallRefresh, the Hit/Start handlers, the door handlers; the post pass:
+ * OpenPosts, CalcHeight; the wall drawer: DrawPosts, ScalePost_BuildTab and
+ * its store variant, ScalePost_Blast, ScalePost_ClearOld), so it cannot all
+ * be resident; what matters is WHICH bytes share a line with which. The old
+ * clusters fixed that by hand. The cast cluster alone was twice the cache,
+ * and pcfxemu (Sauce's V810 cycle/icache model) still charged c8 ~34,000
+ * misses a frame while turning in place.
  *
- * If this ever grows past ~1216, re-check with `v810-objdump -d` that the
- * bytes beyond 1024 are still cold blocks -- the bound is not the invariant,
- * the cold-tail overlap is. */
-/* 2026-10: the stepper gained the BuildSpan entry and a general Blast tail
- * (span clearing) and DrawPosts' per-column loop gained the ClearOld call,
- * the span stamp and the kept-sprite-column test: 1400 bytes total with the
- * stepper padded to 512 by Blast's 32-byte alignment. Measured with the
- * headless profiler on the movement bench after span clearing alone (1328):
- * draw-phase icache misses +~700 per frame, well under 1% of a field. The
- * old 1216 bound is kept in the comment above as a thing to re-check, not
- * an invariant; ClearOld/ZeroPairs are deliberately outside the section. */
-ASSERT(__wolf_draw_hot_end - __wolf_draw_hot_start <= 1408,
-       ".wolf_draw_hot's cold-tail overlap budget exceeded -- see pcfx_hot.ld")
-
-/* .wolf_cast_hot: the cast phase's per-column chain -- WallRefresh + the
- * Hit/Start handlers (src/wl_draw.c) + CalcHeight (platform/
- * wolf_calcheight.S). At ~3.7 KB it cannot fit the 1 KB icache, so no <= 1 KB
- * ASSERT here; the win is that the cluster is contiguous at a FIXED 1 KB
- * boundary, making its intra-phase conflict pattern a deliberate constant
- * instead of a re-roll every time unrelated code shifts link addresses (see
- * src/wl_draw.c's WOLF_CASTHOT comment for the measured motivation). */
-/* .wolf_open_hot: the cast phase's SECOND pass -- OpenPosts (src/wl_draw.c)
- * plus CalcHeight (platform/wolf_calcheight.S). It runs once per frame, after
- * the trace loop has finished, so it is a phase of its own: a 1 KB-aligned
- * cluster under 1 KB cannot evict itself, exactly like .wolf_draw_hot's
- * stepper. It shares cache sets with the other phases on purpose -- they never
- * run at the same time, so the cost is one refill of ~600 bytes per frame. */
+ * Now every one of those routines is in a section of its own,
+ * .wolf_hot.<name> (WOLF_HOTFN in src/wl_draw.c, .section lines in the two
+ * .S files), and all of them go into ONE output section below, each at an
+ * explicit offset from its 1 KB-aligned start. The offsets were chosen by a
+ * search over layouts scored with a trace-driven simulation of the cache
+ * above (same model as pcfxemu's V810_RDCACHE), replaying real instruction
+ * traces of the game: 100 game frames of turning in place and 100 of the
+ * door/guard scene. Checked against pcfxemu itself: turning, c8 32.3M misses
+ * over the bench window, this layout ~17M. The gaps between routines are the
+ * point -- they put each routine on the cache lines it shares least with the
+ * code that runs between its calls.
+ *
+ * Changing any of these routines changes the sizes, so re-check the layout:
+ *  - if a routine grows into the next one's offset, the link fails with
+ *    "cannot move location counter backwards" (nothing silent);
+ *  - performance is only as good as the layout fits the code. The tools
+ *    that produced it (trace capture, simulator, search, and the script that
+ *    writes the block below) ship with the c9 source drop, under tools/.
+ *    Without them, any order still works: delete the ". = ..." offsets and
+ *    the routines pack in order, costing a few percent.
+ *
+ * RAM: the section starts where the old clusters did (the first 1 KB
+ * boundary after .text, 0x31400 in c9) and the budget ASSERT keeps it ending
+ * well before the old .wolf_draw_hot did, so .rodata/.data still end ~250
+ * bytes short of .wolf_col_hot's 2 KB alignment step. Past that step the end
+ * of RAM moves up 2 KB and the game no longer reaches gameplay (heap).
+ *
+ * c11: most of these routines are now assembly (platform/*.S), and the
+ * sections are: WallRefreshCast, WallRefreshQ0..Q3 and WallRefreshRare (the
+ * ray cast; WallRefresh is its C wrapper), HitWall (both plain-wall hit
+ * entries), HitVertDoor and HitHorizDoor (C), OpenPostsLoop, DrawPosts (C
+ * wrapper) and DrawPostsLoop, ScalePost_BuildTab, _BuildTabStore, _Blast
+ * and _ClearOld, and PresentPoll (pcfx_present_poll's every-call half: the
+ * column loops call it every eighth column). The layout below was searched
+ * the same way, with tools/layout/opt3.py, which takes the sections and
+ * their sizes from the link map. The ASSERT after the .wolf_col_hot block
+ * stops the link if .rodata/.data push that block past its 2 KB step. */
+/* BEGIN HOT CODE LAYOUT (generated) */
 SECTIONS
 {
-  .wolf_open_hot ALIGN(1024) :
+  .wolf_hot ALIGN(1024) :
   {
-    __wolf_open_hot_start = .;
-    *(.wolf_open_hot)
-    __wolf_open_hot_end = .;
+    __wolf_hot_start = .;
+    . = __wolf_hot_start + 0x0028;  *(.wolf_hot.WallRefreshCast)
+    . = __wolf_hot_start + 0x0208;  *(.wolf_hot.WallRefresh)
+    . = __wolf_hot_start + 0x02B0;  *(.wolf_hot.PresentPoll)
+    . = __wolf_hot_start + 0x037C;  *(.wolf_hot.ScalePost_BuildTabStore)
+    . = __wolf_hot_start + 0x0478;  *(.wolf_hot.OpenPostsLoop)
+    . = __wolf_hot_start + 0x0600;  *(.wolf_hot.DrawPosts)
+    . = __wolf_hot_start + 0x0690;  *(.wolf_hot.HitWall)
+    . = __wolf_hot_start + 0x07E0;  *(.wolf_hot.WallRefreshQ2)
+    . = __wolf_hot_start + 0x08A0;  *(.wolf_hot.ScalePost_Blast)
+    . = __wolf_hot_start + 0x0900;  *(.wolf_hot.ScalePost_ClearOld)
+    . = __wolf_hot_start + 0x09D4;  *(.wolf_hot.WallRefreshQ3)
+    . = __wolf_hot_start + 0x0A8C;  *(.wolf_hot.HitVertDoor)
+    . = __wolf_hot_start + 0x0BE8;  *(.wolf_hot.ScalePost_BuildTab)
+    . = __wolf_hot_start + 0x0D0C;  *(.wolf_cold.*)  /* never runs in play */
+    . = __wolf_hot_start + 0x0D94;  *(.wolf_hot.DrawPostsLoop)
+    . = __wolf_hot_start + 0x0FE4;  *(.wolf_hot.WallRefreshQ1)
+    . = __wolf_hot_start + 0x10B4;  *(.wolf_hot.WallRefreshRare)
+    . = __wolf_hot_start + 0x11D4;  *(.wolf_hot.WallRefreshQ0)
+    . = __wolf_hot_start + 0x13A0;  *(.wolf_hot.HitHorizDoor)
+    *(.wolf_hot.*)                       /* anything not placed above */
+    __wolf_hot_end = .;
   }
 } INSERT AFTER .text;
 
-ASSERT(__wolf_open_hot_end - __wolf_open_hot_start <= 1024,
-       ".wolf_open_hot exceeds the 1 KB icache -- post-open pass would self-evict")
+ASSERT(__wolf_hot_end - __wolf_hot_start <= 0x1580,
+       "hot code layout overflowed its budget (would move .rodata/.data) -- see HOT CODE LAYOUT")
+/* END HOT CODE LAYOUT */
 
+/* .wolf_cold.* (c10): code that never runs during play, taken out of the
+ * middle of .text so that the code linked after it doesn't move (see CODE
+ * PLACEMENT in src/wl_inter.c). The layout block above puts it in one of the
+ * gaps between the hot routines (the COLD line; mkhotld.py's COLD=address).
+ * The gaps are there so that hot routines don't share cache lines with each
+ * other, and code that never runs takes no cache lines, so this costs
+ * nothing, not even .text's headroom below 0x31400. If a regenerated layout
+ * leaves out COLD, the block below catches those sections instead, just after
+ * .text (INSERT AFTER .text puts blocks written later in this file nearer
+ * .text). With COLD placed, it is empty and drops out of the link.
+ *
+ * The check after it: if .text (plus this block, when used) passes 0x31400,
+ * .wolf_hot moves up 1 KB and the end of RAM with it, and the game no longer
+ * reaches gameplay (see RAM above). That used to happen silently. */
 SECTIONS
 {
-  .wolf_cast_hot ALIGN(1024) :
+  .wolf_cold ALIGN(4) :
   {
-    /* WallRefresh first: it must begin exactly on the 1 KB boundary -- see
-     * WOLF_TRACEHOT in src/wl_draw.c. */
-    *(.wolf_cast_hot.trace)
-    *(.wolf_cast_hot)
+    *(.wolf_cold.*)
   }
 } INSERT AFTER .text;
+
+ASSERT(ADDR(.wolf_hot) <= 0x31400,
+       ".text crossed 0x31400: .wolf_hot moved up 1 KB, RAM would run out -- see .wolf_cold in pcfx_hot.ld")
 
 /* .wolf_col_hot: WallRefresh's per-column hot scalar/pointer control block
  * (wallheight/pixelangle pointers, postsource, viewangle, midangle,
@@ -129,6 +155,11 @@ SECTIONS
     *(.wolf_col_hot)
   }
 } INSERT BEFORE .bss;
+
+/* c11: the step above, made a link error instead of a game that runs out of
+ * RAM before gameplay. 0x4B000 is where the block sits in c9-c11. */
+ASSERT(ADDR(.wolf_col_hot) <= 0x4B000,
+       ".wolf_col_hot moved up 2 KB: the end of RAM moves with it and the game runs out of heap -- see RAM under HOT CODE LAYOUT")
 
 ASSERT(__end <= (__stack - 0x1800),
        "PC-FX RAM overflow: less than 6 KiB remains below the stack")

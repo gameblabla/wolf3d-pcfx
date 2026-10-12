@@ -2,6 +2,12 @@
  * code (src/wl_draw.c): the per-column zero-fill / wall-texel-stepper / zero-
  * fill sequence, as ONE leaf routine, ONE call, ONE return, per column.
  *
+ * 2026-10 (c8): the stepper itself is gone from here. Its row -> texel walk
+ * depends only on the post's height, so wl_draw.c builds it once per height
+ * as a table of texel indices (WALL ROW TABLES) and ScalePost_BuildTab below
+ * reads it. The history that follows describes the stepper and the packing
+ * conventions it established, which BuildTab keeps word for word.
+ *
  * 2026-07-21, PACKED-PAIR rewrite (the "sideways renderer" second step --
  * see platform/pcfx_kram.h's top comment for the layout/affine derivation):
  * KRAM BGMODE_256 holds TWO 8bpp pixels per 16-bit word, and under the
@@ -103,257 +109,167 @@
  * every register this file touches still stays inside the caller-saved r6..r19
  * range (see the REGISTER SAFETY note above).
  */
-	/* .wolf_draw_hot: linked contiguously with ScalePost/DrawPosts (their
-	 * only callers) into a 1 KB-aligned, <= 1 KB text cluster so the draw
-	 * phase cannot conflict with itself in the 1 KB direct-mapped icache --
-	 * see src/wl_draw.c's deferred-post-list comment and platform/
-	 * pcfx_hot.ld. */
-	.section .wolf_draw_hot, "ax"
-	.align 2
-	.global	_ScalePost_Build
+	/* c9: every routine below sits in a section of its own (.wolf_hot.*) so
+	 * platform/pcfx_hot.ld can put each at a chosen address -- see the HOT
+	 * CODE LAYOUT comment there. */
+	.global	_ScalePost_BuildTab
+	.global	_ScalePost_BuildTabStore
 	.global	_ScalePost_Blast
 
-_ScalePost_Build:
-	/* r6=botrow  r7=toprow  r8=ywcount  r9=yd
-	   stack: 0[sp]=texptr  4[sp]=remaining  8[sp]=row_start */
-	ld.w	8[sp], r10		/* r10 = row_start (odd)                 */
-	ld.w	0[sp], r11		/* r11 = texptr                          */
-	ld.w	4[sp], r12		/* r12 = remaining                       */
-	ld.w	12[sp], r16		/* r16 = dst (RAM word buffer)           */
-
-	mov	r10, r17
-	sub	r6, r17			/* n1 = row_start - botrow  (bytes)      */
-	shr	1, r17			/* full zero WORDS in the bottom fill    */
-	add	1, r10
-	add	r16, r10		/* r10 = dst + 2*((row_start+1)/2): one past
-					   the column's last word. Every exit fills
-					   up to it (span clearing, 2026-10). */
-	mov	r0, r19			/* phase 0: texture section after fill   */
-	br	.Lfill			/* bottom fill; if botrow is EVEN, n1 is
-					   odd and the dropped half-word is the
-					   pending zero low byte at row botrow+1
-					   (r18 is loaded with 0 at .Ltex_entry) */
-
-/* int ScalePost_BuildSpan(int botrow, int toprow, int ywcount, int yd,
- *                         const unsigned char *texptr, int remaining,
- *                         unsigned short *dst)
- * Span-clearing variant (src/wl_draw.c, ScalePost_DrawCached): emits ONLY the
- * pair words the post itself covers, (botrow>>1) - (toprow>>1) + 1 of them,
- * into KRAM (cursor pre-seeked to pair word botrow>>1, increment -1) and the
- * RAM buffer. No bottom or top zero fill: the caller zeroes just the pairs
- * the previous contents of the column covered outside this post. The texel
- * stepper and its edge handling are the shared code below, byte for byte;
- * the texture-exhausted exits zero-fill the rest of the SPAN (up to r10)
- * instead of the rest of the column. Requires botrow >= toprow. */
-	.global	_ScalePost_BuildSpan
-_ScalePost_BuildSpan:
-	ld.w	0[sp], r11		/* r11 = texptr                          */
-	ld.w	4[sp], r12		/* r12 = remaining                       */
-	ld.w	8[sp], r16		/* r16 = dst (RAM word buffer)           */
-	mov	r6, r10
-	shr	1, r10			/* botrow>>1                             */
-	mov	r7, r17
-	shr	1, r17			/* toprow>>1                             */
-	sub	r17, r10
-	add	1, r10			/* words in the span                     */
-	add	r10, r10
-	add	r16, r10		/* r10 = dst + 2*words (end pointer)     */
-	br	.Ltex_entry
-
-	/* ---- shared zero-WORD fill: ONE copy, entered three times by branch
-	 * (not call). r17 = word count, unrolled 8x. ---- */
-.Lfill:
-.Lfill_bulk:
-	cmp	8, r17
-	blt	.Lfill_tailcheck
-	/* NOTE (measured 2026-07-23): do NOT convert these to the 0xBC000000
-	 * direct-write window the way ScalePost_Blast does. Pairing them into
-	 * ST.W/OUT.W halves the write count but makes the buffer store and the
-	 * KRAM write land in the SAME op class back-to-back, and the V810
-	 * charges +1 when a store immediately follows a store (and +1/+3 for
-	 * back-to-back OUT.H/OUT.W). Only an IMMEDIATELY preceding op of the
-	 * same class counts -- any ordinary ALU op in between resets the
-	 * interlock -- so the st.h/out.h alternation below pays nothing, while
-	 * a buffer-store + window-store pair pays on every word. Measured:
-	 * st.h-to-window static 546->530 / 21.42->20.85 fps; out.w-paired
-	 * fill a wash (21.40). Blast wins from the window only because its
-	 * ld.w/st.w alternation likewise never puts two stores adjacent. */
-	st.h	r0, 0[r16]
-	out.h	r0, 0x604[r0]
-	st.h	r0, 2[r16]
-	out.h	r0, 0x604[r0]
-	st.h	r0, 4[r16]
-	out.h	r0, 0x604[r0]
-	st.h	r0, 6[r16]
-	out.h	r0, 0x604[r0]
-	st.h	r0, 8[r16]
-	out.h	r0, 0x604[r0]
-	st.h	r0, 10[r16]
-	out.h	r0, 0x604[r0]
-	st.h	r0, 12[r16]
-	out.h	r0, 0x604[r0]
-	st.h	r0, 14[r16]
-	out.h	r0, 0x604[r0]
-	addi	16, r16, r16		/* NOT `add 16,r16`: V810's ADD imm form
-					 * is a 5-bit SIGNED field (-16..+15), so 16
-					 * silently assembles as -16. Use the
-					 * 16-bit-immediate ADDI form.            */
-	add	-8, r17
-	br	.Lfill_bulk
-
-.Lfill_tailcheck:
-	cmp	0, r17
-	ble	.Lfill_done
-.Lfill_tail:
-	st.h	r0, 0[r16]
-	out.h	r0, 0x604[r0]
-	add	2, r16
-	add	-1, r17
-	bgt	.Lfill_tail
-
-.Lfill_done:
-	cmp	0, r19			/* phase != 0 -> that was the TOP fill:  */
-	bne	.Lret			/* whole column done, return             */
-
-	/* ---- texture-section entry (phase 0 fill just finished) ----
-	 * r10 becomes row MINUS toprow, not the raw row. The loop's two
-	 * "have we reached the top of the post yet" tests were each a
-	 * `add -1,r10 / cmp r7,r10 / filler / Bcc` quartet; biasing the
-	 * counter lets the ADD's own flags drive the branch, dropping both
-	 * CMPs (2 of 21 instructions per emitted word, in the hottest loop in
-	 * the program). The exits convert back with `add r7, r10` -- r7
-	 * (toprow) is never modified, and .Lskip_tex biases itself the same
-	 * way so both paths reach the shared exits with the same convention. */
-.Ltex_entry:
-	sub	r7, r6
-	add	1, r6			/* r6 = visible wall rows remaining       */
-	cmp	0, r12
-	ble	.Lzero_fresh
-	ld.b	0[r11], r13
-	andi	0xff, r13, r14		/* r14 = current texture colour          */
-
-	/* A wall ending on an EVEN bottom row shares its first pair word with
-	 * the transparent odd row immediately below it. Emit that one pixel
-	 * first; the main loop can then consume two complete wall rows per
-	 * iteration with only one top-bound test per pair. */
-	add	r7, r6
-	add	-1, r6			/* recover botrow for the parity test     */
-	andi	1, r6, r15
-	add	1, r6
-	sub	r7, r6			/* back to wall-row count                 */
-	cmp	0, r15
-	bne	.Lpair_check
-	mov	r14, r15
+/* ---------------------------------------------------------------------------
+ * void ScalePost_BuildTab(const unsigned char *tab, int nwords,
+ *                         const unsigned char *src, unsigned short *dst)
+ *
+ * 2026-10 (c8): the ywcount/yd stepper that used to be here (ScalePost_Build
+ * and ScalePost_BuildSpan, see git history) worked out, row by row, which
+ * texel of the column lands on each screen row. That walk depends only on
+ * the post's height, so src/wl_draw.c now runs it once per height
+ * (ScalePost_BuildSlow, the same arithmetic in C) and keeps the result as a
+ * table of texel INDICES; this routine just reads it: per TWO pair words,
+ * one ld.w for the four indices, four ld.b for the texels, pack, out.h.
+ * No per-row stepping, no texel-advance loop. The words, their order and
+ * the cursor walk are exactly what the stepper produced (frame-hash checked
+ * against it, notes with c8).
+ *
+ * tab (see wl_draw.c, WALL ROW TABLES), in emission order, bottom up:
+ *   [0]   texel index of a lone even bottom row, or 0xFF (-1 as ld.b)
+ *   [1]   texel index of a lone odd top row, or 0xFF
+ *   [2,3] padding
+ *   [4..] (odd row, even row) index pairs, one per whole pair word;
+ *         tab is 4-byte aligned, so the pairs are too
+ * nwords = the post's pair words, (botrow>>1)-(toprow>>1)+1, >= 1; the
+ * whole pairs are nwords minus the lone rows present.
+ * The caller has seeked the KRAM cursor to pair botrow>>1, increment -1.
+ * dst: NULL for a one-column post (the common case while turning: nothing
+ * replays it); otherwise every word also goes to dst[0..nwords-1] for
+ * ScalePost_Blast to replay into the post's other columns.
+ *
+ * Indices are 0..63, so neither ld.b's nor ld.w's sign extension touches
+ * them; texels can be >= 0x80, so the LOW texel of each word is masked and
+ * the high one is shifted into place (its sign bits land above bit 15,
+ * which out.h/st.h never write).
+ * Scheduling: each loop's counter ADD is the last flag writer before its
+ * BGT, with only flag-neutral st.h/out.h between; a filler MOV sits between
+ * every other flag writer and its branch (V810 2-cycle flag-forwarding
+ * stall). The two out.h of a no-store pass are split by the second word's
+ * packing (back-to-back OUTs pay +1..+3); in the store variant st.h and
+ * out.h alternate (different op classes, no penalty -- measured 2026-07-23,
+ * see git history of the old fill loop).
+ *
+ * c9: FOUR pair words (eight rows) per pass in both loops: two ld.w for the
+ * eight indices, then the eight texel loads, then pack and write. Same words
+ * in the same order. Against two per pass: fewer loop branches, and the
+ * table/texture alternation (each switch between them is a different DRAM
+ * page) happens once per eight rows instead of once per four. A remainder
+ * of 0..3 pairs goes through a one-pair loop. The store variant is its own
+ * section (_ScalePost_BuildTabStore, reached with jr), so the layout can put
+ * it apart from the no-store path -- see platform/pcfx_hot.ld.
+ *
+ * Leaf; r6..r19 only, all caller-saved (see REGISTER SAFETY above).
+ * ------------------------------------------------------------------------ */
+	/* ---- store variant: posts wider than one column -----------------
+	 * entered from below with r6 -> pairs, r7 = whole pairs, r8 = src,
+	 * r9 = dst (lone bottom already stored), r11 = lone top index */
+	.section .wolf_hot.ScalePost_BuildTabStore, "ax"
+	.align 2
+_ScalePost_BuildTabStore:
+	mov	r7, r10
+	shr	2, r10			/* r10 = groups of four whole pairs        */
+	mov	r16, r16
+	be	.Lbt_s_one
+.Lbt_s4:
+	ld.w	0[r6], r12		/* pairs 0,1: lo0 | hi0<<8 | lo1<<16 | hi1<<24 */
+	ld.w	4[r6], r13		/* pairs 2,3                               */
+	add	8, r6
+	add	8, r9
+	andi	0xff, r12, r14		/* lo0                                     */
+	shr	8, r12
+	andi	0xff, r12, r15		/* hi0                                     */
+	shr	8, r12
+	andi	0xff, r12, r16		/* lo1                                     */
+	shr	8, r12			/* hi1                                     */
+	andi	0xff, r13, r17		/* lo2                                     */
+	shr	8, r13
+	andi	0xff, r13, r18		/* hi2                                     */
+	shr	8, r13
+	andi	0xff, r13, r19		/* lo3                                     */
+	shr	8, r13			/* hi3                                     */
+	add	r8, r14
+	add	r8, r15
+	add	r8, r16
+	add	r8, r12
+	add	r8, r17
+	add	r8, r18
+	add	r8, r19
+	add	r8, r13
+	ld.b	0[r14], r14
+	ld.b	0[r15], r15
+	ld.b	0[r16], r16
+	ld.b	0[r12], r12
+	ld.b	0[r17], r17
+	ld.b	0[r18], r18
+	ld.b	0[r19], r19
+	ld.b	0[r13], r13
+	andi	0xff, r14, r14
 	shl	8, r15
-	st.h	r15, 0[r16]
+	or	r14, r15		/* word 0                                  */
+	st.h	r15, -8[r9]
 	out.h	r15, 0x604[r0]
-	add	2, r16
-	addi	-32, r8, r8
-	mov	r16, r16
-	bgt	.Lfirst_advanced
-.Lfirst_rf:
-	add	-1, r11
-	add	-1, r12
-	add	r9, r8
-	mov	r16, r16
-	ble	.Lfirst_rf
-	cmp	0, r12
-	mov	r16, r16
-	ble	.Lfirst_exhausted
-	ld.b	0[r11], r13
-	andi	0xff, r13, r14
-.Lfirst_advanced:
-	add	-1, r6
-	mov	r16, r16
-	ble	.Lwall_complete
-
-.Lpair_check:
-	cmp	2, r6
-	blt	.Lodd_tail
-.Lpair_loop:
-	mov	r14, r18		/* low byte: current odd display row      */
-	addi	-32, r8, r8
-	mov	r16, r16
-	bgt	.Llow_advanced
-.Llow_rf:
-	add	-1, r11
-	add	-1, r12
-	add	r9, r8
-	mov	r16, r16
-	ble	.Llow_rf
-	cmp	0, r12
-	mov	r16, r16
-	ble	.Llow_exhausted
-	ld.b	0[r11], r13
-	andi	0xff, r13, r14
-.Llow_advanced:
-	mov	r14, r15
-	shl	8, r15
-	or	r18, r15
-	st.h	r15, 0[r16]
-	out.h	r15, 0x604[r0]
-	add	2, r16
-	addi	-32, r8, r8
-	mov	r16, r16
-	bgt	.Lhigh_advanced
-.Lhigh_rf:
-	add	-1, r11
-	add	-1, r12
-	add	r9, r8
-	mov	r16, r16
-	ble	.Lhigh_rf
-	cmp	0, r12
-	mov	r16, r16
-	ble	.Lhigh_exhausted
-	ld.b	0[r11], r13
-	andi	0xff, r13, r14
-.Lhigh_advanced:
-	add	-2, r6
-	cmp	2, r6
-	mov	r16, r16
-	bge	.Lpair_loop
-	br	.Lodd_tail
-
-.Lodd_tail:
-	cmp	0, r6
-	ble	.Lwall_complete
-	st.h	r14, 0[r16]		/* odd top row; transparent even partner */
-	out.h	r14, 0x604[r0]
-	add	2, r16
-
-.Lwall_complete:
-	mov	r10, r17
-	sub	r16, r17		/* bytes left to the end pointer         */
-	shr	1, r17			/* = words of top fill (toprow>>1 in the
-					   full column, 0 in a span)             */
-	mov	1, r19
-	br	.Lfill
-
-.Lfirst_exhausted:
-	add	-1, r6
-	br	.Lzero_fresh
-.Lhigh_exhausted:
-	add	-2, r6
-	br	.Lzero_fresh
-.Llow_exhausted:
-	st.h	r18, 0[r16]		/* low wall pixel + transparent high byte */
+	andi	0xff, r16, r16
+	shl	8, r12
+	or	r16, r12		/* word 1                                  */
+	st.h	r12, -6[r9]
+	out.h	r12, 0x604[r0]
+	andi	0xff, r17, r17
+	shl	8, r18
+	or	r17, r18		/* word 2                                  */
+	st.h	r18, -4[r9]
 	out.h	r18, 0x604[r0]
-	add	2, r16
-	add	-1, r6
-.Lzero_fresh:
-	mov	r10, r17
-	sub	r16, r17		/* texture exhausted: zero whatever is   */
-	shr	1, r17			/* left up to the end pointer            */
-	mov	1, r19
-	br	.Lfill
-
-.Lret:
+	andi	0xff, r19, r19
+	shl	8, r13
+	or	r19, r13		/* word 3                                  */
+	add	-1, r10
+	st.h	r13, -2[r9]
+	out.h	r13, 0x604[r0]
+	bgt	.Lbt_s4
+.Lbt_s_one:
+	andi	3, r7, r17		/* 0..3 whole pairs left                   */
+	mov	r16, r16
+	be	.Lbt_s_top
+.Lbt_s1:
+	ld.h	0[r6], r12
+	add	2, r6
+	add	2, r9
+	andi	0xff, r12, r13
+	shr	8, r12
+	add	r8, r13
+	add	r8, r12
+	ld.b	0[r13], r13
+	ld.b	0[r12], r12
+	andi	0xff, r13, r13
+	shl	8, r12
+	or	r13, r12
+	add	-1, r17
+	st.h	r12, -2[r9]
+	out.h	r12, 0x604[r0]
+	bgt	.Lbt_s1
+.Lbt_s_top:
+	cmp	0, r11
+	mov	r16, r16
+	blt	.Lbt_s_done
+	add	r8, r11
+	ld.b	0[r11], r11
+	andi	0xff, r11, r11		/* odd row low; even partner above = 0     */
+	st.h	r11, 0[r9]
+	out.h	r11, 0x604[r0]
+.Lbt_s_done:
 	jmp	[r31]
+	.size	_ScalePost_BuildTabStore, .-_ScalePost_BuildTabStore
 
 /* ---------------------------------------------------------------------------
  * void ScalePost_Blast(const unsigned short *src, int nwords)
  *
- * Stream a column built by ScalePost_Build into KRAM through the already-seeked
+ * Stream a column built by ScalePost_BuildTab into KRAM through the already-seeked
  * write cursor (caller does FB_at(start, -1)). Reads the buffer 32 bits at a
  * time -- src is 4-byte aligned and the low half is the earlier word, which is
  * the one that must be emitted first -- and is unrolled 4 words deep, so the
@@ -362,9 +278,8 @@ _ScalePost_BuildSpan:
  *
  * Leaf; uses only r6..r9, all caller-saved.
  * ------------------------------------------------------------------------ */
-	.align 5			/* 32-byte aligned: keeps this routine out of
-				 * ScalePost_Build's last profile bucket, so the
-				 * two are attributed separately */
+	.section .wolf_hot.ScalePost_Blast, "ax"
+	.align 2
 _ScalePost_Blast:
 	/* r6 = src, r7 = nwords (nonzero multiple of 8)
 	 *
@@ -389,7 +304,12 @@ _ScalePost_Blast:
 	 * from 8 port transactions to 4 stores.
 	 */
 	movhi	0xBC00, r0, r10		/* r10 = KRAM direct-write window       */
-	cmp	8, r7
+	/* c11: the count runs as nwords - 8 so the loop's own decrement sets
+	 * the flags its branch reads, with stores between (no flag stall); the
+	 * 0..7 words left go out as pairs through the window, an odd last one
+	 * through the port. Same words, same order. */
+	add	-8, r7			/* nwords - 8                           */
+	nop
 	blt	.Lblast_tail
 .Lblast:
 	ld.w	0[r6], r8
@@ -399,22 +319,269 @@ _ScalePost_Blast:
 	ld.w	8[r6], r8
 	st.w	r8, 0[r10]
 	ld.w	12[r6], r9
-	st.w	r9, 0[r10]
-	addi	16, r6, r6		/* NOT `add 16,r6` -- 5-bit signed imm,
-					 * see the fill loop's note above       */
 	add	-8, r7
-	cmp	8, r7
+	st.w	r9, 0[r10]
+	movea	16, r6, r6
 	bge	.Lblast
-	/* 2026-10 span clearing: nwords is now any count >= 1 (a post's own
-	 * pair words, not the whole column). The 0..7 remaining words go one
-	 * at a time through the port. */
 .Lblast_tail:
-	cmp	0, r7
-	ble	.Lblast_done
+	add	8, r7			/* 0..7 words left                      */
+	mov	r7, r11
+	shr	1, r11			/* pairs                                */
+	nop
+	be	.Lblast_odd
+.Lblast_pair:
+	ld.w	0[r6], r8
+	add	-1, r11
+	st.w	r8, 0[r10]		/* two words, low half first            */
+	movea	4, r6, r6
+	bgt	.Lblast_pair
+.Lblast_odd:
+	andi	1, r7, r7
+	nop
+	be	.Lblast_done
 	ld.h	0[r6], r8
 	out.h	r8, 0x604[r0]
-	add	2, r6
-	add	-1, r7
-	br	.Lblast_tail
 .Lblast_done:
 	jmp	[r31]
+	.size	_ScalePost_Blast, .-_ScalePost_Blast
+
+	.section .wolf_hot.ScalePost_BuildTab, "ax"
+	.align 2
+_ScalePost_BuildTab:
+	/* r6 = tab  r7 = nwords  r8 = src  r9 = dst or NULL */
+	ld.b	0[r6], r10		/* lone bottom (even) row's index, -1 none */
+	ld.b	1[r6], r11		/* lone top (odd) row's index, -1 none     */
+	add	4, r6			/* r6 -> whole pairs                       */
+	cmp	0, r10
+	mov	r16, r16
+	blt	.Lbt_nobot
+	add	r8, r10
+	ld.b	0[r10], r10		/* texel                                   */
+	add	-1, r7
+	shl	8, r10			/* even row high; odd partner below = 0    */
+	out.h	r10, 0x604[r0]
+	cmp	0, r9
+	mov	r16, r16
+	be	.Lbt_nobot
+	st.h	r10, 0[r9]
+	add	2, r9
+.Lbt_nobot:
+	cmp	0, r11
+	mov	r16, r16
+	blt	.Lbt_cnt
+	add	-1, r7			/* the lone top row is not a whole pair    */
+.Lbt_cnt:
+	cmp	0, r9
+	mov	r16, r16
+	be	.Lbt_nostore
+	jr	_ScalePost_BuildTabStore	/* (own section: out of a Bcc's reach) */
+.Lbt_nostore:
+	/* ---- no-store path: one-column posts ---- */
+	mov	r7, r10
+	shr	2, r10			/* r10 = groups of four whole pairs        */
+	mov	r16, r16
+	be	.Lbt_n_one
+.Lbt_n4:
+	ld.w	0[r6], r12		/* pairs 0,1: lo0 | hi0<<8 | lo1<<16 | hi1<<24 */
+	ld.w	4[r6], r13		/* pairs 2,3                               */
+	add	8, r6
+	andi	0xff, r12, r14		/* lo0                                     */
+	shr	8, r12
+	andi	0xff, r12, r15		/* hi0                                     */
+	shr	8, r12
+	andi	0xff, r12, r16		/* lo1                                     */
+	shr	8, r12			/* hi1                                     */
+	andi	0xff, r13, r17		/* lo2                                     */
+	shr	8, r13
+	andi	0xff, r13, r18		/* hi2                                     */
+	shr	8, r13
+	andi	0xff, r13, r19		/* lo3                                     */
+	shr	8, r13			/* hi3                                     */
+	add	r8, r14
+	add	r8, r15
+	add	r8, r16
+	add	r8, r12
+	add	r8, r17
+	add	r8, r18
+	add	r8, r19
+	add	r8, r13
+	ld.b	0[r14], r14
+	ld.b	0[r15], r15
+	ld.b	0[r16], r16
+	ld.b	0[r12], r12
+	ld.b	0[r17], r17
+	ld.b	0[r18], r18
+	ld.b	0[r19], r19
+	ld.b	0[r13], r13
+	andi	0xff, r14, r14
+	shl	8, r15
+	or	r14, r15		/* word 0                                  */
+	out.h	r15, 0x604[r0]
+	andi	0xff, r16, r16
+	shl	8, r12
+	or	r16, r12		/* word 1                                  */
+	out.h	r12, 0x604[r0]
+	andi	0xff, r17, r17
+	shl	8, r18
+	or	r17, r18		/* word 2                                  */
+	out.h	r18, 0x604[r0]
+	andi	0xff, r19, r19
+	shl	8, r13
+	or	r19, r13		/* word 3                                  */
+	add	-1, r10
+	out.h	r13, 0x604[r0]
+	bgt	.Lbt_n4
+.Lbt_n_one:
+	andi	3, r7, r17		/* 0..3 whole pairs left                   */
+	mov	r16, r16
+	be	.Lbt_n_top
+.Lbt_n1:
+	ld.h	0[r6], r12
+	add	2, r6
+	andi	0xff, r12, r13
+	shr	8, r12
+	add	r8, r13
+	add	r8, r12
+	ld.b	0[r13], r13
+	ld.b	0[r12], r12
+	andi	0xff, r13, r13
+	shl	8, r12
+	or	r13, r12
+	add	-1, r17
+	out.h	r12, 0x604[r0]
+	bgt	.Lbt_n1
+.Lbt_n_top:
+	cmp	0, r11
+	mov	r16, r16
+	blt	.Lbt_n_done
+	add	r8, r11
+	ld.b	0[r11], r11
+	andi	0xff, r11, r11		/* odd row low; even partner above = 0     */
+	out.h	r11, 0x604[r0]
+.Lbt_n_done:
+	jmp	[r31]
+	.size	_ScalePost_BuildTab, .-_ScalePost_BuildTab
+
+
+/* ---------------------------------------------------------------------------
+ * void ScalePost_ClearOld(uint32_t oldstamp, uint32_t col0,
+ *                         uint32_t newstamp, unsigned lastpair)
+ *
+ * 2026-10 (c9): span clearing's per-column zeroing, moved here from C
+ * (src/wl_draw.c used to carry it as a noinline function in plain .text).
+ * Same writes in the same order: zero the pair words the column held before
+ * (old stamp's range; the whole column [0, lastpair] if the old stamp is not
+ * valid) that the new post does not cover -- below the post first, then
+ * above it; for an empty new post, the old range in one run. Each run is one
+ * cursor seek (pair `last`, increment -1), then zero pairs through the
+ * 0xBC000000 window (two KRAM words per st.w), a last odd word through the
+ * port -- exactly ScalePost_ZeroPairs.
+ *
+ * Why asm: it is called once per redrawn column from DrawPosts' column
+ * loop, and from plain .text (as C) it landed on the same 1 KB icache lines
+ * as that loop: pcfxemu charged the pair of them ~12,000 misses a frame while
+ * turning. platform/pcfx_hot.ld places it with the rest of the draw phase --
+ * see the HOT CODE LAYOUT comment there.
+ *
+ * 2026-10 (c11): the two runs are written out (no run loop), every branch
+ * has a flag-neutral instruction between it and the instruction that set
+ * its flags (the V810's 2-cycle flag stall), and the seek's out.w no longer
+ * follows an out directly. `lastpair` is no longer read from r9: it is
+ * needed only when the old record is invalid (rare), and is then worked out
+ * here from viewheight -- (viewheight - 1) >> 1, the value every caller
+ * passed. DrawPosts (wolf_drawposts.S) uses the register it frees.
+ *
+ * Stamp layout (src/wl_def.h): bit 0 valid, pair range first = bits 2-8,
+ * last = bits 9-15; an empty post is first 0x7f, last 0 (first > last).
+ * Leaf; r6..r19 only, all caller-saved.
+ * ------------------------------------------------------------------------ */
+	/* One zeroing run, pairs \hi down to \lo (nothing when hi < lo): seek
+	 * pair col0 + hi with increment -1, zero pairs two KRAM words per st.w
+	 * through the window (r6), an odd last word through the port.
+	 * In: r7 col0, r18 0x8003FFFF, r19 increment field, r6 window.
+	 * Clobbers r8, r14, r15, r16, r17 (not r10..r13: run 2 needs them). */
+	.macro	ZERO_RUN tag
+	cmp	r14, r15
+	mov	r15, r8
+	blt	.Lz\tag\()_done
+	add	r7, r8			/* col0 + hi                               */
+	and	r18, r8
+	or	r19, r8
+	sub	r14, r15		/* words - 1                               */
+	mov	13, r16			/* KRAMWA                                  */
+	out.h	r16, 0x600[r0]
+	mov	14, r17			/* KRAMWD                                  */
+	out.w	r8, 0x604[r0]
+	add	-1, r15			/* words - 2                               */
+	out.h	r17, 0x600[r0]
+	blt	.Lz\tag\()_odd
+.Lz\tag\()_2:
+	add	-2, r15
+	st.w	r0, 0[r6]		/* two zero words                          */
+	bge	.Lz\tag\()_2
+.Lz\tag\()_odd:
+	cmp	-1, r15			/* -1: one word left, -2: none             */
+	mov	r15, r8
+	bne	.Lz\tag\()_done
+	out.h	r0, 0x604[r0]
+.Lz\tag\()_done:
+	.endm
+
+	.section .wolf_hot.ScalePost_ClearOld, "ax"
+	.align 2
+	.global	_ScalePost_ClearOld
+_ScalePost_ClearOld:
+	/* r6 = oldstamp  r7 = col0  r8 = newstamp  (r9 not read) */
+	shr	2, r8
+	andi	0x7f, r8, r10		/* r10 = nfirst                            */
+	shr	7, r8
+	andi	0x7f, r8, r11		/* r11 = nlast                             */
+	andi	1, r6, r12		/* old record valid?                       */
+	movhi	0x8004, r0, r18
+	be	.Lco_all
+	shr	2, r6
+	andi	0x7f, r6, r12		/* r12 = ofirst                            */
+	shr	7, r6
+	andi	0x7f, r6, r13		/* r13 = olast                             */
+	cmp	r12, r13
+	movea	-1, r18, r18		/* r18 = 0x8003FFFF: address + page bit    */
+	bge	.Lco_have
+	jmp	[r31]			/* olast < ofirst: the column held nothing */
+.Lco_all:
+	movhi	hi(_viewheight), r0, r13
+	ld.w	lo(_viewheight)[r13], r13
+	mov	0, r12			/* ofirst = 0                              */
+	add	-1, r13
+	shr	1, r13			/* olast = lastpair                        */
+	movea	-1, r18, r18
+.Lco_have:
+	/* r12 = ofirst <= r13 = olast */
+	movhi	0x0FFC, r0, r19		/* r19 = increment -1 in KRAMWA's field    */
+	cmp	r10, r11
+	movhi	0xBC00, r0, r6		/* r6 = KRAM direct-write window           */
+	blt	.Lco_empty		/* nlast < nfirst: the new post is empty   */
+	/* run 1, below the post: [max(ofirst, nlast + 1), olast] */
+	add	1, r11
+	mov	r12, r14
+	cmp	r12, r11
+	mov	r13, r15
+	blt	1f
+	mov	r11, r14
+1:	ZERO_RUN 1
+	/* run 2, above it: [ofirst, min(olast, nfirst - 1)]
+	 * (either run is empty, hi < lo, when the old range does not reach past
+	 * the post on that side; signed compares, values are 0..128 or -1) */
+	add	-1, r10
+	mov	r12, r14
+	cmp	r13, r10
+	mov	r13, r15
+	bgt	.Lco_run2
+	mov	r10, r15
+.Lco_run2:
+	ZERO_RUN 2
+	jmp	[r31]
+.Lco_empty:
+	mov	r12, r14		/* empty post: zero [ofirst, olast], once  */
+	mov	r13, r15
+	br	.Lco_run2
+	.size	_ScalePost_ClearOld, .-_ScalePost_ClearOld

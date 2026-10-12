@@ -1346,6 +1346,51 @@ void PlayLoop (void)
 
         CheckKeys ();
 
+#ifdef WOLF_TEST_ENDLEVEL
+        /* TEST BUILDS ONLY: end floor 1 after WOLF_TEST_ENDLEVEL frames, to
+         * reach the intermission, a level load or (WOLF_TEST_ENDSTATE=
+         * ex_victorious) the Victory page from a script; WOLF_TEST_ENDMAP
+         * sets the floor number first (9 = the secret floor's page). */
+        {
+            static int n;
+            if (gamestate.mapon == 0 && ++n == WOLF_TEST_ENDLEVEL)
+            {
+#ifdef WOLF_TEST_ENDMAP
+                gamestate.mapon = WOLF_TEST_ENDMAP;
+#endif
+#ifdef WOLF_TEST_ENDSTATE
+                playstate = WOLF_TEST_ENDSTATE;
+#else
+                playstate = ex_completed;
+#endif
+            }
+        }
+#endif
+
+#ifdef WOLF_TEST_PUSHWALL
+        /* TEST BUILDS ONLY: on frame WOLF_TEST_PUSHWALL of floor 1, stand the
+         * player south of the floor's first pushwall that slides two tiles
+         * (tile 10,13; the first, scanning rows from the top), facing it, and
+         * push it north, so a script can follow the sliding wall (the ray
+         * cast's pushwall paths, and its back tile once the player walks in
+         * behind it). */
+        {
+            static int n;
+            if (gamestate.mapon == 0 && ++n == WOLF_TEST_PUSHWALL && !pwallstate)
+            {
+                player->tilex = 10;
+                player->tiley = 14;
+                player->x = (10L << TILESHIFT) + TILEGLOBAL / 2;
+                player->y = (14L << TILESHIFT) + TILEGLOBAL / 2;
+                player->angle = 90;
+                if (VALIDAREA(MAPSPOT(10, 14, 0)))
+                    player->areanumber = MAPSPOT(10, 14, 0) - AREATILE;
+                PushWall(10, 13, di_north);
+            }
+        }
+#endif
+
+
 //
 // debug aids
 //

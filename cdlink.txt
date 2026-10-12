@@ -1,24 +1,16 @@
 binary ./out.bin
-lbaheader src/generated/lbas.h
-# Leading CD-DA warning/lead track ahead of the MODE1 data track (data
-# becomes track 02), matching every retail/PC-FXGA disc surveyed (see
-# doom-pcfx's cdlink.txt, same convention/asset) -- the standard PC-FX BIOS
-# boot path expects this and otherwise hangs at the software menu.
 track1audio TRACK1.wav
-# CD-DA soundtrack: every .wav in ../Music becomes an audio track (3..N,
-# right after the data track), and cdda_tracks.h maps each WAV stem to its
-# track number for src/id_sd.c (see AUDIO_MAPPING.md for the Song* -> level
-# mapping this is built against).
-cddadir ../Music
-cddaheader src/generated/cdda_tracks.h
-name WOLFENSTEIN 3D
-maker Claude
-makerid ANTH
-date 20260720
-country JP
-version 01
 append src/generated/wolf_bootpack.bin
 append src/generated/wolf_mappacks.bin
 append src/generated/wolf_rainbow_floor.bin
 append src/generated/wolf_sfx.bin
 append src/generated/wolf_title.bin
+lbaheader src/generated/lbas.h
+cddadir ../Music
+cddaheader src/generated/cdda_tracks.h
+name WOLFENSTEIN 3D
+makerid ANT
+maker Claude
+date 20260727
+country 0
+version 1

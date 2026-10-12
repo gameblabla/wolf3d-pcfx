@@ -1271,6 +1271,22 @@ void SimpleScaleShape (int xcenter, int shapenum, int height);
 void WallCacheInvalidate (void);
 void WallCacheMarkSpriteColumn (int x, int toprow, int botrow);
 int  SpriteColumnKept (int x);           /* wl_draw.c: column's sprite pixels are already right */
+/* wl_draw.c's per-(page, column) wall-cache record (see the SPAN CLEARING
+ * comment there for the stamp layout); here so ScaleShape can mark sprite
+ * columns inline. */
+typedef struct {
+    const byte *source;
+    uint32_t    stamp;
+} __attribute__((aligned(4))) wallcache_ent_t;
+#define WALLCACHE_STAMP(h, first, last) \
+    (((uint32_t)(uint16_t)(h) << 16) | ((uint32_t)(last) << 9) | ((uint32_t)(first) << 2) | 1u)
+#define WALLCACHE_DIRTY_BIT  2u
+#define WALLCACHE_EXT_FIRST(st) (((st) >> 2) & 0x7fu)
+#define WALLCACHE_EXT_LAST(st)  (((st) >> 9) & 0x7fu)
+#define WALLCACHE_EXT_EMPTY_FIRST 0x7fu       /* first > last: holds nothing */
+#define WALLCACHE_EXT_EMPTY_LAST  0u
+const byte      *SpriteKeepRow (void);    /* wl_draw.c: this frame's keep[]          */
+wallcache_ent_t *WallCacheLivePage (void);/* wl_draw.c: this frame's wall-cache page */
 void ScaleShapeColumns (int xcenter, int shapenum, int height, uint32_t *sig);  /* wl_scale.c */
 #define SPRSIG_NONE   0u
 #define SPRSIG_MULTI  0xFFFFFFFFu

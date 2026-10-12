@@ -58,18 +58,51 @@ int32_t lastBreathTime = 0;
 #define IX_RATSECRET_C   8      /* column IX_RATIO_C -- 9/11/13 chars long     */
 #define IX_RATTREASURE_C 4
 
+/* 2026-10 (c10): VERTICAL PLACEMENT. Both stat pages were laid out from the
+ * very top line of the 240-line screen: this page's headline ("floor N" /
+ * "completed", or "secret floor") on rows 0-15, Victory's portrait from row 8.
+ * A TV's overscan hides the top lines, and so does Mednafen's default view, so
+ * the headline was cut off. Neither page shows the HUD strip (the bottom 32
+ * rows are as free as the rest), so each is moved down, as a whole, to sit
+ * centred on the full 240 lines. Every y on the two pages goes through these:
+ * IXWrite/VXWrite for the 16x16 letters (Write's rows, plus the offset in
+ * pixels), and the offset added to the few pics drawn by pixel row. */
+#define IX_TOP          20      /* LevelCompleted: rows 0..200 -> 20..220      */
+#define VX_TOP          28      /* Victory: rows 8..176 -> 36..204             */
+
+static void WriteY (int x, int ny, const char *string);  /* Write, pixel row */
+
+/* 2026-10 (c10): CODE PLACEMENT. The placement above makes this file's code
+ * 60 bytes longer (a pixel row needs a 4-byte immediate where a row number
+ * fitted in 2, plus the Write wrapper). Everything linked after this file --
+ * the game loop, actors, player, video, sound -- would move up 60 bytes onto
+ * different instruction-cache lines (1 KB, direct mapped; see the HOT CODE
+ * LAYOUT notes in platform/pcfx_hot.ld), and that alone cost 0.1% on the
+ * turning bench. So this file's .text is kept at exactly c9's length: Write
+ * and ClearSplitVWB (64 bytes; neither runs during play) go in .wolf_cold.*
+ * sections, which the link script puts in a gap between the hot routines
+ * (code that never runs takes no cache lines), and WriteY's section carries
+ * the 4 bytes left over. Every function outside this file keeps its c9
+ * address, and .text ends where it did. If this file changes size again
+ * nothing breaks: the code after it just moves. */
+#define WOLF_COLDFN(n) __attribute__((section(".wolf_cold." #n)))
+__asm__ (".section .text.WriteY,\"ax\",@progbits\n\t.skip 4\n\t.previous");
+#define IXWrite(x, y, s)  WriteY ((x), (y) * 8 + IX_TOP, (s))
+#define VXWrite(x, y, s)  WriteY ((x), (y) * 8 + VX_TOP, (s))
+
 /* The BJ portrait, at its full 104x88. It shares a vertical band with the stat
  * column beside it: below the headline (which ends at y32) and above the ratio
  * rows (which start at y152). 88 tall centred in that 120-tall band puts it at
- * y48, with an equal 16px above and below. VWB_DrawPic masks x to a multiple
- * of 8, so IX_GUY_X must be one; y is not masked. */
+ * y48, with an equal 16px above and below (all before IX_TOP is added).
+ * VWB_DrawPic masks x to a multiple of 8, so IX_GUY_X must be one; y is not
+ * masked. */
 #define IX_GUY_X         0
-#define IX_GUY_Y        48
+#define IX_GUY_Y        (48 + IX_TOP)
 #define IX_GUY_W       104
 #define IX_GUY_H        88
 
 #define IX_BJWINS_X      8      /* Victory's 88x88 L_BJWINSPIC */
-#define IX_BJWINS_Y      8
+#define IX_BJWINS_Y     (8 + VX_TOP)
 
 
 //==========================================================================
@@ -82,7 +115,7 @@ int32_t lastBreathTime = 0;
 ==================
 */
 
-void
+WOLF_COLDFN(ClearSplitVWB) void
 ClearSplitVWB (void)
 {
     WindowX = 0;
@@ -228,20 +261,20 @@ Victory (void)
     VWB_DrawPic (0, 0, C_ENDRATIOSPIC);
 #endif
 #else
-    Write (IX_TEXT_C, 2, STR_YOUWIN);
+    VXWrite (IX_TEXT_C, 2, STR_YOUWIN);
 
-    Write (IX_TEXT_C, TIMEY - 4, "total\ntime");
+    VXWrite (IX_TEXT_C, TIMEY - 4, "total\ntime");
 
-    Write (8, RATIOY - 3, "averages");
+    VXWrite (8, RATIOY - 3, "averages");
 
 #ifdef SPANISH
-    Write (RATIOX + 2, RATIOY, STR_RATKILL);
-    Write (RATIOX + 2, RATIOY + 2, STR_RATSECRET);
-    Write (RATIOX + 2, RATIOY + 4, STR_RATTREASURE);
+    VXWrite (RATIOX + 2, RATIOY, STR_RATKILL);
+    VXWrite (RATIOX + 2, RATIOY + 2, STR_RATSECRET);
+    VXWrite (RATIOX + 2, RATIOY + 4, STR_RATTREASURE);
 #else
-    Write (RATIOX + 8, RATIOY, STR_RATKILL);
-    Write (RATIOX + 4, RATIOY + 2, STR_RATSECRET);
-    Write (RATIOX, RATIOY + 4, STR_RATTREASURE);
+    VXWrite (RATIOX + 8, RATIOY, STR_RATKILL);
+    VXWrite (RATIOX + 4, RATIOY + 2, STR_RATSECRET);
+    VXWrite (RATIOX, RATIOY + 4, STR_RATTREASURE);
 #endif
 
 #endif
@@ -276,28 +309,28 @@ Victory (void)
         min = sec = 99;
 
     i = TIMEX * 8;
-    VWB_DrawPic (i, TIMEY * 8, L_NUM0PIC + (min / 10));
+    VWB_DrawPic (i, TIMEY * 8 + VX_TOP, L_NUM0PIC + (min / 10));
     i += 2 * 8;
-    VWB_DrawPic (i, TIMEY * 8, L_NUM0PIC + (min % 10));
+    VWB_DrawPic (i, TIMEY * 8 + VX_TOP, L_NUM0PIC + (min % 10));
     i += 2 * 8;
-    Write (i / 8, TIMEY, ":");
+    VXWrite (i / 8, TIMEY, ":");
     i += 1 * 8;
-    VWB_DrawPic (i, TIMEY * 8, L_NUM0PIC + (sec / 10));
+    VWB_DrawPic (i, TIMEY * 8 + VX_TOP, L_NUM0PIC + (sec / 10));
     i += 2 * 8;
-    VWB_DrawPic (i, TIMEY * 8, L_NUM0PIC + (sec % 10));
+    VWB_DrawPic (i, TIMEY * 8 + VX_TOP, L_NUM0PIC + (sec % 10));
     VW_UpdateScreen ();
 
     itoa (kr, tempstr, 10);
     x = RATIOX + 24 - (int) strlen(tempstr) * 2;
-    Write (x, RATIOY, tempstr);
+    VXWrite (x, RATIOY, tempstr);
 
     itoa (sr, tempstr, 10);
     x = RATIOX + 24 - (int) strlen(tempstr) * 2;
-    Write (x, RATIOY + 2, tempstr);
+    VXWrite (x, RATIOY + 2, tempstr);
 
     itoa (tr, tempstr, 10);
     x = RATIOX + 24 - (int) strlen(tempstr) * 2;
-    Write (x, RATIOY + 4, tempstr);
+    VXWrite (x, RATIOY + 4, tempstr);
 
 #ifndef SPANISH
 #ifndef UPLOAD
@@ -310,11 +343,11 @@ Victory (void)
      * column (x=240) has no room left for the 3-letter code at 256 wide. */
     if (0 && gamestate.difficulty >= gd_medium)
     {
-        VWB_DrawPic (30 * 8, TIMEY * 8, C_TIMECODEPIC);
+        VWB_DrawPic (30 * 8, TIMEY * 8 + VX_TOP, C_TIMECODEPIC);
         fontnumber = 0;
         fontcolor = READHCOLOR;
         PrintX = 30 * 8 - 3;
-        PrintY = TIMEY * 8 + 8;
+        PrintY = TIMEY * 8 + VX_TOP + 8;
         PrintX += 4;
         tempstr[0] = (((min / 10) ^ (min % 10)) ^ 0xa) + 'A';
         tempstr[1] = (int) ((((sec / 10) ^ (sec % 10)) ^ 0xa) + 'A');
@@ -388,8 +421,16 @@ PG13 (void)
 
 //==========================================================================
 
-void
+WOLF_COLDFN(Write) void
 Write (int x, int y, const char *string)
+{
+    WriteY (x, y * 8, string);
+}
+
+/* Write with the row given in pixels (c10: the stat pages' placement, see
+ * IX_TOP). Write itself is the original interface, rows of 8 pixels. */
+static void
+WriteY (int x, int ny, const char *string)
 {
     static const int alpha[] = { L_NUM0PIC, L_NUM1PIC, L_NUM2PIC, L_NUM3PIC, L_NUM4PIC, L_NUM5PIC,
         L_NUM6PIC, L_NUM7PIC, L_NUM8PIC, L_NUM9PIC, L_COLONPIC, 0, 0, 0, 0, 0, 0, L_APIC, L_BPIC,
@@ -398,11 +439,10 @@ Write (int x, int y, const char *string)
         L_UPIC, L_VPIC, L_WPIC, L_XPIC, L_YPIC, L_ZPIC
     };
 
-    int i, ox, nx, ny, len = (int) strlen(string);
+    int i, ox, nx, len = (int) strlen(string);
     byte ch;
 
     ox = nx = x * 8;
-    ny = y * 8;
     for (i = 0; i < len; i++)
     {
         if (string[i] == '\n')
@@ -683,21 +723,21 @@ LevelCompleted (void)
     {
 #ifndef JAPAN
         /* PC-FX layout -- see the IX_* block at the top of this file. */
-        Write (IX_HEADFLOOR_C, 0, "floor");
-        Write (IX_LEVELNUM_C,  0, itoa (gamestate.mapon + 1, tempstr, 10));
-        Write (IX_HEAD_C,      2, "completed");
+        IXWrite (IX_HEADFLOOR_C, 0, "floor");
+        IXWrite (IX_LEVELNUM_C,  0, itoa (gamestate.mapon + 1, tempstr, 10));
+        IXWrite (IX_HEAD_C,      2, "completed");
 
-        Write (IX_TEXT_C, 4, STR_BONUS);
-        Write (IX_RIGHT_C - 2, 6, "0");
-        Write (IX_TEXT_C, 9, STR_TIME);
-        Write (IX_TEXT_C, 14, STR_PAR);
+        IXWrite (IX_TEXT_C, 4, STR_BONUS);
+        IXWrite (IX_RIGHT_C - 2, 6, "0");
+        IXWrite (IX_TEXT_C, 9, STR_TIME);
+        IXWrite (IX_TEXT_C, 14, STR_PAR);
 
-        Write (IX_RATKILL_C,     19, STR_RATKILL);
-        Write (IX_RATSECRET_C,   21, STR_RATSECRET);
-        Write (IX_RATTREASURE_C, 23, STR_RATTREASURE);
+        IXWrite (IX_RATKILL_C,     19, STR_RATKILL);
+        IXWrite (IX_RATSECRET_C,   21, STR_RATSECRET);
+        IXWrite (IX_RATTREASURE_C, 23, STR_RATTREASURE);
 #endif
 
-        Write (IX_NUM_C, 16, parTimes[gamestate.episode * 10 + gamestate.mapon].timestr);
+        IXWrite (IX_NUM_C, 16, parTimes[gamestate.episode * 10 + gamestate.mapon].timestr);
 
         //
         // PRINT TIME
@@ -714,15 +754,15 @@ LevelCompleted (void)
         sec %= 60;
 
         i = IX_NUM_C * 8;
-        VWB_DrawPic (i, 11 * 8, L_NUM0PIC + (min / 10));
+        VWB_DrawPic (i, 11 * 8 + IX_TOP, L_NUM0PIC + (min / 10));
         i += 2 * 8;
-        VWB_DrawPic (i, 11 * 8, L_NUM0PIC + (min % 10));
+        VWB_DrawPic (i, 11 * 8 + IX_TOP, L_NUM0PIC + (min % 10));
         i += 2 * 8;
-        Write (i / 8, 11, ":");
+        IXWrite (i / 8, 11, ":");
         i += 1 * 8;
-        VWB_DrawPic (i, 11 * 8, L_NUM0PIC + (sec / 10));
+        VWB_DrawPic (i, 11 * 8 + IX_TOP, L_NUM0PIC + (sec / 10));
         i += 2 * 8;
-        VWB_DrawPic (i, 11 * 8, L_NUM0PIC + (sec % 10));
+        VWB_DrawPic (i, 11 * 8 + IX_TOP, L_NUM0PIC + (sec % 10));
 
         VW_UpdateScreen ();
         VW_FadeIn ();
@@ -750,7 +790,7 @@ LevelCompleted (void)
             {
                 ltoa ((int32_t) i * PAR_AMOUNT, tempstr, 10);
                 x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-                Write (x, 6, tempstr);
+                IXWrite (x, 6, tempstr);
                 if (!(i % (PAR_AMOUNT / 10)))
                     SD_PlaySound (ENDBONUS1SND);
                 VW_UpdateScreen ();
@@ -777,7 +817,7 @@ LevelCompleted (void)
         {
             itoa (i, tempstr, 10);
             x = RATIOXX - (int) strlen(tempstr) * 2;
-            Write (x, 19, tempstr);
+            IXWrite (x, 19, tempstr);
             if (!(i % 10))
                 SD_PlaySound (ENDBONUS1SND);
             VW_UpdateScreen ();
@@ -794,7 +834,7 @@ LevelCompleted (void)
             bonus += PERCENT100AMT;
             ltoa (bonus, tempstr, 10);
             x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-            Write (x, 6, tempstr);
+            IXWrite (x, 6, tempstr);
             VW_UpdateScreen ();
             SD_PlaySound (PERCENT100SND);
         }
@@ -819,7 +859,7 @@ LevelCompleted (void)
         {
             itoa (i, tempstr, 10);
             x = RATIOXX - (int) strlen(tempstr) * 2;
-            Write (x, 21, tempstr);
+            IXWrite (x, 21, tempstr);
             if (!(i % 10))
                 SD_PlaySound (ENDBONUS1SND);
             VW_UpdateScreen ();
@@ -836,7 +876,7 @@ LevelCompleted (void)
             bonus += PERCENT100AMT;
             ltoa (bonus, tempstr, 10);
             x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-            Write (x, 6, tempstr);
+            IXWrite (x, 6, tempstr);
             VW_UpdateScreen ();
             SD_PlaySound (PERCENT100SND);
         }
@@ -860,7 +900,7 @@ LevelCompleted (void)
         {
             itoa (i, tempstr, 10);
             x = RATIOXX - (int) strlen(tempstr) * 2;
-            Write (x, 23, tempstr);
+            IXWrite (x, 23, tempstr);
             if (!(i % 10))
                 SD_PlaySound (ENDBONUS1SND);
             VW_UpdateScreen ();
@@ -876,7 +916,7 @@ LevelCompleted (void)
             bonus += PERCENT100AMT;
             ltoa (bonus, tempstr, 10);
             x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-            Write (x, 6, tempstr);
+            IXWrite (x, 6, tempstr);
             VW_UpdateScreen ();
             SD_PlaySound (PERCENT100SND);
         }
@@ -898,15 +938,15 @@ LevelCompleted (void)
         //
 done:   itoa (kr, tempstr, 10);
         x = RATIOXX - (int) strlen(tempstr) * 2;
-        Write (x, 19, tempstr);
+        IXWrite (x, 19, tempstr);
 
         itoa (sr, tempstr, 10);
         x = RATIOXX - (int) strlen(tempstr) * 2;
-        Write (x, 21, tempstr);
+        IXWrite (x, 21, tempstr);
 
         itoa (tr, tempstr, 10);
         x = RATIOXX - (int) strlen(tempstr) * 2;
-        Write (x, 23, tempstr);
+        IXWrite (x, 23, tempstr);
 
         bonus = (int32_t) timeleft *PAR_AMOUNT +
             (PERCENT100AMT * (kr >= 100)) +
@@ -915,7 +955,7 @@ done:   itoa (kr, tempstr, 10);
         GivePoints (bonus);
         ltoa (bonus, tempstr, 10);
         x = IX_RIGHT_C - (int) strlen(tempstr) * 2;
-        Write (x, 6, tempstr);
+        IXWrite (x, 6, tempstr);
 
         //
         // SAVE RATIO INFORMATION FOR ENDGAME
@@ -932,35 +972,35 @@ done:   itoa (kr, tempstr, 10);
         switch (gamestate.mapon)
         {
             case 4:
-                Write (14, 4, " trans\n" " grosse\n" STR_DEFEATED);
+                IXWrite (14, 4, " trans\n" " grosse\n" STR_DEFEATED);
                 break;
             case 9:
-                Write (14, 4, "barnacle\n" "wilhelm\n" STR_DEFEATED);
+                IXWrite (14, 4, "barnacle\n" "wilhelm\n" STR_DEFEATED);
                 break;
             case 15:
-                Write (14, 4, "ubermutant\n" STR_DEFEATED);
+                IXWrite (14, 4, "ubermutant\n" STR_DEFEATED);
                 break;
             case 17:
-                Write (14, 4, " death\n" " knight\n" STR_DEFEATED);
+                IXWrite (14, 4, " death\n" " knight\n" STR_DEFEATED);
                 break;
             case 18:
-                Write (13, 4, "secret tunnel\n" "    area\n" "  completed!");
+                IXWrite (13, 4, "secret tunnel\n" "    area\n" "  completed!");
                 break;
             case 19:
-                Write (13, 4, "secret castle\n" "    area\n" "  completed!");
+                IXWrite (13, 4, "secret castle\n" "    area\n" "  completed!");
                 break;
         }
 #endif
 #else
         /* PC-FX: centred across the full width above the portrait, same as
          * the normal floor's headline. */
-        Write (IX_SECRET_C,     0, "secret floor");
-        Write (IX_SECRETDONE_C, 2, "completed!");
+        IXWrite (IX_SECRET_C,     0, "secret floor");
+        IXWrite (IX_SECRETDONE_C, 2, "completed!");
 #endif
 
         /* Row 19 = the same row the normal floor's first ratio line uses, i.e.
          * the first one clear of the portrait (which now ends at y136). */
-        Write (IX_SECRET_C, 19, "15000 bonus!");
+        IXWrite (IX_SECRET_C, 19, "15000 bonus!");
 
         VW_UpdateScreen ();
         VW_FadeIn ();

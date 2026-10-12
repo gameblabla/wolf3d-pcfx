@@ -92,8 +92,9 @@ static int s_mprog_bank   = -1;  /* KRAM bank the resident BG0 microprogram read
 
 static uint16_t s_vce_pal[WV_VCE_PAL_ENTRIES];
 static uint32_t s_vce_pal_known[WV_VCE_PAL_ENTRIES / 32];
-static int s_vce_pal_lo = WV_VCE_PAL_ENTRIES;
-static int s_vce_pal_hi = -1;
+/* lo/hi are global (c11) only so that platform/wolf_poll.S can read them. */
+int s_vce_pal_lo = WV_VCE_PAL_ENTRIES;
+int s_vce_pal_hi = -1;
 
 /* Replaces every direct tetsu_set_palette() call in this file. */
 static inline __attribute__((always_inline)) void wv_set_palette(uint16_t entry, uint16_t yuv)
@@ -269,6 +270,182 @@ static void gameplay_pace_30hz(void)
         pcfx_present_tick();
         now = pcfx_get_clock_ticks();
     }
+}
+
+/* 2026-10 (c9, retuned c11): FX-PAD MODE 2 switch = locked frame rate, 30 fps
+ * where the scene allows it, a steady 20 where it does not (c7/c8: always 20).
+ *
+ * Off (default): frames are shown as soon as they are finished, as in c6 --
+ * the fastest picture, but a frame may stay up for one, two or three fields
+ * depending on the scene. On: every gameplay frame stays up for the same
+ * number of fields, two (59.94 / 2 = 30 fps) or three (20 fps), so the
+ * motion is even. A lock can only hold a frame back, never make it faster:
+ * a frame that takes longer than its slot is shown at the next field, as
+ * without the lock.
+ *
+ * Which cadence: a plain 30 lock in a scene that renders in a bit over two
+ * fields alternates two- and three-field frames, which looks worse than a
+ * steady 20. So the lock adapts, with hysteresis:
+ *   at 30: a frame that missed its two-field slot is a miss; three misses
+ *          among the last eight frames drop the lock to 20. One or two slow
+ *          frames (a door opening, a burst of gunfire) stay single hitches.
+ *          (c9: two misses.)
+ *   at 20: when 10 frames in a row (half a second) were ready within 1.75
+ *          fields of the previous flip -- a quarter field to spare in a 30
+ *          fps slot -- the lock goes back to 30. (c9: 30 frames within 1.5.)
+ *   back-off: a drop to 20 within 16 frames of going back to 30 means the
+ *          scene is on the edge, and going straight back up would make the
+ *          lock itself alternate between 30 and 20. Each such drop doubles
+ *          the run needed to go back up (10, 20, 40, then 80 frames); 64
+ *          frames held at 30 clear it.
+ * MODE 2 switched on, or back to gameplay from a menu or other static
+ * screen, starts at 30 with no back-off.
+ *
+ * Locked to the display, not to the clock: the frame is queued no earlier
+ * than N - 0.5 fields after the previous flip (N = 2 or 3) and then flushed,
+ * so the flip lands in the vblank of the Nth field. The half-field margin
+ * either way absorbs the clock-to-field rate difference and the flip's
+ * position inside its vblank window, so the cadence cannot drift.
+ *
+ * The switch is read wherever the game reads the pad (WV_PollPad, every
+ * gameplay frame). DIAG measurement builds keep MODE 2 for their probes. */
+#define LOCK_FIELD_TICKS   23908u    /* one field of the 1431818 Hz clock    */
+#define LOCK_UP_READY      (LOCK_FIELD_TICKS * 7u / 4u)  /* 1.75 fields       */
+#define LOCK_UP_FRAMES     10u       /* in a row, before going back to 30,
+                                        doubled per back-off step           */
+#define LOCK_DOWN_MISSES   3u        /* misses among the last 8 frames at 30 */
+#define LOCK_SHORT_HOLD    16u       /* a drop within this many frames of a
+                                        return to 30 backs off              */
+#define LOCK_LONG_HOLD     64u       /* frames held at 30 that clear it      */
+#define LOCK_BACK_MAX      3u        /* 10 << 3 = 80 frames (4 s at 20)      */
+
+/* Lock state, packed into one word: this build has no BSS to spare (one more
+ * word moves the end of RAM -- see src/wl_draw.c's scratch-plane notes). */
+#define LOCK_VALID   0x1u            /* s_lock_flip holds a real flip time      */
+#define LOCK_SLOW    0x2u            /* cadence: 0 = 2 fields (30), 1 = 3 (20)   */
+#define LOCK_BACK_SH 2               /* back-off step, 0..LOCK_BACK_MAX          */
+#define LOCK_BACK_M  (3u << LOCK_BACK_SH)
+#define LOCK_MISS_SH 8               /* at 30: last 8 frames, bit set = missed  */
+#define LOCK_CNT_SH  16              /* at 30: frames held there (to 255);
+                                        at 20: frames in a row ready for 30    */
+/* Entering the lock: 30, no back-off, and counted as held long enough that
+ * a first drop to 20 is not taken for an edge (it isn't a return). */
+#define LOCK_ENTRY   (LOCK_SHORT_HOLD << LOCK_CNT_SH)
+
+static int      s_mode2_on;          /* MODE 2 switch, as last read            */
+static unsigned s_lock;              /* LOCK_* above                           */
+static uint32_t s_lock_flip;         /* clock at the last locked flip          */
+
+/* Holds the frame until its slot; returns how long after the previous flip
+ * it was ready (0 when the lock is just starting). */
+static uint32_t gameplay_pace_lock(void)
+{
+    uint32_t t, gap;
+
+    if (!(s_lock & LOCK_VALID))
+    {
+        s_lock = LOCK_ENTRY;             /* (re)entering the lock: try 30 */
+        return 0;
+    }
+    gap = ((s_lock & LOCK_SLOW) ? 5u : 3u) * LOCK_FIELD_TICKS / 2u;   /* N - 0.5 */
+#ifdef WOLF_TEST_LOCKPATTERN
+    /* TEST BUILDS ONLY: stand in for a slower renderer -- hold the frame
+     * until a scripted time after the previous flip, in 150-frame phases:
+     *   0 fast
+     *   1 2.3 fields (misses 30)
+     *   2 1.85 fields (fits 30, not "ready for 30" by the 1.75-field rule)
+     *   3 fast with one 2.3-field frame in 20 (a hitch 30 tolerates)
+     *   4 bursts: 12 fast frames, then 4 at 2.3 fields (the edge the
+     *     back-off is for)
+     *   5 fast (back to 30 after the backed-off run; 64 frames clear it) */
+    {
+        static unsigned n;
+        const unsigned ph = (n / 150u) % 6u;
+        uint32_t want = 0;
+
+        if (ph == 1u || (ph == 3u && n % 20u == 0u) || (ph == 4u && n % 16u >= 12u))
+            want = LOCK_FIELD_TICKS * 23u / 10u;
+        else if (ph == 2u)
+            want = LOCK_FIELD_TICKS * 37u / 20u;
+        n++;
+        while (pcfx_get_clock_ticks() - s_lock_flip < want)
+            pcfx_present_tick();
+    }
+#endif
+    const uint32_t ready = pcfx_get_clock_ticks() - s_lock_flip;
+    t = ready;
+    while (t < gap)
+    {
+        pcfx_present_tick();
+        t = pcfx_get_clock_ticks() - s_lock_flip;
+    }
+    return ready;
+}
+
+/* After the flush: `now` is the clock just after this frame's flip, `ready`
+ * what gameplay_pace_lock returned. Picks the next frame's cadence. */
+#ifdef WOLF_TEST_LOCKSTATS
+/* TEST BUILDS ONLY: [0..4] frames by flip interval in fields (4 = 4+),
+ * [5] drops to 20, [6] returns to 30, [7] back-off steps taken,
+ * [8..23] at 20: frames by ready time in quarter fields (23 = 3.75+).
+ * Read back from a RAM dump. */
+volatile uint32_t g_lock_stats[24];
+#endif
+
+static void gameplay_lock_adapt(uint32_t now, uint32_t ready)
+{
+    const uint32_t fields = (now - s_lock_flip + LOCK_FIELD_TICKS / 2u) / LOCK_FIELD_TICKS;
+    unsigned st = s_lock;
+    unsigned back = (st & LOCK_BACK_M) >> LOCK_BACK_SH;
+    unsigned cnt = (st >> LOCK_CNT_SH) & 0xFFu;
+#ifdef WOLF_TEST_LOCKSTATS
+    const unsigned st0 = st;
+    g_lock_stats[fields < 4u ? fields : 4u]++;
+    if (st & LOCK_SLOW)
+    {
+        uint32_t q = ready / (LOCK_FIELD_TICKS / 4u);
+        g_lock_stats[8u + (q < 15u ? q : 15u)]++;
+    }
+#endif
+
+    if (!(st & LOCK_SLOW))
+    {
+        unsigned miss = ((st >> LOCK_MISS_SH) << 1 | (fields > 2u)) & 0xFFu;
+        unsigned x, n = 0;
+
+        for (x = miss; x; x &= x - 1u)
+            n++;
+        if (n >= LOCK_DOWN_MISSES)                                 /* to 20 */
+        {
+            if (cnt < LOCK_SHORT_HOLD && back < LOCK_BACK_MAX)
+                back++;
+            st = (st & LOCK_VALID) | LOCK_SLOW | (back << LOCK_BACK_SH);
+        }
+        else
+        {
+            if (cnt < 255u)
+                cnt++;
+            if (cnt >= LOCK_LONG_HOLD)
+                back = 0;
+            st = (st & LOCK_VALID) | (back << LOCK_BACK_SH)
+               | (miss << LOCK_MISS_SH) | (cnt << LOCK_CNT_SH);
+        }
+    }
+    else if (ready <= LOCK_UP_READY)
+    {
+        cnt++;
+        st = (cnt >= (LOCK_UP_FRAMES << back))
+           ? (st & (LOCK_VALID | LOCK_BACK_M))                            /* to 30 */
+           : (st & (LOCK_VALID | LOCK_BACK_M)) | LOCK_SLOW | (cnt << LOCK_CNT_SH);
+    }
+    else
+        st = (st & (LOCK_VALID | LOCK_BACK_M)) | LOCK_SLOW;
+#ifdef WOLF_TEST_LOCKSTATS
+    if ((st & LOCK_SLOW) && !(st0 & LOCK_SLOW)) g_lock_stats[5]++;
+    if (!(st & LOCK_SLOW) && (st0 & LOCK_SLOW)) g_lock_stats[6]++;
+    if ((st & LOCK_BACK_M) > (st0 & LOCK_BACK_M)) g_lock_stats[7]++;
+#endif
+    s_lock = st;
 }
 
 /* Nonzero while a flip is outstanding (pcfx_present.h contract). */
@@ -602,9 +779,11 @@ int g_pcfx_rainbow_pend;
  * polls that straddle a field boundary see it. Never spins -- it is called from
  * the render-phase poll sites, where blocking would cost frame time; a field
  * whose window is missed simply goes un-armed. */
-static int s_rb_armed_field = 0;
-static unsigned s_rb_last_raster = 0;
+int s_rb_armed_field = 0;          /* global (c11) for platform/wolf_poll.S */
+unsigned s_rb_last_raster = 0;
 
+/* pcfx_present_flush()'s copy of this check. pcfx_present_poll() itself is
+ * platform/wolf_poll.S (c11), which does the same steps. */
 static void rainbow_poll_rearm(unsigned raster)
 {
     if (raster < s_rb_last_raster)
@@ -753,38 +932,17 @@ static void rainbow_init(void)
  *
  * Frames where no poll site catches the raster in the window still fall
  * through to pcfx_present_flush()'s bounded busy-wait, same as before. */
-/* Body of pcfx_present_poll(), forced inline. pcfx_present_flush()'s spin
- * loop below is the hottest call site of this logic in the program -- a
- * BENCH=1 headless profile (see the tetsu_get_raster inlining commit on this
- * same pass) showed pcfx_present_flush() iterating thousands of times per
- * real frame while waiting for the raster to enter the present window, each
- * iteration previously paying a full jal + 3-word stack-frame save/restore +
- * jmp[lp] just to run this ~15-instruction check-and-mostly-return body.
- * Inlining it directly into the flush loop removes that call overhead from
- * the hot path entirely; pcfx_present_poll() itself stays a real function
- * (thin wrapper) for its one other, cold, call site (pcfx_present_tick() in
- * pcfx_present.h, invoked once per presented frame, not worth inlining
- * everywhere and duplicating this body's code size at). */
-static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
+/* The vblank half of pcfx_present_poll_body(), out of line (c11). The
+ * renderer polls every eighth column, about sixty times a frame, and nearly
+ * every one of those polls ends at the raster test: the raster is in the
+ * picture. pcfx_present_poll() is that first half, in assembly in the hot code
+ * layout (platform/wolf_poll.S), so it neither misses in the instruction cache
+ * nor evicts the renderer's code each time, as it did from .text. It jumps
+ * here, and to pcfx_present_poll_arm() below, for the rest. This half runs
+ * about once a frame and stays in .text. pcfx_present_flush() keeps the whole
+ * body inline (pcfx_present_poll_body), calling this. Same steps, same order. */
+void __attribute__((noinline)) pcfx_present_poll_vblank(void)
 {
-    unsigned r;
-
-    if (!(g_pcfx_present_pend | g_pcfx_rainbow_pend) && s_vce_pal_hi < s_vce_pal_lo)
-        return;
-
-    r = pcfx_tetsu_raster_stable();
-
-    /* Field-rate work first and independently of the flip: the RAINBOW decode
-     * must be armed once per field (see rainbow_rearm), and hanging it off the
-     * flip armed it only once per PRESENTED FRAME. Wolf runs well below 60 fps,
-     * so most fields went un-armed. Its window is the tail of active display,
-     * which is legal for these registers -- see the block comment above. */
-    if (g_pcfx_rainbow_pend)
-        rainbow_poll_rearm(r);
-
-    if (!pcfx_raster_in_vblank(r))
-        return;
-
     /* The page flip goes first. It is short (a dozen KING select/data pairs)
      * and it is the one step with a hard deadline inside the interval: REG.0F
      * is vblank-only (C6272_1 (23)) and the CG base / affine reassert are
@@ -826,10 +984,65 @@ static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
     pcfx_text_flush();
 }
 
+/* Body of pcfx_present_poll(), forced inline. pcfx_present_flush()'s spin
+ * loop below is the hottest call site of this logic in the program -- a
+ * BENCH=1 headless profile (see the tetsu_get_raster inlining commit on this
+ * same pass) showed pcfx_present_flush() iterating thousands of times per
+ * real frame while waiting for the raster to enter the present window, each
+ * iteration previously paying a full jal + 3-word stack-frame save/restore +
+ * jmp[lp] just to run this ~15-instruction check-and-mostly-return body.
+ * Inlining it directly into the flush loop removes that call overhead from
+ * the hot path entirely; pcfx_present_poll() itself stays a real function
+ * (thin wrapper) for the other call sites (pcfx_present_tick() in
+ * pcfx_present.h, and the renderer's every-eighth-column polls), not worth
+ * inlining everywhere and duplicating this body's code size at. */
+static inline __attribute__((always_inline)) void pcfx_present_poll_body(void)
+{
+    unsigned r;
+
+    if (!(g_pcfx_present_pend | g_pcfx_rainbow_pend) && s_vce_pal_hi < s_vce_pal_lo)
+        return;
+
+    r = pcfx_tetsu_raster_stable();
+
+    /* Field-rate work first and independently of the flip: the RAINBOW decode
+     * must be armed once per field (see rainbow_rearm), and hanging it off the
+     * flip armed it only once per PRESENTED FRAME. Wolf runs well below 60 fps,
+     * so most fields went un-armed. Its window is the tail of active display,
+     * which is legal for these registers -- see the block comment above. */
+    if (g_pcfx_rainbow_pend)
+        rainbow_poll_rearm(r);
+
+    if (!pcfx_raster_in_vblank(r))
+        return;
+
+    pcfx_present_poll_vblank();
+}
+
+/* The RAINBOW arm, from platform/wolf_poll.S when this field's arm is due
+ * (once a field): rainbow_poll_rearm()'s last two steps, then the rest of the
+ * body, as pcfx_present_poll_body() goes on after it. */
+void __attribute__((noinline)) pcfx_present_poll_arm(unsigned r)
+{
+    rainbow_rearm();
+    s_rb_armed_field = 1;
+    if (!pcfx_raster_in_vblank(r))
+        return;
+    pcfx_present_poll_vblank();
+}
+
+#ifdef WOLF_PRESENTPOLL_C
+/* The C pcfx_present_poll that platform/wolf_poll.S replaces (c11), for
+ * reference and testing: build with -DWOLF_PRESENTPOLL_C to use it instead.
+ * pcfx_present_poll_col is the entry for callers that have already found
+ * g_pcfx_present_pend | g_pcfx_rainbow_pend nonzero; here it is the same
+ * function. */
 void pcfx_present_poll(void)
 {
     pcfx_present_poll_body();
 }
+void pcfx_present_poll_col(void) __attribute__((alias("pcfx_present_poll")));
+#endif
 
 void pcfx_present_flush(void)
 {
@@ -1497,11 +1710,26 @@ volatile uint32_t g_bench_present_count = 0;
 void WV_PresentFrame(void)
 {
     const int page = s_back_page;      /* the page the renderer just drew into */
+#ifdef WOLF_PCFX_DIAG
+    const int lock = 0;
+#else
+    const int lock = s_gameplay_frame && s_mode2_on;
+#endif
+    uint32_t lock_ready = 0;
 
-    if (s_gameplay_frame)
-        gameplay_pace_30hz();
-    else
+    if (lock)
+    {
         s_game_pacer_active = 0;
+        lock_ready = gameplay_pace_lock();
+    }
+    else
+    {
+        s_lock &= ~LOCK_VALID;
+        if (s_gameplay_frame)
+            gameplay_pace_30hz();
+        else
+            s_game_pacer_active = 0;
+    }
 
 #ifdef WOLF_PCFX_BENCH_MAP1
     g_bench_present_count++;
@@ -1545,6 +1773,23 @@ void WV_PresentFrame(void)
      * opportunistic poll here costs nothing outside that narrow case and lets
      * a sub-field renderer actually sustain one tear-free present per field. */
     pcfx_present_tick();
+
+    /* MODE 2 lock: see the flip through now, note when it happened, and
+     * pick the next frame's cadence. */
+    if (lock)
+    {
+        uint32_t now;
+
+        pcfx_present_flush();
+        now = pcfx_get_clock_ticks();
+        if (s_lock & LOCK_VALID)
+            gameplay_lock_adapt(now, lock_ready);
+        s_lock_flip = now;
+        if (g_pcfx_present_pend)                  /* the flush is bounded */
+            s_lock &= ~LOCK_VALID;
+        else
+            s_lock |= LOCK_VALID;
+    }
 #endif
 
     if (s_gameplay_frame)
@@ -1615,5 +1860,9 @@ unsigned WV_PollPad(void)
     if (raw & JOY_RUN)    m |= WV_PAD_MENU;
     if (raw & JOY_MODE1)  m |= WV_PAD_MODE1;
     if (raw & JOY_MODE2)  m |= WV_PAD_MODE2;
+    s_mode2_on = (raw & JOY_MODE2) != 0;   /* 30/20 fps lock, see WV_PresentFrame */
+#ifdef WOLF_TEST_MODE2_ON
+    s_mode2_on = 1;                        /* TEST BUILDS ONLY: lock always on   */
+#endif
     return m;
 }

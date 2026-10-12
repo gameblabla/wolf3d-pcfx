@@ -1,7 +1,7 @@
 /* wolf_calcheight.S -- hand-scheduled V810 replacement for src/wl_draw.c's
- * CalcHeight(), called once per rendered column (up to 256/frame, from
- * HitVertWall/HitHorizWall/HitHorizDoor/HitVertDoor in src/wl_draw.c) from
- * WallRefresh's ray-cast loop.
+ * CalcHeight(), called once per wall post (up to 256/frame). Until c8 from
+ * the ray cast's Start*Post / Hit*Door handlers; since c9 from OpenPosts, on
+ * intercepts the ray cast recorded (CalcHeightXY entry, see below).
  *
  * The C implementation is:
  *   int16_t CalcHeight(void)
@@ -39,37 +39,47 @@
  * store (`wallheight[pixx] = CalcHeight();`, wallheight is int16_t[]), so
  * this routine matches that behavior exactly (no extra truncation here).
  *
- * C signature: int16_t CalcHeight(void); no arguments, return in r10.
+ * C signatures: int16_t CalcHeight(void) (intercepts from g_cast) and
+ * int16_t CalcHeightXY(fixed xi, fixed yi) (r6, r7); return in r10.
  * v810-gcc ABI: r6-r15 (and r30, MUL/DIV's side-effect register) are
  * caller-saved (see wolf_fixedmul.S) -- this leaf function uses only those,
  * so nothing needs to be preserved.
  */
-	/* .wolf_open_hot: linked with OpenPosts (src/wl_draw.c), the deferred
-	 * post-open pass that is now its main caller, into one 1 KB-aligned
-	 * cluster that cannot evict itself -- see src/wl_draw.c's WOLF_OPENHOT
-	 * and platform/pcfx_hot.ld. The door drawers still call it from inside
-	 * the trace loop, which is rare enough not to matter. */
+	/* c9: called (through CalcHeightXY below) only from OpenPosts, the pass
+	 * after the ray cast -- see src/wl_draw.c's DEFERRED POST HEIGHTS. Its
+	 * own section, placed by platform/pcfx_hot.ld's HOT CODE LAYOUT. */
 #include "wl_cast_offs.h"
 
-	.section .wolf_open_hot, "ax"
+	.section .wolf_hot.CalcHeight, "ax"
 	.align 2
 	.global	_CalcHeight
+	.global	_CalcHeightXY
 
 _CalcHeight:
 	/* xintercept/yintercept now live in src/wl_draw.c's single g_cast block
 	 * (see its comment): one base materialization serves both, and the two
 	 * offsets come from src/wl_cast_offs.h, which wl_draw.c static-asserts
 	 * against the struct's real layout. */
-	/* r6 = gx = xintercept - viewx */
 	movhi	hi(_g_cast), r0, r13
 	movea	lo(_g_cast), r13, r13
 	ld.w	WOLF_CAST_OFF_XINTERCEPT[r13], r6
+	ld.w	WOLF_CAST_OFF_YINTERCEPT[r13], r7
+	/* falls through */
+
+/* int16_t CalcHeightXY(fixed xintercept, fixed yintercept)  (c9)
+ * The same function with the intercepts as arguments (r6, r7) instead of read
+ * from g_cast: OpenPosts (src/wl_draw.c) now works out every post's height
+ * from intercepts the trace loop recorded, so this routine no longer runs
+ * inside the trace loop at all -- see the DEFERRED POST HEIGHTS comment
+ * there. Everything below is unchanged. */
+_CalcHeightXY:
+	/* r6 = gx = xintercept - viewx */
 	movhi	hi(_viewx), r0, r10
-	ld.w	lo(_viewx)[r10], r7
-	sub	r7, r6
+	ld.w	lo(_viewx)[r10], r9
+	sub	r9, r6
 
 	/* r8 = gy = yintercept - viewy */
-	ld.w	WOLF_CAST_OFF_YINTERCEPT[r13], r8
+	mov	r7, r8
 	movhi	hi(_viewy), r0, r10
 	ld.w	lo(_viewy)[r10], r9
 	sub	r9, r8
@@ -121,3 +131,5 @@ _CalcHeight:
 	ld.w	lo(_heightnumerator)[r10], r10
 	div	r11, r10		/* r10 = heightnumerator / r11 */
 	jmp	[r31]
+	.size	_CalcHeight, .-_CalcHeight
+	.size	_CalcHeightXY, .-_CalcHeightXY

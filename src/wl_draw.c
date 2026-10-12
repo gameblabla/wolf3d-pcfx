@@ -64,40 +64,17 @@ int16_t *spanstart;
  * pages don't collide, they just cost more when far apart). */
 #define WOLF_COLHOT __attribute__((section(".wolf_col_hot")))
 
-/* WOLF_DRAWHOT: pins the draw phase's code (DrawPosts/ScalePost here, plus
- * ScalePost_Build/Blast in platform/wolf_scalepost.S) into .wolf_draw_hot, a
- * 1 KB-aligned text section (platform/pcfx_hot.ld) sized to fit the V810's
- * 1 KB direct-mapped icache -- see the deferred-post-list comment below. */
-#define WOLF_DRAWHOT __attribute__((section(".wolf_draw_hot")))
-
-/* WOLF_CASTHOT: pins the cast phase's per-column chain (WallRefresh, the
- * Hit/Start handlers here, plus CalcHeight in platform/wolf_calcheight.S)
- * into .wolf_cast_hot, a contiguous 1 KB-aligned text section (platform/
- * pcfx_hot.ld). The chain is ~3.7 KB, so unlike .wolf_draw_hot it cannot be
- * conflict-FREE in the 1 KB direct-mapped icache -- the point is that its
- * intra-phase aliasing is FIXED BY CONSTRUCTION instead of re-rolled by every
- * unrelated code change shifting link addresses. (Measured the hard way: the
- * cast-then-draw split moved ScalePost out of .text, every function after it
- * shifted, and WallRefresh's movement-run icache misses went +28% purely from
- * the new accidental layout while the static scene's went DOWN.) */
-#define WOLF_CASTHOT __attribute__((section(".wolf_cast_hot")))
-
-/* WOLF_TRACEHOT: WallRefresh itself, first in .wolf_cast_hot so that it starts
- * ON the section's 1 KB alignment. It is the single most icache-bound function
- * in the program and it is larger than the whole cache, so where its own
- * wrap-around lands is worth choosing rather than inheriting from link order:
- * anchored at a 1 KB boundary, the bytes past 1024 fall on its per-frame
- * prologue instead of, as measured before this, on the middle of the per-column
- * trace loop (four buckets inside the loop were taking ~1M icache misses each
- * from the self-conflict alone). */
-#define WOLF_TRACEHOT __attribute__((section(".wolf_cast_hot.trace")))
-
-/* WOLF_OPENHOT: the cast phase's second pass (OpenPosts here, CalcHeight in
- * platform/wolf_calcheight.S) -- its own 1 KB-aligned, <= 1 KB section, so
- * that pass is conflict-free by construction the way .wolf_draw_hot's stepper
- * is. It deliberately shares cache sets with the trace loop's section: the two
- * never run at the same time, so one refill per frame is all that costs. */
-#define WOLF_OPENHOT __attribute__((section(".wolf_cast_hot")))
+/* WOLF_HOTFN(name) (c9): the renderer's per-column and per-post routines
+ * (the cast: WallRefresh, Hit/Start handlers, door handlers; the post pass:
+ * OpenPosts; the wall drawer: DrawPosts) each go in a section of their own,
+ * .wolf_hot.<name>, which platform/pcfx_hot.ld places at a chosen address in
+ * one 1 KB-aligned output section, together with the asm routines they call
+ * (CalcHeight, ScalePost_*). Where each routine sits decides which others it
+ * evicts from the V810's 1 KB direct-mapped instruction cache -- see the HOT
+ * CODE LAYOUT comment there. (Until c8 this was three hand-built clusters,
+ * WOLF_CASTHOT / WOLF_TRACEHOT / WOLF_OPENHOT / WOLF_DRAWHOT; git history has
+ * their reasoning.) */
+#define WOLF_HOTFN(n) __attribute__((section(".wolf_hot." #n)))
 
 int16_t *wallheight WOLF_COLHOT;
 
@@ -182,13 +159,9 @@ void    ScaleSkyPost();
  * one increment through s_postend[-1], and the flush call vanishes from the
  * cast path entirely. wolf_scalepost.S is untouched.
  *
- * The whole draw phase -- DrawPosts + ScalePost + the two asm halves -- is
- * pinned into `.wolf_draw_hot`, a 1 KB-aligned text section (see
- * platform/pcfx_hot.ld). The V810's icache is direct-mapped, so a contiguous
- * <= 1 KB cluster starting on a 1 KB boundary CANNOT conflict with itself:
- * the draw phase runs miss-free after its first pass by construction, not by
- * luck of link order. (The first measured attempt never verified where the
- * asm halves landed relative to the C loop.)
+ * Where the draw phase's code sits (DrawPosts and the asm it calls) is chosen
+ * in platform/pcfx_hot.ld -- see WOLF_HOTFN above and the HOT CODE LAYOUT
+ * comment there. (Until c8 it was one 1 KB-aligned cluster, .wolf_draw_hot.)
  *
  * ORDERING: posts are appended in ascending pixx and drawn in list order, i.e.
  * left-to-right exactly as before, and still entirely before DrawScaleds().
@@ -216,7 +189,8 @@ void    ScaleSkyPost();
  *
  * One entry per post; a frame can emit at most one per screen column. */
 static postrec_t  s_postlist[WV_SCREEN_WIDTH];
-static postrec_t *s_postend;            /* one past the last record; the post
+postrec_t *s_postend;                   /* (c11: not static -- platform/wolf_hitwall.S
+                                           opens posts) one past the last record; the post
                                            being widened is s_postend[-1]     */
 
 /* ---- DEFERRED POST OPENING: the cast phase's own second pass ---------------
@@ -301,6 +275,31 @@ castvars_t g_cast WOLF_COLHOT = { .lastside = -1 };
 typedef char wolf_cast_off_check[
     (__builtin_offsetof(castvars_t, xintercept) == WOLF_CAST_OFF_XINTERCEPT &&
      __builtin_offsetof(castvars_t, yintercept) == WOLF_CAST_OFF_YINTERCEPT)
+    ? 1 : -1];
+/* c11: platform/wolf_wallrefresh.S hard-codes the rest. */
+typedef char wolf_cast_off_check2[
+    (__builtin_offsetof(castvars_t, xinttile)     == WOLF_CAST_OFF_XINTTILE &&
+     __builtin_offsetof(castvars_t, yinttile)     == WOLF_CAST_OFF_YINTTILE &&
+     __builtin_offsetof(castvars_t, xpartialup)   == WOLF_CAST_OFF_XPARTIALUP &&
+     __builtin_offsetof(castvars_t, xpartialdown) == WOLF_CAST_OFF_XPARTIALDOWN &&
+     __builtin_offsetof(castvars_t, ypartialup)   == WOLF_CAST_OFF_YPARTIALUP &&
+     __builtin_offsetof(castvars_t, ypartialdown) == WOLF_CAST_OFF_YPARTIALDOWN &&
+     __builtin_offsetof(castvars_t, pixx)         == WOLF_CAST_OFF_PIXX &&
+     __builtin_offsetof(castvars_t, lastside)     == WOLF_CAST_OFF_LASTSIDE &&
+     __builtin_offsetof(castvars_t, lastintercept) == WOLF_CAST_OFF_LASTINTERCEPT &&
+     __builtin_offsetof(castvars_t, lasttexture)  == WOLF_CAST_OFF_LASTTEXTURE &&
+     __builtin_offsetof(castvars_t, lasttilehit)  == WOLF_CAST_OFF_LASTTILEHIT &&
+     __builtin_offsetof(castvars_t, tilehit)      == WOLF_CAST_OFF_TILEHIT &&
+     __builtin_offsetof(castvars_t, texdelta)     == WOLF_CAST_OFF_TEXDELTA &&
+     __builtin_offsetof(castvars_t, xtile)        == WOLF_CAST_OFF_XTILE &&
+     __builtin_offsetof(castvars_t, ytile)        == WOLF_CAST_OFF_YTILE &&
+     __builtin_offsetof(castvars_t, xtilestep)    == WOLF_CAST_OFF_XTILESTEP &&
+     __builtin_offsetof(castvars_t, ytilestep)    == WOLF_CAST_OFF_YTILESTEP &&
+     __builtin_offsetof(castvars_t, focaltx)      == WOLF_CAST_OFF_FOCALTX &&
+     __builtin_offsetof(castvars_t, focalty)      == WOLF_CAST_OFF_FOCALTY &&
+     __builtin_offsetof(castvars_t, midangle)     == WOLF_CAST_OFF_MIDANGLE &&
+     sizeof(((castvars_t *)0)->pixx) == 4 && sizeof(((castvars_t *)0)->tilehit) == 2 &&
+     sizeof(((castvars_t *)0)->xtile) == 2 && sizeof(((castvars_t *)0)->midangle) == 2)
     ? 1 : -1];
 
 #define xintercept    g_cast.xintercept
@@ -486,6 +485,9 @@ boolean TransformTile (int tx, int ty, short *dispx, short *dispheight)
  * branch was never compiled here; if it's ever enabled, this asm routine
  * must be extended (or bypassed) to match. */
 int16_t CalcHeight (void);
+/* Same, with the intercepts as arguments (c9): OpenPosts' entry -- see
+ * DEFERRED POST HEIGHTS below. */
+int16_t CalcHeightXY (fixed xi, fixed yi);
 
 //==========================================================================
 
@@ -496,7 +498,7 @@ int16_t CalcHeight (void);
  * in r30 -- but emitted INTO the caller instead of jumped to.
  *
  * That matters far more than the jal/jmp pair it saves. `_FixedMul` lives in
- * plain .text, tens of KB away from the .wolf_cast_hot cluster, so the two
+ * plain .text, tens of KB away from the cast phase's code, so the two
  * calls a column made were two guaranteed misses in the 1 KB direct-mapped
  * icache each -- plus the eviction of whatever cast-loop lines share its sets.
  * A movement profile charged the leaf and its return bucket ~4.3% of ALL
@@ -541,15 +543,14 @@ static inline fixed WallFixedMul(fixed a, fixed b)
  * ~8.3 cycles against ~3 for a RAM store, so building once and blasting N
  * times is far cheaper than N stepper passes for N >= 2 -- which is where 92%
  * of the wall-drawing work lives. */
-extern int  ScalePost_Build(int botrow, int toprow, int ywcount, int yd,
-                             const byte *texptr, int remaining, int row_start,
-                             uint16_t *dst);
-/* Span-clearing variant (2026-10): emits only the post's own pair words,
- * (botrow>>1)-(toprow>>1)+1 of them, cursor pre-seeked to pair botrow>>1.
- * No bottom/top zero fill -- see ScalePost_DrawCached. */
-extern int  ScalePost_BuildSpan(int botrow, int toprow, int ywcount, int yd,
-                                 const byte *texptr, int remaining,
-                                 uint16_t *dst);
+/* 2026-10 (c8): the stepper is now table-driven (see WALL ROW TABLES below):
+ * emits the post's own pair words, nwords = (botrow>>1)-(toprow>>1)+1 of
+ * them, cursor pre-seeked to pair botrow>>1 with increment -1, each word also
+ * stored to dst for Blast. No bottom/top zero fill -- see ScalePost_DrawCached.
+ * (The Wolf4SDL ywcount/yd stepper it replaces, ScalePost_Build/BuildSpan,
+ * now runs once per wall height, in ScalePost_BuildSlow.) */
+extern void ScalePost_BuildTab(const byte *tab, int nwords, const byte *src,
+                               uint16_t *dst);   /* dst NULL: KRAM only */
 extern void ScalePost_Blast(const uint16_t *src, int nwords);
 
 /* One rendered column, in emission order. viewheight/2 words (120 at
@@ -618,18 +619,8 @@ static uint16_t s_postbuf[WV_SCREEN_HEIGHT / 2] __attribute__((aligned(4)));
  * comparison against the full-rewrite renderer (notes with this change) is
  * what guards that; a range that is too large only costs writes. The record
  * stays 8 bytes: RAM is full (safe_malloc failed with a 16-byte record). */
-typedef struct {
-    const byte *source;
-    uint32_t    stamp;
-} __attribute__((aligned(4))) wallcache_ent_t;
-
-#define WALLCACHE_STAMP(h, first, last) \
-    (((uint32_t)(uint16_t)(h) << 16) | ((uint32_t)(last) << 9) | ((uint32_t)(first) << 2) | 1u)
-#define WALLCACHE_DIRTY_BIT  2u
-#define WALLCACHE_EXT_FIRST(st) (((st) >> 2) & 0x7fu)
-#define WALLCACHE_EXT_LAST(st)  (((st) >> 9) & 0x7fu)
-#define WALLCACHE_EXT_EMPTY_FIRST 0x7fu       /* first > last: holds nothing */
-#define WALLCACHE_EXT_EMPTY_LAST  0u
+/* (wallcache_ent_t and the WALLCACHE_* stamp macros live in wl_def.h since
+ * c8: ScaleShape marks sprite columns inline -- see WallCacheLivePage.) */
 
 static wallcache_ent_t s_wallcache[KFB_NUM_BUFS][WV_SCREEN_WIDTH];
 
@@ -675,11 +666,20 @@ typedef struct {
     byte     keep[WV_SCREEN_WIDTH];                /* 1: column may be left as it is     */
     byte     order[MAXVISABLE];                    /* vislist indices, far to near       */
     byte     taken[MAXVISABLE];                    /* selection scratch                  */
-} spritecache_t;
+} __attribute__((aligned(4))) spritecache_t;       /* c8: else v810-gcc byte-accesses every
+                                                      member (cur[]/prev[] as four ld.b) */
 
 #define SPRITECACHE_BYTES  ((sizeof(spritecache_t) + 15u) & ~15u)
 
-static spritecache_t *s_sprite;        /* set up by SpriteCacheInit()         */
+/* platform/wolf_memclear.S: hand-scheduled V810 word-store zero-fill,
+ * replacing gcc/libc's generic (byte-loop) memset for recurring per-frame
+ * clears (spotvis, the sprite composition row) -- see that file's header
+ * comment for the profiler evidence (~4.65% of a field's cycle budget under
+ * BENCH=1 for spotvis alone). dst word-aligned. */
+extern void mem_zero_words_fast(void *dst, int nwords);
+
+spritecache_t *s_sprite;               /* set up by SpriteCacheInit(); (c11: not static --
+                                          platform/wolf_hitwall.S finds s_icpt from it) */
 static int            s_cast_reuse;    /* this frame reuses the previous cast  */
 #ifdef WOLF_PCFX_DIAG
 static int            s_diag_nowalls;  /* MODE 2: skip DrawPosts (measurement) */
@@ -691,6 +691,114 @@ int SpriteColumnKept(int x)
     return s_sprite->keep[x];
 }
 
+/* For ScaleShape (wl_scale.c), once per sprite: this frame's keep[] row and
+ * this frame's page of the wall cache, so its per-column keep test and
+ * sprite-range marking (WallCacheMarkSpriteColumn's body) run inline. */
+const byte *SpriteKeepRow(void)
+{
+    return s_sprite->keep;
+}
+
+wallcache_ent_t *WallCacheLivePage(void)
+{
+    return s_wallcache[WallCachePage()];
+}
+
+/* ---------------------------------------------------------------------------
+ * WALL ROW TABLES (2026-10, c8). Which texel lands on which screen row of a
+ * wall post is a function of the post's projected height alone: ScalePost
+ * derives ywcount, yd, toprow, botrow and the tall-post clip from
+ * h8 = height >> 3 and the frame constants viewheight/centery, and only the
+ * texture column (src) differs from post to post. The per-row ywcount/yd
+ * stepper therefore produced the same row -> texel walk for every post of a
+ * given h8, on every frame, and it was the single biggest cost in the game
+ * (59% of all instructions while turning in place, ~18% in combat).
+ *
+ * So the walk is now worked out once per h8 (ScalePost_BuildSlow, the original
+ * stepper run with texel INDICES instead of texels) and kept; drawing a
+ * post is a table walk (ScalePost_BuildTab in platform/wolf_scalepost.S):
+ * per pair word, load the two indices, load the two texels, pack, store.
+ * Same words in the same order as before.
+ *
+ * Table for one h8, emission (bottom-up) order, 4-byte aligned:
+ *   [0] texel index of a lone EVEN bottom row (botrow even: its odd partner
+ *       below is outside the post, i.e. 0), or 0xFF;
+ *   [1] texel index of a lone ODD top row (toprow odd: even partner above
+ *       is outside the post), or 0xFF;
+ *   [2,3] padding;
+ *   [4..] one (odd row, even row) index pair per whole pair word, padded
+ *       to a multiple of 4 bytes (BuildTab reads two pairs per ld.w).
+ * Up to h8 = centery a table covers the whole post (2*h8 rows), above that
+ * the whole view, so all 255 tables together are 47,820 bytes at this
+ * port's full-screen view (viewheight 240, centery 120; room for 49,152).
+ * A height past 255 (none in play: walls top out at h8 254) gets its table
+ * built and used once without being kept.
+ *
+ * RAM: no BSS. The tables sit in the scratch plane (screenBuffer, see the
+ * sprite-cache comment above) between the sprite row tables at its head
+ * (wl_scale.c, < WALLTAB_PLANE_OFS bytes) and this file's sprite cache at its
+ * tail. They are built lazily, so nothing is spent on heights that never
+ * appear, and dropped by WallCacheInvalidate() (every static screen, level
+ * load) and whenever viewheight/centery differ from the ones they were built
+ * for (checked at the top of every 3D frame, SpriteCacheInit). */
+#define WALLTAB_MAXH       255
+#define WALLTAB_DATA       (48u * 1024u)
+#define WALLTAB_PLANE_OFS  512u            /* wl_scale.c's sprite rows live below */
+#define WALLTAB_SCRATCH    (WALLTAB_DATA + 2u * 1024u)   /* data[] + one-off space */
+
+typedef struct {
+    const byte *ptr[WALLTAB_MAXH + 1];     /* NULL: not built yet               */
+    int         vh, cy;                    /* frame constants they were built for */
+    uint32_t    used;                      /* bytes of data[] handed out        */
+    byte        data[WALLTAB_SCRATCH];     /* kept tables, then one-off space   */
+} __attribute__((aligned(4))) walltab_t;   /* else v810-gcc byte-accesses members */
+
+static walltab_t *s_walltab;           /* set up by SpriteCacheInit()         */
+
+/* ---------------------------------------------------------------------------
+ * DEFERRED POST HEIGHTS (2026-10, c9). A post's projected height (CalcHeight:
+ * two multiplies and a DIV on the hit point's intercepts) used to be worked
+ * out the moment the trace loop opened the post, in Start*Post / Hit*Door.
+ * That put CalcHeight's code into the trace loop's working set, which is
+ * already about twice the V810's 1 KB direct-mapped icache, on the same cache
+ * sets as HitVertWall/HitHorizWall and part of WallRefresh's own column
+ * setup: pcfxemu charged it ~4,000 icache misses a frame while turning, more
+ * than the instructions it ran, plus what it evicted.
+ *
+ * Now the trace loop only records the two intercepts, per post, here (indexed
+ * by the post's first column, which is unique per post), and OpenPosts --
+ * the pass that already resolves every post after the trace loop, with its
+ * own cache sets -- calls CalcHeightXY on them. Same arithmetic on the same
+ * values, so the same heights; nothing reads a post's height before
+ * OpenPosts (the merge path only widens the post), and CalcHeight has no
+ * side effects. 2 KB, in the scratch plane below the sprite cache (no BSS);
+ * written and read within one frame's cast, so nothing has to survive there. */
+typedef struct {
+    fixed x, y;                            /* xintercept, yintercept at the hit */
+} __attribute__((aligned(4))) posticpt_t;  /* else v810-gcc byte-accesses both */
+
+#define POSTICPT_BYTES  (WV_SCREEN_WIDTH * sizeof(posticpt_t))
+
+/* Directly below the sprite cache (s_sprite is 16-byte aligned, the array is
+ * a multiple of 16 bytes). A macro rather than a pointer of its own: one more
+ * word of BSS moves the end of RAM, which this build cannot spare. */
+#define s_icpt ((posticpt_t *)((uintptr_t)s_sprite - POSTICPT_BYTES))
+
+/* Every post records its hit point this way; OpenPosts reads it back. */
+#define POST_RECORD_ICPT()                                                     \
+    do {                                                                       \
+        posticpt_t *const ic_ = s_icpt + pixx;                                 \
+        ic_->x = xintercept;                                                   \
+        ic_->y = yintercept;                                                   \
+    } while (0)
+
+/* Head (sprite rows), wall tables, post intercepts and tail (sprite cache)
+ * must all fit the plane, with the alignment slack each takes. (Negative-array
+ * idiom.) */
+typedef char wolf_scratch_plane_holds_the_tables[
+    (WALLTAB_PLANE_OFS + sizeof(walltab_t) + 16u + SPRITECACHE_BYTES + 32u
+     + POSTICPT_BYTES <= KFB_ROW_WORDS * WV_SCREEN_HEIGHT) ? 1 : -1];
+
 static void SpriteCacheInit(void)
 {
     if (!s_sprite)
@@ -698,7 +806,19 @@ static void SpriteCacheInit(void)
         /* The scratch plane is a plain byte array with no alignment guarantee
          * (it links at an odd address in this build); the tables are words. */
         uintptr_t tail = (uintptr_t)(screenBuffer + KFB_ROW_WORDS * WV_SCREEN_HEIGHT) - SPRITECACHE_BYTES - 16u;
-        s_sprite = (spritecache_t *)((tail + 15u) & ~(uintptr_t)15u);
+        uintptr_t head = (uintptr_t)screenBuffer + WALLTAB_PLANE_OFS;
+        s_sprite  = (spritecache_t *)((tail + 15u) & ~(uintptr_t)15u);
+        s_walltab = (walltab_t *)((head + 15u) & ~(uintptr_t)15u);
+        s_walltab->vh = -1;
+    }
+    /* Called at the top of every 3D frame: drop the wall row tables if they
+     * were built for another view, or invalidated (vh = -1). */
+    if (s_walltab->vh != viewheight || s_walltab->cy != centery)
+    {
+        memset(s_walltab->ptr, 0, sizeof(s_walltab->ptr));
+        s_walltab->used = 0;
+        s_walltab->vh = viewheight;
+        s_walltab->cy = centery;
     }
 }
 
@@ -717,6 +837,7 @@ void WallCacheInvalidate(void)
     s_castkey.valid = 0;
     SpriteCacheInit();
     memset(s_sprite->prev, 0, sizeof(s_sprite->prev));
+    s_walltab->vh = -1;    /* scratch plane may have been drawn on: rebuild */
 }
 
 /* Returns nonzero when the view geometry is identical to the previous frame's,
@@ -812,6 +933,7 @@ static void WallCacheVerifyColumn(int x, int botrow, int toprow,
 }
 #endif
 
+#ifdef USE_SHADING
 /* Bottom-clip closed form for a post taller than the view (see ScalePost's
  * comment for the derivation). Deliberately OUT of line and out of the hot
  * section: it is one DIV/MUL sequence per post that reaches the floor of the
@@ -830,7 +952,105 @@ static __attribute__((noinline)) uint32_t ScalePostClipTall(int ywcount, int yd,
     ywcount += yd * d - n * (TEXTURESIZE/2);
     return ((uint32_t)ywcount << 16) | (uint32_t)((TEXTURESIZE - 1 - d) & 0xffffu);
 }
+#endif
 
+/* Out-of-line part of a post's first column, for a height that has no row
+ * table yet: build it -- the Wolf4SDL ywcount/yd stepper, run with texel
+ * INDICES instead of texels, from the post's true bottom row (rows below
+ * the view are stepped through and not recorded, which is what the
+ * tall-post clip did in closed form) -- keep it, and draw the post with it.
+ * The texture cannot run out inside the visible rows: j rows above the
+ * post's true bottom the stepper has taken floor(32j/h8) steps, at most 63
+ * below the top row (j <= 2*h8-1). Format: see WALL ROW TABLES.
+ *
+ * Heights past WALLTAB_MAXH, a full table area, a view other than the one
+ * the tables are for (the debug shape viewer's) and WALLTAB_FORCE_REF test
+ * builds get the same walk built into the free space after the kept
+ * tables and used once, not kept. */
+/* (c11: not static -- platform/wolf_drawposts.S calls it.) */
+void ScalePost_BuildSlow(int h8, int nwords, const byte *src, uint16_t *dst,
+                         int vh, int cy);
+__attribute__((noinline)) void ScalePost_BuildSlow(int h8, int nwords,
+                                                   const byte *src, uint16_t *dst,
+                                                   int vh, int cy)
+{
+    walltab_t *const t = s_walltab;
+    byte *const d = t->data + t->used;
+    const int toprow = (cy - h8 < 0) ? 0 : cy - h8;
+    const int botrow = (cy + h8 - 1 >= vh) ? vh - 1 : cy + h8 - 1;
+    const unsigned bytes = (4u + (unsigned)(botrow - toprow + 1)
+                            - !(botrow & 1) - (toprow & 1) + 3u) & ~3u;
+    int keep = (h8 <= WALLTAB_MAXH && vh == t->vh && cy == t->cy
+                && t->used + bytes <= WALLTAB_DATA);
+    int row, ywcount = h8, yw = TEXTURESIZE - 1;
+    byte *p = d + 4;
+
+#ifdef WALLTAB_FORCE_REF
+    keep = 0;
+#endif
+    if (t->used + bytes > WALLTAB_SCRATCH)
+        return;                           /* > 2 KB of rows: no such view     */
+    d[0] = d[1] = 0xFF;
+    d[2] = d[3] = 0;
+    for (row = cy + h8 - 1; row >= toprow; row--)
+    {
+        if (row <= botrow)
+        {
+            if (row == botrow && !(row & 1))
+                d[0] = (byte)yw;          /* lone even bottom row             */
+            else if (row == toprow && (row & 1))
+                d[1] = (byte)yw;          /* lone odd top row                 */
+            else
+                *p++ = (byte)yw;          /* odd row, even row, odd row, ...  */
+        }
+        ywcount -= TEXTURESIZE / 2;
+        while (ywcount <= 0)
+        {
+            ywcount += h8;
+            yw--;
+        }
+    }
+    if (keep)
+    {
+        t->ptr[h8] = d;
+        t->used += bytes;
+    }
+    ScalePost_BuildTab(d, nwords, src, dst);
+}
+
+#ifdef WALLCACHE_VERIFY
+/* Stepper state at the bottom visible row, for WallCacheVerifyColumn. */
+static void WallVerifyStart(int h8, int vh, int cy, int *botrow, int *toprow,
+                            int *ywcount, int *yw)
+{
+    int row;
+
+    *ywcount = h8;
+    *yw = TEXTURESIZE - 1;
+    *toprow = (cy - h8 < 0) ? 0 : cy - h8;
+    *botrow = cy + h8 - 1;
+    for (row = *botrow; row >= vh; row--)
+    {
+        *ywcount -= TEXTURESIZE / 2;
+        while (*ywcount <= 0)
+        {
+            *ywcount += h8;
+            (*yw)--;
+        }
+    }
+    if (*botrow >= vh)
+        *botrow = vh - 1;
+}
+#endif
+
+/* c9: ScalePost_ClearOld is now asm (platform/wolf_scalepost.S) -- see the
+ * comment there; platform/pcfx_hot.ld places it with the rest of the draw
+ * phase. The C below is the function it replaces, word for word the same
+ * KRAM writes, kept as the reference. It is not built: -DWOLF_CLEAROLD_C
+ * compiles it, but its 302 bytes in .text push .text past the 1 KB step at
+ * 0x31400, the end of RAM moves up 2 KB and the game no longer reaches
+ * gameplay (see pcfx_hot.ld). */
+#ifdef WOLF_CLEAROLD_C
 /* Inlined into DrawPosts (via ScalePost) -- see DrawPosts' header comment for
  * why the whole draw phase is one function in one <= 1 KB hot section. */
 /* Zero pair words [first, last] of the column whose pair 0 is at `col0`.
@@ -886,11 +1106,15 @@ static __attribute__((noinline)) void ScalePost_ClearOld(uint32_t oldstamp,
     if (ofirst < nfirst)                          /* above the post */
         ScalePost_ZeroPairs(col0, ofirst, (olast < nfirst - 1u) ? olast : nfirst - 1u);
 }
+#else
+extern void ScalePost_ClearOld(uint32_t oldstamp, uint32_t col0,
+                               uint32_t newstamp, unsigned lastpair);
+#endif
 
 static inline __attribute__((always_inline)) void ScalePost_DrawCached(
     wallcache_ent_t *pagecache, uint32_t fbbase,
     int px, int pw, const byte *src, int16_t height,
-    int botrow, int toprow, int ywcount, int yd, int yw, int row)
+    int botrow, int toprow, int h8, int row, int cy, int use_tab)
 {
     const unsigned lastpair = (unsigned)row >> 1;      /* row = viewheight-1 */
     wallcache_ent_t *ent = pagecache + px;
@@ -918,8 +1142,15 @@ static inline __attribute__((always_inline)) void ScalePost_DrawCached(
         if (!changed)
         {
 #ifdef WALLCACHE_VERIFY
-            WallCacheVerifyColumn(px + i, botrow, toprow, ywcount, yd,
-                                  src + yw, yw + 1);
+            if (!empty)
+            {
+                int vb, vt, ywcount, yw;
+                WallVerifyStart(h8, row + 1, cy, &vb, &vt, &ywcount, &yw);
+                WallCacheVerifyColumn(px + i, vb, vt, ywcount, h8,
+                                      src + yw, yw + 1);
+            }
+            else
+                WallCacheVerifyColumn(px + i, botrow, toprow, 0, 100, src, 0);
 #endif
             continue;
         }
@@ -946,8 +1177,19 @@ static inline __attribute__((always_inline)) void ScalePost_DrawCached(
         FB_at(col0 + nlast, -1);
         if (!built)
         {
-            ScalePost_BuildSpan(botrow, toprow, ywcount, yd, src + yw,
-                                yw + 1, s_postbuf);
+            /* The row table for this height, when there is one (see WALL
+             * ROW TABLES); anything else goes out of line. */
+            const byte *tab = (use_tab && (unsigned)h8 <= WALLTAB_MAXH)
+                            ? s_walltab->ptr[h8] : NULL;
+#ifdef WALLTAB_FORCE_REF
+            tab = NULL;
+#endif
+            /* A one-column post is never replayed: skip the RAM copy. */
+            uint16_t *const dst = (pw > 1) ? s_postbuf : NULL;
+            if (tab)
+                ScalePost_BuildTab(tab, nwords, src, dst);
+            else
+                ScalePost_BuildSlow(h8, nwords, src, dst, row + 1, cy);
             built = 1;
         }
         else
@@ -997,7 +1239,7 @@ static inline __attribute__((always_inline)) void ScalePost_DrawCached(
  * loop starts touching it every frame -- see SetupGameLevel().) */
 static inline __attribute__((always_inline)) void ScalePostInline (
     const postrec_t *post, wallcache_ent_t *pagecache, uint32_t fbbase,
-    int vh, int cy)
+    int vh, int cy, int use_tab)
 {
     int ywcount, yw, yd;
     int toprow, botrow, row;
@@ -1025,6 +1267,7 @@ static inline __attribute__((always_inline)) void ScalePostInline (
     if (toprow < 0) toprow = 0;
 
     botrow = cy + ywcount - 1;
+#ifdef USE_SHADING
     yw=TEXTURESIZE-1;
 
     /* Clip the post's bottom to the view, i.e. skip the texels that fall below
@@ -1061,7 +1304,6 @@ static inline __attribute__((always_inline)) void ScalePostInline (
         yw      = (int16_t)(uint16_t)r;
         botrow  = vh - 1;
     }
-#ifdef USE_SHADING
     /* Unchanged stretch math from the original; the pixel sink is the
      * packed-pair KRAM layout (see pcfx_kram.h): one word per TWO rows,
      * walked bottom-up, with the segment's odd-row edges merged against
@@ -1131,34 +1373,23 @@ static inline __attribute__((always_inline)) void ScalePostInline (
         }
     }
 #else
-    /* Single seek spanning the WHOLE column, bottom (viewheight-1) to top
-     * (row 0): transparent (index 0, RAINBOW shows the real floor color)
-     * while above the wall's bottom edge, wall texels through
-     * [toprow,botrow], transparent again once past its top edge (RAINBOW's
-     * ceiling color). Same shape as the old flat-color fill this replaces --
-     * see this function's block comment.
+    /* 2026-10 (c8): no per-post stepper state any more. The tall-post clip
+     * (ScalePostClipTall, a DIV per post that reached the floor of the view)
+     * and ywcount/yw were only there to start the stepper at the bottom
+     * visible row; the row table for this height (see WALL ROW TABLES)
+     * carries the whole walk, so only the rows are needed: clip the bottom
+     * to the view and draw. ywcount here is h8 = height >> 3.
      *
-     * PACKED layout (see pcfx_kram.h): the seek lands on the PAIR word
-     * holding rows (viewheight-2, viewheight-1) and the asm walks pair
-     * words upward (inc -1), one out.h per TWO rows. viewheight is even,
-     * so row_start (= viewheight-1) is odd -- the asm requires that (the
-     * column always opens on a fresh word and closes exactly at word 0). */
+     * The column is written as the post's own pair words only, bottom to
+     * top (cursor at pair botrow>>1, increment -1), on the columns whose
+     * cached contents differ; ScalePost_DrawCached zeroes whatever the
+     * column held outside the post. */
+    (void)yd; (void)yw; (void)col; (void)addr;
+    if (botrow >= vh)
+        botrow = vh - 1;
     row = vh - 1;
-
-    /* PC-FX: hand-scheduled V810 asm (platform/wolf_scalepost.S). Build the
-     * column once (bottom zero-fill, wall-texel stepper, top zero-fill --
-     * the single hottest code in the renderer), then blast it into each of
-     * the `width` screen columns this post covers. Visible-pixel-identical
-     * semantics to the per-pixel version, including the "row not decremented
-     * on texture-exhausted break" quirk the trailing zero-fill depends on
-     * (see wolf_scalepost.S's header for the one dropped invisible padding
-     * write). */
-    /* Reuse exact wall columns already resident on this physical page.
-     * Build the packed column at the first changed x, then Blast only the
-     * other changed columns; matching clean columns need no KRAM cursor or
-     * data traffic at all. */
     ScalePost_DrawCached(pagecache, fbbase, px, post->width, src, post->height,
-                         botrow, toprow, ywcount, yd, yw, row);
+                         botrow, toprow, ywcount, row, cy, use_tab);
 #endif
 }
 
@@ -1175,19 +1406,52 @@ static inline __attribute__((always_inline)) void ScalePostInline (
 = alone cost 7 static presents).
 =
 = The list walk, ScalePost's per-post setup and ScalePost_DrawCached's
-= per-column wall-cache loop are ONE function in .wolf_draw_hot (both are
+= per-column wall-cache loop are ONE function (both are
 = always_inline). They used to be three: DrawPosts and ScalePost_DrawCached sat
 = in plain .text while only ScalePost/Build/Blast were pinned, and their
 = link-time addresses happened to alias the pinned cluster's low sets -- a
 = movement profile charged ScalePost 3250 and ScalePost_DrawCached 3413 icache
 = misses PER FRAME (CPI 4.13 and 3.76) for code that runs back-to-back on every
 = post. Merging them removes two call/return pairs and a ten-argument
-= marshalling sequence as well, which is what buys the bytes to keep the whole
-= phase inside the section's 1 KB link-time ASSERT.
+= marshalling sequence as well. (c9: placed by platform/pcfx_hot.ld's HOT
+= CODE LAYOUT, no longer in a 1 KB cluster of its own.)
 =
 ===================
 */
-static __attribute__((noinline)) void WOLF_DRAWHOT DrawPosts (void)
+/* 2026-10 (c11): the loops below are now platform/wolf_drawposts.S, which
+ * keeps their state in registers instead of reloading it from the stack on
+ * every post and redrawn column (see the comment there). This function only
+ * gathers the per-frame constants for it. The C version stays as the
+ * reference, built with -DWOLF_DRAWPOSTS_C. */
+typedef struct {
+    const postrec_t   *end;            /*  0 */
+    wallcache_ent_t   *pagecache;      /*  4 */
+    uint32_t           fbbase;         /*  8 */
+    byte              *keep;           /* 12 */
+    int                vhm1;           /* 16 */
+    int                cy;             /* 20 */
+    const byte *const *walltab;        /* 24 */
+    uint16_t          *postbuf;        /* 28 */
+} __attribute__((aligned(4))) dp_frame_t;
+extern void DrawPosts_Loop(const postrec_t *p, const dp_frame_t *f);
+
+#ifndef WOLF_DRAWPOSTS_C
+static __attribute__((noinline)) void WOLF_HOTFN(DrawPosts) DrawPosts (void)
+{
+    dp_frame_t f;
+
+    f.end       = s_postend;
+    f.pagecache = s_wallcache[WallCachePage()];
+    f.fbbase    = g_pcfx_fb_base;
+    f.keep      = s_sprite->keep;
+    f.vhm1      = viewheight - 1;
+    f.cy        = centery;
+    f.walltab   = s_walltab->ptr;
+    f.postbuf   = s_postbuf;
+    DrawPosts_Loop(s_postlist, &f);
+}
+#else
+static __attribute__((noinline)) void WOLF_HOTFN(DrawPosts) DrawPosts (void)
 {
     const postrec_t *p   = s_postlist;
     const postrec_t *end = s_postend;
@@ -1212,17 +1476,22 @@ static __attribute__((noinline)) void WOLF_DRAWHOT DrawPosts (void)
          * per-column tick -- see pcfx_present.h). */
         pcfx_present_tick_column((unsigned)p->x);
 
-        ScalePostInline (p, pagecache, fbbase, vh, cy);
+        ScalePostInline (p, pagecache, fbbase, vh, cy, 1);
     }
 }
+#endif
 
 /* Out-of-line copy for the debug shape viewer (src/wl_debug.c's ShapeTest, a
  * dev-only key handler): it paints one post at a time outside the frame loop,
  * so it must not pull the inline body into the hot section's byte budget. */
 void ScalePost (const postrec_t *post)
 {
+    /* use_tab 0: every post goes through ScalePost_BuildSlow, which keeps
+     * this copy small and builds one-off tables for the viewer's oversized
+     * view instead of keeping them. */
+    SpriteCacheInit();
     ScalePostInline (post, s_wallcache[WallCachePage()], g_pcfx_fb_base,
-                     viewheight, centery);
+                     viewheight, centery, 0);
 }
 
 #ifdef USE_SKYWALLPARALLAX
@@ -1307,6 +1576,12 @@ void ScaleSkyPost (void)
 ====================
 */
 
+/* 2026-10 (c11): HitVertWall / HitHorizWall, with StartVertPost /
+ * StartHorizPost inlined, are now platform/wolf_hitwall.S (see the comment
+ * there). The C versions stay as the reference, built with -DWOLF_HITWALL_C. */
+void HitVertWall (fixed xi, fixed yi, int xt, unsigned th);
+void HitHorizWall (fixed xi, fixed yi, int yt, unsigned th);
+#ifdef WOLF_HITWALL_C
 /* Open a new vertical post. Split out of HitVertWall, and noinline, so the
  * path HitVertWall takes on a MERGE -- which is 84% of columns once posts are
  * coalesced -- is a short straight line instead of sharing a 552-byte function
@@ -1314,7 +1589,7 @@ void ScaleSkyPost (void)
  * the per-column chain is several KB, so what matters is how many bytes each
  * column actually touches: a profile charged HitVertWall 11.1M icache misses
  * at CPI 5.87, i.e. nearly every fetch missing. */
-static __attribute__((noinline)) void WOLF_CASTHOT StartVertPost (int texture)
+static __attribute__((noinline)) void WOLF_HOTFN(StartVertPost) StartVertPost (int texture)
 {
     postrec_t *p;
 
@@ -1326,7 +1601,7 @@ static __attribute__((noinline)) void WOLF_CASTHOT StartVertPost (int texture)
     p = s_postend++;
     p->x = (int16_t)pixx;
     p->width = 1;
-    p->height = CalcHeight();
+    POST_RECORD_ICPT();                 /* height: OpenPosts (c9) */
 
     /* Record; OpenPosts() finishes it. The adjacent-door test is the one thing
      * here that needs trace state (xtile/xtilestep/yinttile), so it stays --
@@ -1343,7 +1618,7 @@ static __attribute__((noinline)) void WOLF_CASTHOT StartVertPost (int texture)
  * previous screen column -- touches memory only for the merge key itself. Only
  * the open path pays to publish, since StartVertPost and CalcHeight read the
  * block. */
-void WOLF_CASTHOT HitVertWall (fixed xi, fixed yi, int xt, unsigned th)
+void WOLF_HOTFN(HitVertWall) HitVertWall (fixed xi, fixed yi, int xt, unsigned th)
 {
     int texture;
 
@@ -1384,7 +1659,7 @@ void WOLF_CASTHOT HitVertWall (fixed xi, fixed yi, int xt, unsigned th)
 */
 
 /* Open a new horizontal post -- see StartVertPost. */
-static __attribute__((noinline)) void WOLF_CASTHOT StartHorizPost (int texture)
+static __attribute__((noinline)) void WOLF_HOTFN(StartHorizPost) StartHorizPost (int texture)
 {
     postrec_t *p;
 
@@ -1396,7 +1671,7 @@ static __attribute__((noinline)) void WOLF_CASTHOT StartHorizPost (int texture)
     p = s_postend++;
     p->x = (int16_t)pixx;
     p->width = 1;
-    p->height = CalcHeight();
+    POST_RECORD_ICPT();                 /* height: OpenPosts (c9) */
 
     p->u.open.hit = tilehit;
     p->u.open.tex = (int16_t)texture;
@@ -1406,7 +1681,7 @@ static __attribute__((noinline)) void WOLF_CASTHOT StartHorizPost (int texture)
 }
 
 /* See HitVertWall for why the state arrives in registers. */
-void WOLF_CASTHOT HitHorizWall (fixed xi, fixed yi, int yt, unsigned th)
+void WOLF_HOTFN(HitHorizWall) HitHorizWall (fixed xi, fixed yi, int yt, unsigned th)
 {
     int texture;
 
@@ -1430,6 +1705,7 @@ void WOLF_CASTHOT HitHorizWall (fixed xi, fixed yi, int yt, unsigned th)
     tilehit    = (word)th;
     StartHorizPost (texture);
 }
+#endif
 
 //==========================================================================
 
@@ -1441,7 +1717,7 @@ void WOLF_CASTHOT HitHorizWall (fixed xi, fixed yi, int yt, unsigned th)
 ====================
 */
 
-void WOLF_CASTHOT HitHorizDoor (void)
+void WOLF_HOTFN(HitHorizDoor) HitHorizDoor (void)
 {
     int doorpage;
     int doornum;
@@ -1464,7 +1740,7 @@ void WOLF_CASTHOT HitHorizDoor (void)
     p = s_postend++;
     p->x = (int16_t)pixx;
     p->width = 1;
-    p->height = CalcHeight();
+    POST_RECORD_ICPT();                 /* height: OpenPosts (c9) */
 
     switch (doorobjlist[doornum].lock)
     {
@@ -1498,7 +1774,7 @@ void WOLF_CASTHOT HitHorizDoor (void)
 ====================
 */
 
-void WOLF_CASTHOT HitVertDoor (void)
+void WOLF_HOTFN(HitVertDoor) HitVertDoor (void)
 {
     int doorpage;
     int doornum;
@@ -1521,7 +1797,7 @@ void WOLF_CASTHOT HitVertDoor (void)
     p = s_postend++;
     p->x = (int16_t)pixx;
     p->width = 1;
-    p->height = CalcHeight();
+    POST_RECORD_ICPT();                 /* height: OpenPosts (c9) */
 
     switch (doorobjlist[doornum].lock)
     {
@@ -1887,7 +2163,9 @@ static void SpriteSigPass (void)
     const uint32_t *prev = s_sprite->prev[WallCachePage()];
     int i;
 
-    memset(s_sprite->cur, 0, sizeof(s_sprite->cur));
+    /* 2026-10 (c8): word clear (platform/wolf_memclear.S), not libc's byte
+     * loop: 1 KB every frame, ~4,000 instructions down to ~300. */
+    mem_zero_words_fast(s_sprite->cur, WV_SCREEN_WIDTH);
     for (i = 0; i < s_sprite_n; i++)
     {
         visobj_t *v = &vislist[s_sprite->order[i]];
@@ -2053,9 +2331,16 @@ void CalcTics (void)
  * file-scope global they already used directly.
  * ------------------------------------------------------------------------ */
 
+/* c11: not static -- platform/wolf_wallrefresh.S calls these. */
+int PushWallBackTile (int32_t xstep, int32_t ystep);
+int TraceVertDoor (int32_t ystep);
+int TraceHorizDoor (int32_t xstep);
+int PushWallVert (int32_t xstep, int32_t ystep);
+int PushWallHoriz (int32_t xstep, int32_t ystep);
+
 /* Player is standing in the back tile of a moving pushwall -- the pre-loop
  * special case. Returns nonzero if it drew this column (old `continue`). */
-static __attribute__((noinline)) int PushWallBackTile (int32_t xstep, int32_t ystep)
+__attribute__((noinline)) int PushWallBackTile (int32_t xstep, int32_t ystep)
 {
     fixed xinttemp, yinttemp;
 
@@ -2110,7 +2395,7 @@ static __attribute__((noinline)) int PushWallBackTile (int32_t xstep, int32_t ys
  * competing for a 1 KB icache -- see the PushWall* outlining above for the
  * measurement that motivated it. Body moved verbatim; 0 == the old
  * `goto passvert`, 1 == the old fall-through to `break`. */
-static __attribute__((noinline)) int TraceVertDoor (int32_t ystep)
+__attribute__((noinline)) int TraceVertDoor (int32_t ystep)
 {
     doorobj_t *door;
     fixed      yinttemp;
@@ -2146,7 +2431,7 @@ static __attribute__((noinline)) int TraceVertDoor (int32_t ystep)
 }
 
 /* Horizontal trace hit a door tile -- see TraceVertDoor. */
-static __attribute__((noinline)) int TraceHorizDoor (int32_t xstep)
+__attribute__((noinline)) int TraceHorizDoor (int32_t xstep)
 {
     doorobj_t *door;
     fixed      xinttemp;
@@ -2182,7 +2467,7 @@ static __attribute__((noinline)) int TraceHorizDoor (int32_t xstep)
 }
 
 /* Vertical trace hit a sliding wall (tilehit == BIT_WALL). 0 = `passvert`. */
-static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
+__attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
 {
     fixed yinttemp;
     int   pwallposnorm, pwallposinv, pwallposi;
@@ -2305,7 +2590,7 @@ static __attribute__((noinline)) int PushWallVert (int32_t xstep, int32_t ystep)
 }
 
 /* Horizontal trace hit a sliding wall (tilehit == BIT_WALL). 0 = `passhoriz`. */
-static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep)
+__attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep)
 {
     fixed xinttemp;
     int   pwallposnorm, pwallposinv, pwallposi;
@@ -2449,9 +2734,21 @@ static __attribute__((noinline)) int PushWallHoriz (int32_t xstep, int32_t ystep
  * code it holds -- CalcHeight, the wallpic tables, PM_GetWallPage -- is
  * resident only here instead of inside the 256-column trace loop.
  *
- * .wolf_open_hot is its own 1 KB-aligned section (platform/pcfx_hot.ld) holding
- * exactly this function and CalcHeight, so the pass cannot evict itself. */
-static __attribute__((noinline)) void WOLF_OPENHOT OpenPosts (void)
+ * c9: it also works out every post's height (DEFERRED POST HEIGHTS);
+ * platform/pcfx_hot.ld places it and CalcHeight so this pass does not evict
+ * itself. */
+/* 2026-10 (c11): the loop below, with CalcHeightXY inlined, is now
+ * platform/wolf_openposts.S (see the comment there). The C version stays as
+ * the reference, built with -DWOLF_OPENPOSTS_C. */
+extern void OpenPosts_Loop(postrec_t *p, postrec_t *end, const posticpt_t *icpt);
+
+#ifndef WOLF_OPENPOSTS_C
+static inline void OpenPosts (void)
+{
+    OpenPosts_Loop(s_postlist, s_postend, s_icpt);
+}
+#else
+static __attribute__((noinline)) void WOLF_HOTFN(OpenPosts) OpenPosts (void)
 {
     postrec_t *p;
     int16_t *const wallh = wallheight;
@@ -2459,6 +2756,13 @@ static __attribute__((noinline)) void WOLF_OPENHOT OpenPosts (void)
     for (p = s_postlist; p != s_postend; p++)
     {
         const unsigned f = p->flags;
+
+        /* The post's height, from the intercepts its trace recorded -- see
+         * DEFERRED POST HEIGHTS. */
+        {
+            const posticpt_t *const ic = s_icpt + p->x;
+            p->height = CalcHeightXY(ic->x, ic->y);
+        }
 
         if (!(f & POST_RESOLVED))
         {
@@ -2490,6 +2794,7 @@ static __attribute__((noinline)) void WOLF_OPENHOT OpenPosts (void)
         }
     }
 }
+#endif
 
 /* ---- THE TRACE LOOP'S STATE LIVES IN REGISTERS -----------------------------
  *
@@ -2525,7 +2830,25 @@ static __attribute__((noinline)) void WOLF_OPENHOT OpenPosts (void)
         xt  = xtile;       yt  = ytile;                                        \
     } while (0)
 
-void WOLF_TRACEHOT WallRefresh (void)
+/* 2026-10 (c11): the column loop below is now platform/wolf_wallrefresh.S
+ * (see the comment there); this function keeps the per-frame parts around
+ * it. The C loop stays as the reference, built with -DWOLF_WALLREFRESH_C. */
+extern void WallRefresh_Cast(int backtile);
+
+#ifndef WOLF_WALLREFRESH_C
+void WOLF_HOTFN(WallRefresh) WallRefresh (void)
+{
+    lastside = -1;                      /* no post pending -- see coalescing
+                                           comment near postrec_t            */
+    if (s_cast_reuse)
+        return;                         /* previous frame's list, wallheight and
+                                           spotvis stand (see CastUnchanged) */
+    s_postend = s_postlist;             /* start this frame's post list      */
+    WallRefresh_Cast(tilemap[focaltx][focalty] == BIT_WALL);
+    OpenPosts ();
+}
+#else
+void WOLF_HOTFN(WallRefresh) WallRefresh (void)
 {
     int16_t   angle;
     int32_t   xstep,ystep;
@@ -2643,7 +2966,7 @@ void WOLF_TRACEHOT WallRefresh (void)
         //
         // special treatment when player is in back tile of pushwall
         //
-        if (backtile)
+        if (__builtin_expect(backtile, 0))
         {
             CAST_SYNC();
             if (PushWallBackTile (xstep, ystep))
@@ -2675,7 +2998,7 @@ vertentry:
 
             if (th)
             {
-                if (th & BIT_DOOR)
+                if (__builtin_expect(th & BIT_DOOR, 0))
                 {
                     //
                     // hit a vertical door (outlined -- see TraceVertDoor)
@@ -2687,7 +3010,7 @@ vertentry:
                         goto passvert;
                     }
                 }
-                else if (th == BIT_WALL)
+                else if (__builtin_expect(th == BIT_WALL, 0))
                 {
                     //
                     // hit a sliding vertical wall (outlined -- see PushWallVert)
@@ -2741,7 +3064,7 @@ horizentry:
 
             if (th)
             {
-                if (th & BIT_DOOR)
+                if (__builtin_expect(th & BIT_DOOR, 0))
                 {
                     //
                     // hit a horizontal door (outlined -- see TraceHorizDoor)
@@ -2753,7 +3076,7 @@ horizentry:
                         goto passhoriz;
                     }
                 }
-                else if (th == BIT_WALL)
+                else if (__builtin_expect(th == BIT_WALL, 0))
                 {
                     //
                     // hit a sliding horizontal wall (outlined -- see PushWallHoriz)
@@ -2794,6 +3117,7 @@ passhoriz:
      * (it needs to know which sprite columns can be kept). Still one batch,
      * still before any sprite is drawn. */
 }
+#endif
 
 
 
@@ -2835,12 +3159,8 @@ void Setup3DView (void)
 ========================
 */
 
-/* platform/wolf_memclear.S: hand-scheduled V810 word-store zero-fill,
- * replacing gcc/libc's generic (byte-loop) memset for this recurring
- * per-frame clear -- see that file's header comment for the profiler
- * evidence (~4.65% of a field's cycle budget under BENCH=1). */
-extern void mem_zero_words_fast(void *dst, int nwords);
-
+/* (mem_zero_words_fast, platform/wolf_memclear.S, is declared with the
+ * sprite tables above; spotvis is cleared with it below.) */
 void ThreeDRefresh (void)
 {
     WV_BeginFrame ();
