@@ -4,3 +4,15 @@ wolf_pcfx.bin
 wolf_pcfx.cue
 wolf_pcfx_*.bin
 *.zip
+tools/__pycache__/
+tools/pcfxtools/*.o
+
+# id Software's artwork, ripped from the Atari Jaguar cartridge: not
+# redistributed with the port.  The web editor (webeditor/) extracts the HUD
+# sheet straight out of the cartridge image, and the weapon sheet can be
+# supplied as an upload.
+assets/jaguar/
+assets/weapons/
+
+# ... but the stripped base image the web editor builds on IS shipped.
+!webeditor/wolf_pcfx_base.bin

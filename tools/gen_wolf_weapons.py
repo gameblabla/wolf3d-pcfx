@@ -15,7 +15,7 @@ SHEET LAYOUT (assets/jaguar/weapons.png, 769x516 RGBA):
       row    pitch 129 (content y = row*129+1 .. row*129+128).
     columns:  0 knife  1 pistol  2 SMG(machinegun)  3 chaingun
               4 flamethrower  5 rocket  -- 4 and 5 are IGNORED (no Wolf3D
-              shareware weapon uses them).
+              weapon uses them).
     rows are the 4 Jaguar animation poses: 0 ready, 1 raise, 2 fire, 3 recoil.
 Transparency comes from the sheet's ALPHA CHANNEL when it has one, and falls
 back to colour-keying the flat backdrop greys for an alpha-less rip -- see

@@ -76,7 +76,7 @@ $(OBJDIR)/%.o: %.S $(FLAGSTAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # --- WL6 asset pipeline -------------------------------------------------------
-# Original Wolf3D shareware data (../*.WL6) baked into a boot pack (resident
+# Original Wolf3D v1.4 data (../*.WL6) baked into a boot pack (resident
 # UI: font, menu pics, status bar) plus one contiguous map-pack blob per level
 # (geometry + used wall textures + used sprites), mirroring doom-pcfx's
 # tools/gen_pcfx_packs.py PSX-Doom-style layout. See tools/wolf_assets.py.
@@ -88,6 +88,22 @@ VSWAP_LAYOUT_H   := src/generated/wolf_vswap_layout.h
 
 JAG_HUD_PNG      := assets/jaguar/HUD.png
 JAG_WEAPONS_PNG  := assets/jaguar/weapons.png
+
+# The Jaguar sheets were ripped from the Atari Jaguar cartridge: id Software's
+# artwork, which this port does not redistribute.  A checkout therefore has
+# no Jaguar art and the rule below explains how to supply your own copy (or
+# use webeditor/server.py, which extracts the HUD sheet straight out of the
+# cartridge image).
+$(JAG_HUD_PNG) $(JAG_WEAPONS_PNG):
+	@echo "ERROR: the Jaguar artwork ($(JAG_HUD_PNG) / $(JAG_WEAPONS_PNG)) is missing."
+	@echo "  Those sheets were ripped from the Atari Jaguar cartridge and are"
+	@echo "  id Software's data, so they are not shipped with this port."
+	@echo "  Supply your own copy:"
+	@echo "    - put the files under assets/jaguar/, or"
+	@echo "    - build with 'make JAG_HUD_PNG=... JAG_WEAPONS_PNG=...', or"
+	@echo "    - use the web editor (webeditor/server.py): it extracts the HUD"
+	@echo "      sheet straight out of the Jaguar cartridge image."
+	@false
 
 $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(PALETTE_H) $(VSWAP_LAYOUT_H): tools/wolf_assets.py tools/wolf_jag_hud.py $(JAG_HUD_PNG)
 	@mkdir -p src/generated generated
@@ -199,6 +215,24 @@ cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR
 zip: cd
 	zip $(TARGET).zip $(TARGET).cue $(TARGET).bin $(TARGET)_SONG*.bin
 	@echo "created $(TARGET).zip"
+
+# The stripped base image: the finished disc with every piece of id Software's
+# data taken out (the boot pack, the map packs, the sound-effect bank, the
+# Jaguar weapon sprites and the palette) and a manifest recording where they
+# were.  The title screen and the ROM code stay.  The web editor takes this
+# image, regenerates the resources from the user's own copies of the game data
+# and patches them back in, so the port never has to ship id's data.
+#
+# It lives next to the web editor, which is what builds discs from it.
+BASE_BIN := webeditor/wolf_pcfx_base.bin
+base: cd
+	python3 tools/make_base_image.py --bin $(TARGET).bin --out $(BASE_BIN) \
+	  --bootpack src/generated/wolf_bootpack.bin \
+	  --mappacks src/generated/wolf_mappacks.bin \
+	  --sfx src/generated/wolf_sfx.bin \
+	  --weapons src/generated/pcfx_weapons.c \
+	  --palette src/generated/wolf_palette.c
+	@echo "created $(BASE_BIN)"
 
 clean:
 	rm -rf $(OBJDIR) out.bin $(BIN) $(TARGET).cue $(TARGET).bin src/generated $(TARGET)_t*.bin

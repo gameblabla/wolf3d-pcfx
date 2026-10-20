@@ -1,5 +1,5 @@
 """wolf_formats.py -- host-side parsers for id Software's Wolfenstein 3D
-shareware (WL6) data formats: VSWAP (walls/sprites/sounds), GAMEMAPS/MAPHEAD
+v1.4 (WL6) data formats: VSWAP (walls/sprites/sounds), GAMEMAPS/MAPHEAD
 (RLEW+Carmack compressed maps), VGAGRAPH/VGAHEAD/VGADICT (Huffman-compressed,
 EGA-planar pics + proportional font).
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""wolf_assets.py -- bake Wolf3D (WL6 shareware data) VSWAP/GAMEMAPS/VGAGRAPH
+"""wolf_assets.py -- bake Wolf3D (WL6 data) VSWAP/GAMEMAPS/VGAGRAPH
 assets into the PC-FX wolf-pcfx boot pack + map packs, and emit the palette
 YUV table. See wolf_formats.py for the format ports this relies on.
 
@@ -323,7 +323,7 @@ def build_bootpack(wl6dir, vg, pt, out_path, pal=None, hud_png=None):
     print('  boot PIC TITLEPIC: %dx%d -> %dx%d, %d bytes raw' % (w, h, tw, th, len(title_payload)))
 
     # Any other pic >320px wide gets scaled to 256 wide (generic safety net;
-    # no-op for this WL6 shareware set, nothing else is that wide).
+    # no-op for this WL6 data set, nothing else is that wide).
     for chunk in ICON_PICS:
         if chunk in hud_ov:
             # Jaguar art replaces the PC pic for this chunk.

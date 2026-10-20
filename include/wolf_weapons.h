@@ -1,4 +1,4 @@
-/* wolf_weapons.h -- shareware Wolf3D weapon-id enum.
+/* wolf_weapons.h -- Wolfenstein 3D weapon-id enum.
  *
  * This is the key the generated pcfx_wep_frame_t.spr field (src/generated/
  * pcfx_weapons.h, tools/gen_wolf_weapons.py) is matched against by

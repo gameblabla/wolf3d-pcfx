@@ -1641,8 +1641,10 @@ static void DemoLoop()
         #ifndef GOODTIMES
         #ifndef SPEAR
         #ifndef JAPAN
-        /* PC-FX: pre-title NonShareware notice removed -- boot goes straight
-         * to the Wolfenstein title. */
+        /* PC-FX: the retail's pre-title copy-protection screen is gone --
+         * boot goes straight to the Wolfenstein title.  (That branch is the
+         * non-GOODTIMES retail one; this build defines GOODTIMES, so the
+         * FormGen quiz in the #else arm never ran here either.) */
         #endif
         #else
             #ifndef GOODTIMES

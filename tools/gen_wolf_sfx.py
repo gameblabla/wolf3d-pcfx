@@ -32,7 +32,7 @@ Usage: gen_wolf_sfx.py --wl6dir <dir> --out-h <h> --out-bin <bin>
 (--wl6dir also holds Sound/Sound*.aiff, alongside VSWAP.WL6 and Music/.)
 """
 import sys, os, struct, argparse
-from math import sin, cos, pi, ceil, gcd
+from math import sin, cos, pi, ceil, gcd, floor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wolf_formats as wf
@@ -261,7 +261,9 @@ def _sinc_kernels(src_rate):
             w = 0.42 - 0.5 * cos(2.0 * pi * u) + 0.08 * cos(4.0 * pi * u)
             k.append(2.0 * fc * _sinc(2.0 * fc * d) * w)
         tot = sum(k)
-        kernels.append([v / tot for v in k] if tot else k)
+        # Round the kernel to 9 decimals so the browser-side editor (which
+        # uses Math.sin/Math.cos) produces bit-identical weights.
+        kernels.append([round(v / tot * 1e9) / 1e9 for v in k] if tot else k)
     return kernels, half, step
 
 
@@ -305,7 +307,7 @@ def resample_u8(pcm, src_rate, kernel_cache):
             elif idx >= n_in:
                 idx = n_in - 1
             acc += (pcm[idx] - 128) * w
-        out.append(clamp(int(round(acc * ENCODE_GAIN)),
+        out.append(clamp(floor(acc * ENCODE_GAIN + 0.5),
                          ENCODE_CLAMP_LO, ENCODE_CLAMP_HI))
     out.extend([0] * (DST_RATE // 100))   # short silence tail (signed 0 == silence)
     return out
@@ -340,7 +342,7 @@ def resample_s16(pcm, src_rate, kernel_cache):
             elif idx >= n_in:
                 idx = n_in - 1
             acc += pcm[idx] * w
-        out.append(clamp(int(round(acc * scale)), ENCODE_CLAMP_LO, ENCODE_CLAMP_HI))
+        out.append(clamp(floor(acc * scale + 0.5), ENCODE_CLAMP_LO, ENCODE_CLAMP_HI))
     out.extend([0] * (DST_RATE // 100))
     return out
 
@@ -511,7 +513,7 @@ def main():
         n_encoded += 1
 
     # ---- extras: soundnames with NO VSWAP digi sample at all ---------------
-    # The DOS shareware digi set never digitized these -- see wolfdigimap[]
+    # The DOS release's digi set never digitized these -- see wolfdigimap[]
     # in src/wl_main.c, which simply has no entry for them, so DigiMap[]
     # stayed -1 and every SD_PlaySound call for them was always silent, on
     # DOS and on this port alike. The 3DO release DID digitize all of them,

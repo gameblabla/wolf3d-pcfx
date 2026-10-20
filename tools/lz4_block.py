@@ -1,17 +1,15 @@
 """lz4_block.py — produce a raw LZ4 *block* decodable by platform/lz4_depack.S.
 
 The V810 decoder expects one raw LZ4 block (no frame header/tail), <= 64 KB, of
-the *compressed* variety. `lz4 -12 -B4` gives the best ratio; we parse its frame
-to extract the single block. If lz4 decides the data is incompressible and stores
-it as an *uncompressed* frame block, we instead synthesise a literals-only LZ4
-block (still the compressed on-wire format, so the same decoder handles it).
-
-compress(data) -> the raw block bytes (prepend a 2-byte LE length header before
-storing it on the CD; see gen_pcfx_cdassets.py).
+the *compressed* variety.  The encoder here is a small, deterministic
+hash-chain matcher: the same input always gives the same block, so a build is
+reproducible and the browser-side editor (webeditor/js/core.js) can produce
+byte-identical blocks without needing the `lz4` binary.
 """
-import struct, subprocess, shutil
+import struct
 
-LZ4_MAGIC = 0x184D2204
+MINMATCH = 4
+HASHLOG = 16
 
 
 def _literal_only_block(data: bytes) -> bytes:
@@ -31,35 +29,65 @@ def _literal_only_block(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _extract_frame_block(frame: bytes) -> bytes | None:
-    """Return the raw compressed block from an lz4 frame, or None if the frame's
-    (single) block is stored uncompressed."""
-    if struct.unpack_from('<I', frame, 0)[0] != LZ4_MAGIC:
-        raise ValueError('not an lz4 frame')
-    flg = frame[4]
-    off = 6                                   # magic(4) + FLG(1) + BD(1)
-    if (flg >> 3) & 1:                        # content-size present
-        off += 8
-    off += 1                                  # header checksum (HC)
-    bsize = struct.unpack_from('<I', frame, off)[0]
-    off += 4
-    if bsize & 0x80000000:                    # uncompressed block -> caller falls back
-        return None
-    return frame[off:off + bsize]
+def _hash(data: bytes, i: int) -> int:
+    v = (data[i] | (data[i + 1] << 8) | (data[i + 2] << 16))
+    return ((v * 2654435761) & 0xFFFFFFFF) >> (32 - HASHLOG)
 
 
 def compress(data: bytes) -> bytes:
+    """Compress `data` into a raw LZ4 block (<= 64 KB in)."""
     if len(data) > 0x10000:
         raise ValueError('LZ4 block input must be <= 64 KB (got %d)' % len(data))
-    lz4 = shutil.which('lz4')
-    block = None
-    if lz4:
-        frame = subprocess.run(
-            [lz4, '-12', '-B4', '--no-frame-crc', '-f', '/dev/stdin', '/dev/stdout'],
-            input=data, stdout=subprocess.PIPE, check=True).stdout
-        block = _extract_frame_block(frame)
-    if block is None:                         # no lz4, or incompressible -> literals
-        block = _literal_only_block(data)
+    n = len(data)
+    table = [-1] * (1 << HASHLOG)
+    out = bytearray()
+    anchor = 0
+    i = 0
+    while i < n - MINMATCH:
+        h = _hash(data, i)
+        cand = table[h]
+        table[h] = i
+        if cand < 0 or i - cand > 0xFFFF:
+            i += 1
+            continue
+        l = 0
+        while i + l < n and data[cand + l] == data[i + l]:
+            l += 1
+        if l < MINMATCH:
+            i += 1
+            continue
+        lit_len = i - anchor
+        mlen = l - MINMATCH
+        offset = i - cand
+        token = (0xF0 if lit_len >= 15 else (lit_len << 4)) | \
+                (0x0F if mlen >= 15 else mlen)
+        out.append(token)
+        if lit_len >= 15:
+            r = lit_len - 15
+            while r >= 255:
+                out.append(255); r -= 255
+            out.append(r)
+        out += data[anchor:i]
+        out.append(offset & 0xFF)
+        out.append((offset >> 8) & 0xFF)
+        if mlen >= 15:
+            r = mlen - 15
+            while r >= 255:
+                out.append(255); r -= 255
+            out.append(r)
+        i += l
+        anchor = i
+    lit_len = n - anchor
+    if lit_len >= 15:
+        out.append(0xF0)
+        r = lit_len - 15
+        while r >= 255:
+            out.append(255); r -= 255
+        out.append(r)
+    else:
+        out.append(lit_len << 4)
+    out += data[anchor:n]
+    block = bytes(out)
     # Never store something larger than the plain literal encoding.
     lit = _literal_only_block(data)
     if len(lit) < len(block):
