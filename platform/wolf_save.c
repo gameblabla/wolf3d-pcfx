@@ -45,13 +45,14 @@ typedef struct {
 static int  s_used[WSV_NUM_SLOTS];
 static char s_name[WSV_NUM_SLOTS][WSV_NAME_BYTES + 1];
 
-/* "/SRAM/WOLFFX0.SAV" -- 8.3, the shape the BIOS FAT expects (doom-pcfx uses
- * "DOOMFX.SAV" on the same device). */
+/* "/SRAM/WOLFFX/WOLFFX0.SAV" -- per-game parent directory as retail PC-FX
+ * BackupRAM expects (files must not sit directly in the volume root). */
+#define WSV_SAVE_DIR "/SRAM/WOLFFX"
 static void slot_path(char *dst, int slot)
 {
-    static const char stem[] = "/SRAM/WOLFFX0.SAV";
+    static const char stem[] = WSV_SAVE_DIR "/WOLFFX0.SAV";
     memcpy(dst, stem, sizeof stem);
-    dst[12] = (char)('0' + slot);
+    dst[sizeof(WSV_SAVE_DIR) + 6] = (char)('0' + slot);
 }
 
 static int fs_up(void)
@@ -79,7 +80,7 @@ const char *WSV_Strerror(int rc)
  * payload, three times over at boot. */
 static int read_header(int slot, wsv_header *hdr)
 {
-    char path[24];
+    char path[32];
     int fd, got;
 
     slot_path(path, slot);
@@ -146,7 +147,7 @@ const char *WSV_SlotName(int slot)
 
 int WSV_Delete(int slot)
 {
-    char path[24];
+    char path[32];
     int rc;
 
     if (slot < 0 || slot >= WSV_NUM_SLOTS)
@@ -344,7 +345,7 @@ void WSV_PutColumnsPtr(void *const *recs, unsigned n, unsigned nbytes)
 int WSV_EndSave(int slot, const char *name)
 {
     wsv_header *hdr = (wsv_header *)s_buf;
-    char path[24];
+    char path[32];
     unsigned n;
     int rc;
 
@@ -370,6 +371,10 @@ int WSV_EndSave(int slot, const char *name)
     if (rc < 0)
         return rc;
 
+    rc = filesys_mkdir(WSV_SAVE_DIR);
+    if (rc < 0 && rc != FILESYS_ERR_ALREADY_EXISTS)
+        return rc;
+
     slot_path(path, slot);
     rc = filesys_save_file(path, s_buf, WSV_HDR_BYTES + s_enc.len);
     if (rc < 0)
@@ -384,7 +389,7 @@ int WSV_EndSave(int slot, const char *name)
 int WSV_BeginLoad(int slot)
 {
     const wsv_header *hdr = (const wsv_header *)s_buf;
-    char path[24];
+    char path[32];
     u32 got = 0;                            /* libpcfx's width, not unsigned */
     int rc;
 
