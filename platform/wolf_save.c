@@ -75,6 +75,46 @@ const char *WSV_Strerror(int rc)
     return filesys_strerror(rc);
 }
 
+/* Legacy root-level path ("/SRAM/WOLFFX0.SAV") for one-time migration. */
+static void old_slot_path(char *dst, int slot)
+{
+    static const char stem[] = "/SRAM/WOLFFX0.SAV";
+    memcpy(dst, stem, sizeof stem);
+    dst[12] = (char)('0' + slot);
+}
+
+/* Copy a valid legacy root-level slot into /SRAM/WOLFFX/ and remove the old
+ * file only after the new copy succeeds. Uses s_buf (idle during refresh and
+ * load entry). Returns 0 if migrated (or copied), negative otherwise. */
+static int migrate_old_slot(int slot)
+{
+    const wsv_header *hdr = (const wsv_header *)s_buf;
+    char oldp[32], newp[32];
+    u32 got = 0;
+    int rc;
+
+    old_slot_path(oldp, slot);
+    rc = filesys_load_file(oldp, s_buf, WSV_SLOT_BYTES, &got);
+    if (rc < 0)
+        return rc;
+    if (got < WSV_HDR_BYTES)
+        return WSV_ERR_CORRUPT;
+    if (hdr->magic[0] != WSV_MAGIC0 || hdr->magic[1] != WSV_MAGIC1 ||
+        hdr->magic[2] != WSV_MAGIC2 || hdr->magic[3] != WSV_MAGIC3)
+        return WSV_ERR_CORRUPT;
+    if (hdr->comp_bytes == 0 || hdr->comp_bytes > got - WSV_HDR_BYTES)
+        return WSV_ERR_CORRUPT;
+
+    rc = filesys_mkdir(WSV_SAVE_DIR);
+    if (rc >= 0 || rc == FILESYS_ERR_ALREADY_EXISTS)
+    {
+        slot_path(newp, slot);
+        if (filesys_save_file(newp, s_buf, got) >= 0)
+            filesys_remove(oldp);
+    }
+    return 0;
+}
+
 /* Read just the header of one slot. Deliberately open/read/close rather than
  * filesys_load_file: the directory scan wants 44 bytes, not the whole 6 KB
  * payload, three times over at boot. */
@@ -119,8 +159,20 @@ int WSV_Refresh(void)
     for (slot = 0; slot < WSV_NUM_SLOTS; slot++)
     {
         wsv_header hdr;
+        int hrc = read_header(slot, &hdr);
 
-        if (read_header(slot, &hdr) < 0)
+        if (hrc == FILESYS_ERR_NOT_FOUND || hrc == FILESYS_ERR_PATH_UNAVAILABLE)
+        {
+            if (migrate_old_slot(slot) == 0)
+            {
+                const wsv_header *mh = (const wsv_header *)s_buf;
+                s_used[slot] = 1;
+                memcpy(s_name[slot], mh->name, WSV_NAME_BYTES);
+                s_name[slot][WSV_NAME_BYTES] = 0;
+            }
+            continue;
+        }
+        if (hrc < 0)
             continue;                 /* absent or unreadable: leave it empty */
 
         s_used[slot] = 1;
@@ -405,6 +457,12 @@ int WSV_BeginLoad(int slot)
 
     slot_path(path, slot);
     rc = filesys_load_file(path, s_buf, WSV_SLOT_BYTES, &got);
+    if (rc == FILESYS_ERR_NOT_FOUND || rc == FILESYS_ERR_PATH_UNAVAILABLE)
+    {
+        rc = migrate_old_slot(slot);
+        if (rc == 0)
+            got = WSV_HDR_BYTES + hdr->comp_bytes;
+    }
     if (rc < 0)
         return rc;
     if (got < WSV_HDR_BYTES)
