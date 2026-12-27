@@ -93,19 +93,51 @@ static int hdr_valid(const wsv_header *hdr, u32 max_comp)
     return hdr->comp_bytes != 0 && hdr->comp_bytes <= max_comp;
 }
 
-static int ensure_save_dir(void)
-{
-    int rc = filesys_mkdir(WSV_SAVE_DIR);
-    return (rc >= 0 || rc == FILESYS_ERR_ALREADY_EXISTS) ? 0 : rc;
+/* 1: the file reads back as these bytes. */
+static int reads_back(const char *p, const void *src, u32 len) {
+    uint8_t b[64];
+    u32 at, n, i;
+    int fd = filesys_open(p, FILESYS_OPEN_READ), ok = fd >= 0;
+    if (!ok) return 0;
+    for (at = 0; ok && at < len; at += n) {
+        n = len - at < sizeof b ? len - at : (u32)sizeof b;
+        ok = filesys_read(fd, b, n) == (int)n;
+        for (i = 0; ok && i < n; i++) ok = b[i] == ((const uint8_t *)src)[at + i];
+    }
+    filesys_close(fd);
+    return ok;
+}
+static int exists(const char *p) {
+    int fd = filesys_open(p, FILESYS_OPEN_READ);
+    if (fd >= 0) filesys_close(fd);
+    return fd >= 0;
+}
+/* The file from before there was a directory, to where it belongs now. The old one goes only when the new one reads back the same; else (no room)
+ * it stays in use, and nothing is left at the new path that would hide it. A broken file there is removed first: the BIOS goes astray writing
+ * over an empty one without a block. */
+static void move_old(const char *dir, const char *p, const char *oldp, const void *src, u32 len) {
+    int rc = filesys_mkdir(dir);
+    if (rc < 0 && rc != FILESYS_ERR_ALREADY_EXISTS) return;
+    filesys_remove(p);
+    if (filesys_save_file(p, src, len) >= 0 && reads_back(p, src, len)) filesys_remove(oldp);
+    else filesys_remove(p);
+}
+/* Writes the file; with no room for a new one, over the old one where that is still in use. */
+static int store_file(const char *dir, const char *p, const char *oldp, const void *src, u32 len) {
+    int rc = filesys_mkdir(dir);
+    if (rc >= 0 || rc == FILESYS_ERR_ALREADY_EXISTS) {
+        const int had = exists(p);
+        rc = filesys_save_file(p, src, len);
+        if (rc >= 0 || had) return rc;
+        filesys_remove(p);
+    }
+    return exists(oldp) ? filesys_save_file(oldp, src, len) : rc;
 }
 
-/* Copy a valid legacy root-level slot into /SRAM/WOLFFX/ and remove the old
- * file only after the new copy succeeds. Uses s_buf (idle during refresh and
- * load entry). Returns 0 with the payload in s_buf and its byte count in
- * *got_out if migrated (or copied), negative otherwise. */
+/* A valid legacy root-level slot into s_buf (idle during refresh and load entry), and moved into /SRAM/WOLFFX/ if there is room.
+ * 0, its byte count in *got_out; negative: there is none. */
 static int migrate_old_slot(int slot, u32 *got_out)
 {
-    const wsv_header *hdr = (const wsv_header *)s_buf;
     char oldp[32], newp[32];
     u32 got = 0;
     int rc;
@@ -114,15 +146,11 @@ static int migrate_old_slot(int slot, u32 *got_out)
     rc = filesys_load_file(oldp, s_buf, WSV_SLOT_BYTES, &got);
     if (rc < 0)
         return rc;
-    if (got < WSV_HDR_BYTES || !hdr_valid(hdr, got - WSV_HDR_BYTES))
+    if (got < WSV_HDR_BYTES || !hdr_valid((const wsv_header *)s_buf, got - WSV_HDR_BYTES))
         return WSV_ERR_CORRUPT;
 
-    if (ensure_save_dir() == 0)
-    {
-        slot_path(newp, slot);
-        if (filesys_save_file(newp, s_buf, got) >= 0)
-            filesys_remove(oldp);
-    }
+    slot_path(newp, slot);
+    move_old(WSV_SAVE_DIR, newp, oldp, s_buf, got);
     if (got_out) *got_out = got;
     return 0;
 }
@@ -168,7 +196,7 @@ int WSV_Refresh(void)
         wsv_header hdr;
         int hrc = read_header(slot, &hdr);
 
-        if (hrc == FILESYS_ERR_NOT_FOUND || hrc == FILESYS_ERR_PATH_UNAVAILABLE)
+        if (hrc < 0)                      /* missing or broken */
         {
             if (migrate_old_slot(slot, 0) == 0)
             {
@@ -179,9 +207,6 @@ int WSV_Refresh(void)
             }
             continue;
         }
-        if (hrc < 0)
-            continue;                 /* absent or unreadable: leave it empty */
-
         s_used[slot] = 1;
         memcpy(s_name[slot], hdr.name, WSV_NAME_BYTES);
         s_name[slot][WSV_NAME_BYTES] = 0;
@@ -217,6 +242,8 @@ int WSV_Delete(int slot)
     if (rc < 0)
         return rc;
 
+    old_slot_path(path, slot);        /* (still there when there was no room to move it) */
+    filesys_remove(path);
     slot_path(path, slot);
     rc = filesys_remove(path);
     if (rc >= 0)
@@ -405,7 +432,7 @@ void WSV_PutColumnsPtr(void *const *recs, unsigned n, unsigned nbytes)
 int WSV_EndSave(int slot, const char *name)
 {
     wsv_header *hdr = (wsv_header *)s_buf;
-    char path[32];
+    char path[32], oldp[32];
     unsigned n;
     int rc;
 
@@ -431,12 +458,9 @@ int WSV_EndSave(int slot, const char *name)
     if (rc < 0)
         return rc;
 
-    rc = ensure_save_dir();
-    if (rc < 0)
-        return rc;
-
     slot_path(path, slot);
-    rc = filesys_save_file(path, s_buf, WSV_HDR_BYTES + s_enc.len);
+    old_slot_path(oldp, slot);
+    rc = store_file(WSV_SAVE_DIR, path, oldp, s_buf, WSV_HDR_BYTES + s_enc.len);
     if (rc < 0)
         return rc;
 
@@ -465,12 +489,12 @@ int WSV_BeginLoad(int slot)
 
     slot_path(path, slot);
     rc = filesys_load_file(path, s_buf, WSV_SLOT_BYTES, &got);
-    if (rc == FILESYS_ERR_NOT_FOUND || rc == FILESYS_ERR_PATH_UNAVAILABLE)
+    if (rc < 0 || got < WSV_HDR_BYTES || !hdr_valid(hdr, got - WSV_HDR_BYTES))
+    {
         rc = migrate_old_slot(slot, &got);
-    if (rc < 0)
-        return rc;
-    if (got < WSV_HDR_BYTES || !hdr_valid(hdr, got - WSV_HDR_BYTES))
-        return WSV_ERR_CORRUPT;
+        if (rc < 0)
+            return rc;
+    }
 
     s_dec.in  = s_buf + WSV_HDR_BYTES;
     s_dec.len = hdr->comp_bytes;
