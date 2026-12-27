@@ -89,6 +89,7 @@ SECTIONS
   .wolf_hot ALIGN(1024) :
   {
     __wolf_hot_start = .;
+    *(.wolf_cold_hd.*)                   /* cold save helper filling the 0x28 gap */
     . = __wolf_hot_start + 0x0028;  *(.wolf_hot.WallRefreshCast)
     . = __wolf_hot_start + 0x0208;  *(.wolf_hot.WallRefresh)
     . = __wolf_hot_start + 0x02B0;  *(.wolf_hot.PresentPoll)
@@ -107,6 +108,7 @@ SECTIONS
     . = __wolf_hot_start + 0x0FE4;  *(.wolf_hot.WallRefreshQ1)
     . = __wolf_hot_start + 0x10B4;  *(.wolf_hot.WallRefreshRare)
     . = __wolf_hot_start + 0x11D4;  *(.wolf_hot.WallRefreshQ0)
+    *(.wolf_cold_q0.*)                   /* cold save helpers filling the 0x110 gap */
     . = __wolf_hot_start + 0x13A0;  *(.wolf_hot.HitHorizDoor)
     *(.wolf_hot.*)                       /* anything not placed above */
     __wolf_hot_end = .;

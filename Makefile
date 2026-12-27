@@ -8,13 +8,19 @@
 # Toolchain: /opt/v810-gcc (GCC 4.9.4 v810) + libpcfx + pcfx-cdlink.
 
 V810      ?= /opt/v810-gcc
+TOP_MAKEFILE := $(firstword $(MAKEFILE_LIST))
+# make predefines CC=cc, so ?= can't be used; Makefile.pcfx_llvm overrides it.
+ifeq ($(origin CC),default)
 CC        := $(V810)/bin/v810-gcc
+endif
+# Assembler driver for the hand-written .S files (always the GCC toolchain).
+ASCC      ?= $(V810)/bin/v810-gcc
 LD        := $(V810)/bin/v810-ld
 OBJCOPY   := $(V810)/bin/v810-objcopy
 CDLINK    ?= ./tools/pcfxtools/pcfx-cdlink
 
 TARGET    := wolf_pcfx
-OBJDIR    := build
+OBJDIR    ?= build
 
 LIBPCFX   ?= ../../libpcfx
 INCLUDES  := -Iinclude -Iplatform -Isrc -Isrc/generated \
@@ -25,17 +31,24 @@ INCLUDES  := -Iinclude -Iplatform -Isrc -Isrc/generated \
 # WOLF_PCFX_BENCH_MAP1 in src/wl_main.c) -- dev/benchmark-only, off by
 # default so normal builds are unaffected.
 BENCH     ?= 0
-CFLAGS    := -O2 -fomit-frame-pointer -fno-builtin -ffunction-sections \
-             -fdata-sections -std=gnu99 -mv810 -mno-prolog-function -msda=0 -w \
+OPT       ?= -O2
+POSTCC    ?=
+ARCHFLAGS ?= -mv810 -mno-prolog-function -msda=0
+CFLAGS    := $(OPT) -fomit-frame-pointer -fno-builtin -ffunction-sections \
+             -fdata-sections -std=gnu99 $(ARCHFLAGS) -w \
              -MMD -MP $(INCLUDES) \
              $(if $(wildcard src/generated/lbas.h),-DHAVE_GENERATED_LBAS,) \
              $(if $(wildcard src/generated/cdda_tracks.h),-DHAVE_CDDA_TRACKS,) \
              $(if $(filter 1,$(BENCH)),-DWOLF_PCFX_BENCH_MAP1,) \
              $(EXTRA)
 
+ASFLAGS   ?= -O2 -ffunction-sections -fdata-sections -mv810 -mno-prolog-function -msda=0 -w \
+             -MMD -MP $(INCLUDES) $(EXTRA)
+
+LDSCRIPT  ?= platform/pcfx_hot.ld
 LDFLAGS   := -L$(LIBPCFX) \
              -L$(V810)/lib -L$(V810)/v810/lib -L$(V810)/lib/gcc/v810/4.9.4 \
-             -T platform/pcfx_hot.ld \
+             -T $(LDSCRIPT) \
              $(V810)/v810/lib/crt0.o --gc-sections
 LIBS      := -lpcfx -lm -lc -lsim -lgcc -lm -lgcc
 
@@ -67,13 +80,15 @@ $(shell mkdir -p $(OBJDIR); \
         [ "$$(cat $(FLAGSTAMP) 2>/dev/null)" = "$(CFLAGS)" ] || \
         printf '%s' "$(CFLAGS)" > $(FLAGSTAMP))
 
+$(OBJDIR)/platform/wolf_save.o: CFLAGS := $(patsubst -O2,-Os,$(CFLAGS))
 $(OBJDIR)/%.o: %.c $(FLAGSTAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+	$(POSTCC)
 
 $(OBJDIR)/%.o: %.S $(FLAGSTAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(ASCC) $(ASFLAGS) -c $< -o $@
 
 # --- WL6 asset pipeline -------------------------------------------------------
 # Original Wolf3D v1.4 data (../*.WL6) baked into a boot pack (resident
@@ -81,6 +96,7 @@ $(OBJDIR)/%.o: %.S $(FLAGSTAMP)
 # (geometry + used wall textures + used sprites), mirroring doom-pcfx's
 # tools/gen_pcfx_packs.py PSX-Doom-style layout. See tools/wolf_assets.py.
 WL6_DIR      ?= ..
+GAMEPAL      ?= $(WL6_DIR)/Wolf4SDL/wolfpal.inc
 BOOTPACK_BIN     := src/generated/wolf_bootpack.bin
 MAPPACKS_BIN     := src/generated/wolf_mappacks.bin
 PALETTE_H        := src/generated/wolf_palette.h
@@ -169,7 +185,7 @@ $(OBJDIR)/src/id_sd.o: $(if $(wildcard $(CDDA_H)),$(CDDA_H),)
 # VDC weapon sprite tables (from VSWAP sprite chunks) and VDC BG font tiles
 # (from VGAGRAPH font chunks) — same combined-nibble format as doom-pcfx.
 WEP_H := src/generated/pcfx_weapons.h
-$(WEP_C) $(WEP_H): tools/gen_wolf_weapons.py $(JAG_WEAPONS_PNG)
+$(WEP_C) $(WEP_H): tools/gen_wolf_weapons.py tools/lz4_block.py $(JAG_WEAPONS_PNG)
 	@mkdir -p src/generated
 	python3 tools/gen_wolf_weapons.py --sheet $(JAG_WEAPONS_PNG) \
 	  --wl6dir $(WL6_DIR) --out src/generated
@@ -186,7 +202,7 @@ $(OBJDIR)/src/generated/pcfx_weapons.o: $(WEP_H)
 $(CDLINK): tools/pcfxtools/pcfx-cdlink.c tools/pcfxtools/boot.h
 	$(MAKE) -C tools/pcfxtools
 
-$(ELF): $(OBJ) platform/pcfx_hot.ld
+$(ELF): $(OBJ) $(LDSCRIPT)
 	$(LD) $(LDFLAGS) $(OBJ) $(LIBS) -o $@ -Map $(MAP)
 
 $(BIN): $(ELF)
@@ -208,12 +224,12 @@ cd: out.bin cdlink.txt $(CDLINK) $(BOOTPACK_BIN) $(MAPPACKS_BIN) $(RAINBOW_FLOOR
 	$(CDLINK) cdlink.txt $(TARGET)
 	rm -f $(OBJDIR)/platform/pcfx_mappack.o $(OBJDIR)/platform/wolf_video.o \
 	      $(OBJDIR)/platform/wolf_sound.o $(OBJDIR)/src/id_sd.o out.bin $(BIN)
-	$(MAKE) out.bin
+	$(MAKE) -f $(TOP_MAKEFILE) out.bin
 	$(CDLINK) cdlink.txt $(TARGET)
 	@echo "built $(TARGET).cue / $(TARGET).bin  (program $$(stat -c%s $(BIN)) bytes, $(words $(CDDA_WAVS)) CD-DA tracks)"
 
 zip: cd
-	zip $(TARGET).zip $(TARGET).cue $(TARGET).bin $(TARGET)_SONG*.bin
+	zip $(TARGET).zip $(TARGET).cue $(TARGET).bin $(TARGET)_t01.bin $(TARGET)_SONG*.bin
 	@echo "created $(TARGET).zip"
 
 # The stripped base image: the finished disc with every piece of id Software's
@@ -231,7 +247,7 @@ base: cd
 	  --mappacks src/generated/wolf_mappacks.bin \
 	  --sfx src/generated/wolf_sfx.bin \
 	  --weapons src/generated/pcfx_weapons.c \
-	  --palette src/generated/wolf_palette.c
+	  --palette src/generated/wolf_palette.c --gamepal $(GAMEPAL)
 	@echo "created $(BASE_BIN)"
 
 clean:

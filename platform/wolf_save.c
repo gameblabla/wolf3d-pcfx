@@ -55,6 +55,14 @@ static void slot_path(char *dst, int slot)
     dst[sizeof(WSV_SAVE_DIR) + 6] = (char)('0' + slot);
 }
 
+/* Legacy root-level path ("/SRAM/WOLFFX0.SAV") for one-time migration. */
+static void old_slot_path(char *dst, int slot)
+{
+    static const char stem[] = "/SRAM/WOLFFX0.SAV";
+    memcpy(dst, stem, sizeof stem);
+    dst[12] = (char)('0' + slot);
+}
+
 static int fs_up(void)
 {
     /* Re-run the dispatcher init on every entry rather than caching a
@@ -67,6 +75,7 @@ static int fs_up(void)
     return filesys_init(s_fs_heap, FS_HEAP_BYTES);
 }
 
+__attribute__((section(".wolf_cold.WSV_Strerror")))
 const char *WSV_Strerror(int rc)
 {
     if (rc == WSV_ERR_TOO_BIG) return "SAVE TOO LARGE";
@@ -75,18 +84,26 @@ const char *WSV_Strerror(int rc)
     return filesys_strerror(rc);
 }
 
-/* Legacy root-level path ("/SRAM/WOLFFX0.SAV") for one-time migration. */
-static void old_slot_path(char *dst, int slot)
+/* Header/bounds check shared by read_header, migrate_old_slot and WSV_BeginLoad. */
+static int hdr_valid(const wsv_header *hdr, u32 max_comp)
 {
-    static const char stem[] = "/SRAM/WOLFFX0.SAV";
-    memcpy(dst, stem, sizeof stem);
-    dst[12] = (char)('0' + slot);
+    if (hdr->magic[0] != WSV_MAGIC0 || hdr->magic[1] != WSV_MAGIC1 ||
+        hdr->magic[2] != WSV_MAGIC2 || hdr->magic[3] != WSV_MAGIC3)
+        return 0;
+    return hdr->comp_bytes != 0 && hdr->comp_bytes <= max_comp;
+}
+
+static int ensure_save_dir(void)
+{
+    int rc = filesys_mkdir(WSV_SAVE_DIR);
+    return (rc >= 0 || rc == FILESYS_ERR_ALREADY_EXISTS) ? 0 : rc;
 }
 
 /* Copy a valid legacy root-level slot into /SRAM/WOLFFX/ and remove the old
  * file only after the new copy succeeds. Uses s_buf (idle during refresh and
- * load entry). Returns 0 if migrated (or copied), negative otherwise. */
-static int migrate_old_slot(int slot)
+ * load entry). Returns 0 with the payload in s_buf and its byte count in
+ * *got_out if migrated (or copied), negative otherwise. */
+static int migrate_old_slot(int slot, u32 *got_out)
 {
     const wsv_header *hdr = (const wsv_header *)s_buf;
     char oldp[32], newp[32];
@@ -97,21 +114,16 @@ static int migrate_old_slot(int slot)
     rc = filesys_load_file(oldp, s_buf, WSV_SLOT_BYTES, &got);
     if (rc < 0)
         return rc;
-    if (got < WSV_HDR_BYTES)
-        return WSV_ERR_CORRUPT;
-    if (hdr->magic[0] != WSV_MAGIC0 || hdr->magic[1] != WSV_MAGIC1 ||
-        hdr->magic[2] != WSV_MAGIC2 || hdr->magic[3] != WSV_MAGIC3)
-        return WSV_ERR_CORRUPT;
-    if (hdr->comp_bytes == 0 || hdr->comp_bytes > got - WSV_HDR_BYTES)
+    if (got < WSV_HDR_BYTES || !hdr_valid(hdr, got - WSV_HDR_BYTES))
         return WSV_ERR_CORRUPT;
 
-    rc = filesys_mkdir(WSV_SAVE_DIR);
-    if (rc >= 0 || rc == FILESYS_ERR_ALREADY_EXISTS)
+    if (ensure_save_dir() == 0)
     {
         slot_path(newp, slot);
         if (filesys_save_file(newp, s_buf, got) >= 0)
             filesys_remove(oldp);
     }
+    if (got_out) *got_out = got;
     return 0;
 }
 
@@ -131,12 +143,7 @@ static int read_header(int slot, wsv_header *hdr)
     got = filesys_read(fd, hdr, WSV_HDR_BYTES);
     filesys_close(fd);
 
-    if (got != WSV_HDR_BYTES)
-        return WSV_ERR_CORRUPT;
-    if (hdr->magic[0] != WSV_MAGIC0 || hdr->magic[1] != WSV_MAGIC1 ||
-        hdr->magic[2] != WSV_MAGIC2 || hdr->magic[3] != WSV_MAGIC3)
-        return WSV_ERR_CORRUPT;
-    if (hdr->comp_bytes == 0 || hdr->comp_bytes > WSV_SLOT_BYTES)
+    if (got != WSV_HDR_BYTES || !hdr_valid(hdr, WSV_SLOT_BYTES))
         return WSV_ERR_CORRUPT;
 
     return 0;
@@ -163,7 +170,7 @@ int WSV_Refresh(void)
 
         if (hrc == FILESYS_ERR_NOT_FOUND || hrc == FILESYS_ERR_PATH_UNAVAILABLE)
         {
-            if (migrate_old_slot(slot) == 0)
+            if (migrate_old_slot(slot, 0) == 0)
             {
                 const wsv_header *mh = (const wsv_header *)s_buf;
                 s_used[slot] = 1;
@@ -183,6 +190,7 @@ int WSV_Refresh(void)
     return 0;
 }
 
+__attribute__((section(".wolf_cold_hd.WSV_SlotUsed")))
 int WSV_SlotUsed(int slot)
 {
     if (slot < 0 || slot >= WSV_NUM_SLOTS)
@@ -423,8 +431,8 @@ int WSV_EndSave(int slot, const char *name)
     if (rc < 0)
         return rc;
 
-    rc = filesys_mkdir(WSV_SAVE_DIR);
-    if (rc < 0 && rc != FILESYS_ERR_ALREADY_EXISTS)
+    rc = ensure_save_dir();
+    if (rc < 0)
         return rc;
 
     slot_path(path, slot);
@@ -458,20 +466,10 @@ int WSV_BeginLoad(int slot)
     slot_path(path, slot);
     rc = filesys_load_file(path, s_buf, WSV_SLOT_BYTES, &got);
     if (rc == FILESYS_ERR_NOT_FOUND || rc == FILESYS_ERR_PATH_UNAVAILABLE)
-    {
-        rc = migrate_old_slot(slot);
-        if (rc == 0)
-            got = WSV_HDR_BYTES + hdr->comp_bytes;
-    }
+        rc = migrate_old_slot(slot, &got);
     if (rc < 0)
         return rc;
-    if (got < WSV_HDR_BYTES)
-        return WSV_ERR_CORRUPT;
-
-    if (hdr->magic[0] != WSV_MAGIC0 || hdr->magic[1] != WSV_MAGIC1 ||
-        hdr->magic[2] != WSV_MAGIC2 || hdr->magic[3] != WSV_MAGIC3)
-        return WSV_ERR_CORRUPT;
-    if (hdr->comp_bytes > got - WSV_HDR_BYTES)
+    if (got < WSV_HDR_BYTES || !hdr_valid(hdr, got - WSV_HDR_BYTES))
         return WSV_ERR_CORRUPT;
 
     s_dec.in  = s_buf + WSV_HDR_BYTES;
@@ -492,6 +490,7 @@ void WSV_Get(void *dst, unsigned bytes)
     }
 }
 
+__attribute__((section(".wolf_cold_q0.WSV_GetColumns")))
 void WSV_GetColumns(void *base, unsigned n, unsigned stride, unsigned nbytes)
 {
     uint8_t *b = (uint8_t *)base;
@@ -505,6 +504,7 @@ void WSV_GetColumns(void *base, unsigned n, unsigned stride, unsigned nbytes)
         }
 }
 
+__attribute__((section(".wolf_cold_q0.WSV_GetColumnsPtr")))
 void WSV_GetColumnsPtr(void *const *recs, unsigned n, unsigned nbytes)
 {
     unsigned j, i;
@@ -517,6 +517,7 @@ void WSV_GetColumnsPtr(void *const *recs, unsigned n, unsigned nbytes)
         }
 }
 
+__attribute__((section(".wolf_cold_q0.WSV_EndLoad")))
 int WSV_EndLoad(void)
 {
     return s_dec.bad ? WSV_ERR_CORRUPT : 0;
