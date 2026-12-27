@@ -81,6 +81,9 @@ $(shell mkdir -p $(OBJDIR); \
         printf '%s' "$(CFLAGS)" > $(FLAGSTAMP))
 
 $(OBJDIR)/platform/wolf_save.o: CFLAGS := $(patsubst -O2,-Os,$(CFLAGS))
+$(OBJDIR)/src/wl_menu.o: CFLAGS := $(patsubst -O2,-Os,$(CFLAGS))
+$(OBJDIR)/src/wl_text.o: CFLAGS := $(patsubst -O2,-Os,$(CFLAGS))
+$(OBJDIR)/src/wl_debug.o: CFLAGS := $(patsubst -O2,-Os,$(CFLAGS))
 $(OBJDIR)/%.o: %.c $(FLAGSTAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
